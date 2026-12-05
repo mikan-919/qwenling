@@ -19,7 +19,7 @@ const GDN_STATE: usize = 32 * 128 * 128; // 1層の GDN の状態 (f32 の数)
 
 const KERNELS: &[&str] = &[
     "sk_mv", "bf16_mv", "fwht", "rms_group", "silu_div", "hc_mix", "hc_inject", "gdn_conv", "gdn_conv_commit", "gdn_step", "gdn_commit", "qk_prep",
-    "attn", "topk8", "moe_gu", "moe_dn", "add_gated", "swiglu", "ple_gate", "ple_conv", "ple_commit", "argmax",
+    "attn", "topk8", "moe_gu", "moe_dn", "add_gated", "swiglu", "ple_gate", "ple_conv", "ple_commit", "argmax", "embed_rows", "select_row", "dr_init", "add", "add3", "dr_qk", "dr_cattn",
 ];
 
 pub(crate) trait Arg {
@@ -51,6 +51,9 @@ macro_rules! k {
         $g.launch($name, $grid, $block as u32, &[$(Arg::bits($a)),*])
     };
 }
+
+#[path = "dfly.rs"]
+mod dfly;
 
 /// VRAM の行列。S_K (code 1..8) か BF16 (code 0)
 #[derive(Clone, Copy)]
@@ -140,7 +143,10 @@ pub struct Gpu {
     pending: Vec<u32>,
     graphs: HashMap<usize, CudaGraph>,
     commit_graph: Option<CudaGraph>,
+    dfly: Option<Box<dfly::Dfly>>,
     pub vram: usize,
+    /// 投機的デコードの検証の回数
+    pub rounds: usize,
     /// QWENLING_PROF=1 のとき、カーネルごとの時間の合計 (秒)
     pub prof: Option<std::cell::RefCell<HashMap<String, f64>>>,
 }
@@ -319,6 +325,8 @@ impl Gpu {
             pending: vec![],
             graphs: HashMap::new(),
             commit_graph: None,
+            dfly: None,
+            rounds: 0,
             vram,
             prof,
         }
@@ -448,6 +456,10 @@ impl Gpu {
         self.pending.clear();
     }
 
+    pub fn has_dfly(&self) -> bool {
+        self.dfly.is_some()
+    }
+
     /// run した n 行の logits
     pub fn logits(&self, n: usize) -> Vec<f32> {
         self.dtoh(self.b.logits, n * VOCAB)
@@ -496,7 +508,7 @@ impl Gpu {
                     self.mv(k, b.xin, b.t1, true, n);
                     self.mv(v, b.xin, b.t2, true, n);
                     k!(self, "qk_prep", (18, n), 256; b.big, b.t1, b.t2, *q_norm, *k_norm, b.t3, *kc, *vc, b.pos);
-                    k!(self, "attn", (16, n), 256; b.t3, *kc, *vc, b.big, b.hn, b.pos);
+                    k!(self, "attn", (16, n), 256; b.t3, *kc, *vc, b.big, b.hn, b.pos, 0usize);
                     self.mv(o, b.hn, b.out, true, n);
                 }
             }

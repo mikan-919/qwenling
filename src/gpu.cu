@@ -321,12 +321,13 @@ extern "C" __global__ void qk_prep(const float* qg, const float* k, const float*
     }
 }
 
-// grid (NH, n)、1 ブロック (256 スレッド) が query の頭 1 本。行 b は位置 0..*pp + b を見る (合計 2048 まで)
-extern "C" __global__ void attn(const float* qs, const float* kc, const float* vc, const float* qg, float* out, const int* pp) {
+// grid (NH, n)、1 ブロック (256 スレッド) が query の頭 1 本。行 b は位置 0..*pp + b を見る (合計 2048 まで)。
+// fixed > 0 なら因果的な制限をせず、どの行も 0..*pp + fixed - 1 を見る (DFly2 の草稿ブロック)
+extern "C" __global__ void attn(const float* qs, const float* kc, const float* vc, const float* qg, float* out, const int* pp, int fixed) {
     __shared__ float sc[2048];
     __shared__ float q[HD];
     int h = blockIdx.x, b = blockIdx.y, kh = h / (NH / NKV), t = threadIdx.x, w = t >> 5, l = t & 31;
-    int n = *pp + b + 1;
+    int n = *pp + (fixed > 0 ? fixed : b + 1);
     q[t] = qs[b * NH * HD + h * HD + t];
     __syncthreads();
     for (int p = w; p < n; p += 8) {
@@ -472,4 +473,107 @@ extern "C" __global__ void argmax(const float* logits, int* out) {
             if (bv[k] > v || (bv[k] == v && bi[k] < idx)) v = bv[k], idx = bi[k];
         out[blockIdx.x] = idx;
     }
+}
+
+// ---- DFly2 の草稿モデル (src/dfly.rs) ----
+
+// S_K の行 ids[b] を展開する (回転したまま)。grid (n, cols/256)、1 warp
+extern "C" __global__ void embed_rows(const u8* W, int code, const int* ids, float* out, int cols, const u8* e8p) {
+    int b = blockIdx.x, s = blockIdx.y, l = threadIdx.x;
+    int sbb = sb_bytes(code);
+    const u8* row = W + (size_t)ids[b] * (cols / 256) * sbb;
+    float q[8], eff;
+    sb_dec8(code, row + s * sbb, l, e8p, q, eff);
+    for (int j = 0; j < 8; j++) out[(size_t)b * cols + s * 256 + 8 * l + j] = eff * q[j];
+}
+
+// x[i] = src[(*keep - 1) * n + i]
+extern "C" __global__ void select_row(const float* src, const int* keep, float* x, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) x[i] = src[(size_t)(*keep - 1) * n + i];
+}
+
+// 草稿ブロックの入力 [NB][D]: 行 0 は e0 + fus * gate (MTPFusion)、残りは mask
+extern "C" __global__ void dr_init(float* x, const float* e0, const float* fus, const float* gate, const float* mask) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= NB * D) return;
+    int c = i % D;
+    x[i] = i < D ? e0[c] + fus[c] * gate[c] : mask[c];
+}
+
+extern "C" __global__ void add(float* y, const float* x, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) y[i] += x[i];
+}
+
+extern "C" __global__ void add3(float* y, const float* a, const float* b, const float* c, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) y[i] = a[i] + b[i] + c[i];
+}
+
+// 補正の q (NH 頭、詰めた [NH][HD]) と k_blk (NKV 頭) を RMSNorm (1 + w) し、位置 *pp + slot の RoPE をかける。
+// grid NH + NKV、256 スレッド。q はその場で、k は kbc[slot] に書く
+extern "C" __global__ void dr_qk(float* q, const float* kraw, float* kbc, const float* qw, const float* kw, int slot, const int* pp) {
+    __shared__ float t[HD];
+    int hb = blockIdx.x, i = threadIdx.x, pos = *pp + slot;
+    bool isq = hb < NH;
+    int h = isq ? hb : hb - NH;
+    float x = isq ? q[h * HD + i] : kraw[h * HD + i];
+    float r = rsqrtf(block_sum(x * x) / HD + EPS);
+    t[i] = x * r * (1.0f + (isq ? qw[i] : kw[i]));
+    __syncthreads();
+    float y = t[i];
+    if (i < ROPE) {
+        int f = i % (ROPE / 2);
+        float ang = (float)pos * powf(1.0e7f, -(2.0f * f) / ROPE);
+        float sn, cs;
+        sincosf(ang, &sn, &cs);
+        y = i < ROPE / 2 ? t[i] * cs - t[i + ROPE / 2] * sn : t[i] * cs + t[i - ROPE / 2] * sn;
+    }
+    if (isq) q[h * HD + i] = y;
+    else kbc[(slot * NKV + h) * HD + i] = y;
+}
+
+// 補正の注意 (AttentiveCorrection)。grid NH、256 スレッド。
+// 文脈: 本体の KV キャッシュの位置 0..*pp-1 (ゲートなし)。ブロック内: kbc/vbc の slot 0..slot に相対位置の bias と sink を足し、tanh のゲートを掛ける
+extern "C" __global__ void dr_cattn(const float* q, const float* kc, const float* vc, const int* pp, const float* kbc, const float* vbc, int slot,
+                                    const float* sink, const float* relb, const float* glin, const float* gbias, float* out) {
+    __shared__ float sc[2048];
+    __shared__ float qs[HD];
+    __shared__ float bs[NB];
+    int h = blockIdx.x, kh = h / (NH / NKV), t = threadIdx.x, w = t >> 5, l = t & 31;
+    int n = *pp;
+    qs[t] = q[h * HD + t];
+    __syncthreads();
+    for (int p = w; p < n; p += 8) {
+        const float* kk = kc + (size_t)p * NKV * HD + kh * HD;
+        float s = 0;
+        for (int i = l; i < HD; i += 32) s += qs[i] * kk[i];
+        s = warp_sum(s);
+        if (l == 0) sc[p] = s * 0.0625f;
+    }
+    for (int j = w; j <= slot; j += 8) {
+        const float* kk = kbc + (j * NKV + kh) * HD;
+        float s = 0;
+        for (int i = l; i < HD; i += 32) s += qs[i] * kk[i];
+        s = warp_sum(s);
+        if (l == 0) bs[j] = s * 0.0625f + relb[h * 16 + (slot - j)];
+    }
+    __syncthreads();
+    float mx = -1e30f;
+    for (int p = 0; p < n; p++) mx = fmaxf(mx, sc[p]);
+    float sum = 0;
+    for (int p = 0; p < n; p++) sum += __expf(sc[p] - mx);
+    float o = 0;
+    for (int p = 0; p < n; p++) o += __expf(sc[p] - mx) * vc[(size_t)p * NKV * HD + kh * HD + t];
+    o /= sum;
+    // ブロック内: probs = exp(s - logaddexp(logsumexp(s), sink))
+    float bm = sink[h];
+    for (int j = 0; j <= slot; j++) bm = fmaxf(bm, bs[j]);
+    float tot = __expf(sink[h] - bm);
+    for (int j = 0; j <= slot; j++) tot += __expf(bs[j] - bm);
+    float rd = 0;
+    for (int j = 0; j <= slot; j++) rd += __expf(bs[j] - bm) / tot * vbc[(j * NKV + kh) * HD + t];
+    float g = tanhf(glin[h] + gbias[h * 16 + slot]);
+    out[h * HD + t] = o + rd * g;
 }

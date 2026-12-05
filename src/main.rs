@@ -3,14 +3,18 @@
 //!   qwenling <重みのディレクトリ> <質問> [reasoning_effort: xhigh|high|low|off] [最大トークン数]
 //!
 //! ディレクトリには *.strata (Compact など)、*PLE*.gguf、tokenizer.json を置く。
+//! QWENLING_DFLY=<DFly2 の model.safetensors> を付けると、DFly2 の草稿で投機的デコードをする (GPU のみ)。
 
 mod gguf;
 mod gpu;
 mod model;
 mod strata;
 
+use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::io::Write;
 use std::path::Path;
+use std::rc::Rc;
 use std::time::Instant;
 
 fn find(dir: &Path, pred: impl Fn(&str) -> bool) -> std::path::PathBuf {
@@ -36,22 +40,44 @@ fn main() {
     let ple = gguf::PleTable::open(&find(dir, |n| n.contains("PLE") && n.ends_with(".gguf"))).unwrap();
     let w = model::Weights::load(pack, ple);
     // fwd(toks) は toks を順に進め、logits [toks.len()][VOCAB] を返す
-    let mut fwd: Box<dyn FnMut(&[u32]) -> Vec<f32>> = if std::env::var_os("QWENLING_CPU").is_some() {
+    // step(t) は直前に決まった語 t を入れ、次に決まる語の列を返す (投機的デコードなら複数)
+    type Fwd = Box<dyn FnMut(&[u32]) -> Vec<f32>>;
+    type Step = Box<dyn FnMut(u32) -> Vec<u32>>;
+    let (mut fwd, mut step, g): (Fwd, Step, Option<Rc<RefCell<gpu::Gpu>>>) = if std::env::var_os("QWENLING_CPU").is_some() {
         let w: &'static model::Weights = Box::leak(Box::new(w));
-        let mut st = model::State::new();
-        Box::new(move |ts: &[u32]| ts.iter().flat_map(|&t| w.forward(&mut st, t)).collect())
+        let st = Rc::new(RefCell::new(model::State::new()));
+        let st2 = st.clone();
+        (
+            Box::new(move |ts: &[u32]| ts.iter().flat_map(|&t| w.forward(&mut st.borrow_mut(), t)).collect()),
+            Box::new(move |t| vec![argmax(&w.forward(&mut st2.borrow_mut(), t))]),
+            None,
+        )
     } else {
         let mut g = gpu::Gpu::new(w);
+        if let Some(p) = std::env::var_os("QWENLING_DFLY") {
+            g.load_dfly(Path::new(&p));
+        }
         eprintln!("VRAM に {:.2} GB 載せた", g.vram as f64 / 1e9);
-        Box::new(move |ts: &[u32]| {
-            let l = g.forward(ts);
-            if let Some(p) = &g.prof {
-                let mut v: Vec<_> = p.borrow().iter().map(|(k, v)| (k.clone(), *v)).collect();
-                v.sort_by(|a, b| b.1.total_cmp(&a.1));
-                eprintln!("{:?}", v.iter().take(8).map(|(k, v)| format!("{k} {:.1}ms", v * 1e3)).collect::<Vec<_>>());
-            }
-            l
-        })
+        let g = Rc::new(RefCell::new(g));
+        let (g1, g2) = (g.clone(), g.clone());
+        (
+            Box::new(move |ts: &[u32]| g1.borrow_mut().forward(ts)),
+            Box::new(move |t| {
+                let mut g = g2.borrow_mut();
+                if !g.has_dfly() || g.pos + gpu::NB > model::MAX_CTX {
+                    return vec![argmax(&g.forward(&[t]))];
+                }
+                // 7 語を草稿し、[t, 草稿] を本体で検証する。一致した草稿と、外れた位置の本体の語が決まる
+                let toks: Vec<u32> = std::iter::once(t).chain(g.draft(t)).collect();
+                g.run(&toks);
+                let am = g.argmax(gpu::NB);
+                let keep = 1 + (0..gpu::NB - 1).take_while(|&j| am[j] == toks[j + 1]).count();
+                g.commit(keep);
+                g.rounds += 1;
+                toks[1..keep].iter().copied().chain([am[keep - 1]]).collect()
+            }),
+            Some(g),
+        )
     };
     let tok = tokenizers::Tokenizer::from_file(dir.join("tokenizer.json")).unwrap();
     eprintln!("読み込み {:.1} 秒", t0.elapsed().as_secs_f32());
@@ -79,12 +105,12 @@ fn main() {
     for c in ids.chunks(gpu::NB) {
         logits = fwd(c);
     }
-    let mut logits = logits.split_off(logits.len() - model::VOCAB);
+    let mut queue = VecDeque::from([argmax(&logits[logits.len() - model::VOCAB..])]);
     let prefill = t1.elapsed();
     let t2 = Instant::now();
     let (mut out, mut printed, mut n) = (vec![], 0, 0);
     while n < max_new {
-        let next = logits.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0 as u32;
+        let next = queue.pop_front().unwrap();
         if stops.contains(&next) {
             break;
         }
@@ -97,7 +123,9 @@ fn main() {
             std::io::stdout().flush().ok();
             printed = text.len();
         }
-        logits = fwd(&[next]);
+        if queue.is_empty() {
+            queue.extend(step(next));
+        }
     }
     println!();
     eprintln!(
@@ -106,6 +134,21 @@ fn main() {
         ids.len() as f32 / prefill.as_secs_f32(),
         n as f32 / t2.elapsed().as_secs_f32()
     );
+    if let Some(g) = g {
+        let g = g.borrow();
+        if g.rounds > 0 {
+            eprintln!("DFly2: 検証 {} 回、1回あたり {:.2} トークン", g.rounds, n as f32 / g.rounds as f32);
+        }
+        if let Some(p) = &g.prof {
+            let mut v: Vec<_> = p.borrow().iter().map(|(k, v)| (k.clone(), *v)).collect();
+            v.sort_by(|a, b| b.1.total_cmp(&a.1));
+            eprintln!("{:?}", v.iter().take(8).map(|(k, v)| format!("{k} {:.1}ms", v * 1e3)).collect::<Vec<_>>());
+        }
+    }
+}
+
+fn argmax(l: &[f32]) -> u32 {
+    l.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0 as u32
 }
 
 /// Strata の --jobs が書いた <id>.tf.bin (int32 rows, int32 K, ids[rows,K], logits[rows,K], lse[rows]) と、教師強制の logits を比べる。
