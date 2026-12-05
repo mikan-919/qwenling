@@ -7,6 +7,7 @@ description = "Inference engine for Qwen4-35B-A3B (Strata .strata packs)"
 authors = ["mikan-919"]
 
 [dependencies]
+cudarc = { version = "0.19.10", default-features = false, features = ["std", "driver", "nvrtc", "cuda-13030", "dynamic-loading"] }
 memmap2 = "0.9"
 rayon = "1.12"
 ruzstd = { version = "0.9.1", default-features = false, features = ["std"] }

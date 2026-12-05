@@ -1,10 +1,11 @@
-//! qwenling: Qwen4-35B-A3B を動かす。今は CPU の参照実装で、貪欲法で1つの質問に答える。
+//! qwenling: Qwen4-35B-A3B を動かす。貪欲法で1つの質問に答える。既定は GPU で、QWENLING_CPU=1 なら CPU の参照実装を使う。
 //!
 //!   qwenling <重みのディレクトリ> <質問> [reasoning_effort: xhigh|high|low|off] [最大トークン数]
 //!
 //! ディレクトリには *.strata (Compact など)、*PLE*.gguf、tokenizer.json を置く。
 
 mod gguf;
+mod gpu;
 mod model;
 mod strata;
 
@@ -34,6 +35,23 @@ fn main() {
     let pack = strata::Pack::open(&find(dir, |n| n.ends_with(".strata") && !n.contains("MTP") && !n.contains("Vision"))).unwrap();
     let ple = gguf::PleTable::open(&find(dir, |n| n.contains("PLE") && n.ends_with(".gguf"))).unwrap();
     let w = model::Weights::load(pack, ple);
+    let mut fwd: Box<dyn FnMut(u32) -> Vec<f32>> = if std::env::var_os("QWENLING_CPU").is_some() {
+        let w: &'static model::Weights = Box::leak(Box::new(w));
+        let mut st = model::State::new();
+        Box::new(move |t| w.forward(&mut st, t))
+    } else {
+        let mut g = gpu::Gpu::new(w);
+        eprintln!("VRAM に {:.2} GB 載せた", g.vram as f64 / 1e9);
+        Box::new(move |t| {
+            let l = g.forward(t);
+            if let Some(p) = &g.prof {
+                let mut v: Vec<_> = p.borrow().iter().map(|(k, v)| (k.clone(), *v)).collect();
+                v.sort_by(|a, b| b.1.total_cmp(&a.1));
+                eprintln!("{:?}", v.iter().take(8).map(|(k, v)| format!("{k} {:.1}ms", v * 1e3)).collect::<Vec<_>>());
+            }
+            l
+        })
+    };
     let tok = tokenizers::Tokenizer::from_file(dir.join("tokenizer.json")).unwrap();
     eprintln!("読み込み {:.1} 秒", t0.elapsed().as_secs_f32());
 
@@ -44,12 +62,21 @@ fn main() {
     );
     let ids = tok.encode(prompt, false).unwrap().get_ids().to_vec();
     let stops = [tok.token_to_id("<|im_end|>").unwrap(), model::EOS];
+    if let Ok(v) = std::env::var("QWENLING_IDS") {
+        // 比較用: プロンプトのトークン列を Strata の --jobs の1行として書いて終わる
+        let csv: Vec<String> = ids.iter().map(|i| i.to_string()).collect();
+        let line = format!("{{\"id\":\"{v}\",\"full_ids\":[{}],\"cont_offset\":0,\"rows\":{}}}\n", csv.join(","), ids.len() - 1);
+        std::fs::write(format!("{v}.jsonl"), line).unwrap();
+        return;
+    }
+    if let Ok(path) = std::env::var("QWENLING_TF") {
+        return compare_tf(&mut fwd, &ids, &path);
+    }
 
-    let mut st = model::State::new();
     let t1 = Instant::now();
     let mut logits = vec![];
     for &id in &ids {
-        logits = w.forward(&mut st, id);
+        logits = fwd(id);
     }
     let prefill = t1.elapsed();
     let t2 = Instant::now();
@@ -68,7 +95,7 @@ fn main() {
             std::io::stdout().flush().ok();
             printed = text.len();
         }
-        logits = w.forward(&mut st, next);
+        logits = fwd(next);
     }
     println!();
     eprintln!(
@@ -77,4 +104,43 @@ fn main() {
         ids.len() as f32 / prefill.as_secs_f32(),
         n as f32 / t2.elapsed().as_secs_f32()
     );
+}
+
+/// Strata の --jobs が書いた <id>.tf.bin (int32 rows, int32 K, ids[rows,K], logits[rows,K], lse[rows]) と、教師強制の logits を比べる。
+/// 各位置で、Strata の上位 K 語の log 確率の差と、1位の一致を数える
+fn compare_tf(fwd: &mut dyn FnMut(u32) -> Vec<f32>, ids: &[u32], path: &str) {
+    let b = std::fs::read(path).unwrap();
+    let i32_at = |o: usize| i32::from_le_bytes(b[o..o + 4].try_into().unwrap());
+    let f32_at = |o: usize| f32::from_le_bytes(b[o..o + 4].try_into().unwrap());
+    let (rows, k) = (i32_at(0) as usize, i32_at(4) as usize);
+    let (oi, ol, os) = (8, 8 + rows * k * 4, 8 + 2 * rows * k * 4);
+    let (mut same, mut kl_sum, mut nll_s, mut nll_m, mut n_nll) = (0, 0f64, 0f64, 0f64, 0usize);
+    for r in 0..rows {
+        let lg = fwd(ids[r]);
+        let mx = lg.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+        let lse = mx + lg.iter().map(|v| (v - mx).exp()).sum::<f32>().ln();
+        let top_s = i32_at(oi + r * k * 4) as usize;
+        let top_m = lg.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0;
+        same += (top_s == top_m) as usize;
+        // KL(Strata || qwenling) を Strata の上位 K 語で近似する
+        let lse_s = f32_at(os + r * 4);
+        let mut kl = 0f64;
+        for j in 0..k {
+            let id = i32_at(oi + (r * k + j) * 4) as usize;
+            let ls = (f32_at(ol + (r * k + j) * 4) - lse_s) as f64;
+            let lm = (lg[id] - lse) as f64;
+            kl += ls.exp() * (ls - lm);
+        }
+        kl_sum += kl;
+        // 次の正解トークン (プロンプトの続き) の NLL
+        let next = ids[r + 1] as usize;
+        // Strata は上位 K 語しか残さないので、正解がそこに入る位置だけで比べる
+        if let Some(j) = (0..k).find(|&j| i32_at(oi + (r * k + j) * 4) as usize == next) {
+            nll_s -= (f32_at(ol + (r * k + j) * 4) - lse_s) as f64;
+            nll_m -= (lg[next] - lse) as f64;
+            n_nll += 1;
+        }
+        println!("{r:4} top1 strata {top_s:6} qwenling {top_m:6} KL {kl:.4}");
+    }
+    println!("rows {rows}: top1 一致 {same}/{rows}, 平均 KL {:.4}, NLL ({n_nll} 位置) strata {:.4} qwenling {:.4}", kl_sum / rows as f64, nll_s / n_nll as f64, nll_m / n_nll as f64);
 }

@@ -1,6 +1,6 @@
 //! PLE の n-gram 埋め込みの表 (Qwen4-35B-A3B-PLE-Q4.gguf / -Q8_0.gguf) を読む。必要な GGUF の部分だけ実装する。
 
-use memmap2::Mmap;
+use memmap2::{Advice, Mmap};
 use std::collections::HashMap;
 use std::fs::File;
 use std::path::Path;
@@ -12,6 +12,7 @@ pub struct GTensor {
 }
 
 pub struct Gguf {
+    pub map: &'static Mmap,
     pub tensors: Vec<(String, GTensor)>,
 }
 
@@ -21,6 +22,8 @@ impl Gguf {
         // SAFETY: 読み取り専用で、実行中に書き換えられない前提
         let map: &'static Mmap = Box::leak(Box::new(unsafe { Mmap::map(&file)? }));
         let b: &'static [u8] = map;
+        // n-gram の行は飛び飛びに読むので、先読みでページキャッシュを埋めない
+        map.advise(Advice::Random)?;
         if &b[..4] != b"GGUF" {
             return Err(std::io::Error::other(format!("{}: GGUF ではない", path.display())));
         }
@@ -105,7 +108,7 @@ impl Gguf {
                 (name, GTensor { ty, dims, data: &b[base + off..][..bytes] })
             })
             .collect();
-        Ok(Self { tensors })
+        Ok(Self { map, tensors })
     }
 }
 
@@ -177,6 +180,7 @@ fn dequant(ty: u32, raw: &[u8], out: &mut [f32]) {
 /// n-gram 埋め込みの表。1つのテンソルか、行方向に分割した複数のテンソル (名前順) を1つの表として扱う
 pub struct PleTable {
     parts: Vec<GTensor>, // 各 [rows, dim]
+    map: &'static Mmap,
     pub dim: usize,
 }
 
@@ -190,7 +194,12 @@ impl PleTable {
         // 分割名の末尾の数字順に並べる
         parts.sort_by_key(|(n, _)| n.rsplit(|c: char| !c.is_ascii_digit()).find(|s| !s.is_empty()).and_then(|s| s.parse::<usize>().ok()).unwrap_or(0));
         let dim = parts[0].1.dims[0];
-        Ok(Self { parts: parts.into_iter().map(|(_, t)| t).collect(), dim })
+        Ok(Self { map: g.map, parts: parts.into_iter().map(|(_, t)| t).collect(), dim })
+    }
+
+    /// 表全体を非同期にページキャッシュへ読み込む
+    pub fn prefetch(&self) {
+        self.map.advise(Advice::WillNeed).ok();
     }
 
     pub fn row(&self, mut r: usize, out: &mut [f32]) {

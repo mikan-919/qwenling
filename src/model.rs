@@ -76,11 +76,11 @@ fn mv(m: &Mat, x: &[f32], rot: bool, e8p: &[[u8; 8]]) -> Vec<f32> {
     y
 }
 
-struct Hyper {
-    norm: Vec<f32>,
-    down: Mat,
-    up: Mat,
-    inject: Option<Mat>,
+pub(crate) struct Hyper {
+    pub(crate) norm: Vec<f32>,
+    pub(crate) down: Mat,
+    pub(crate) up: Mat,
+    pub(crate) inject: Option<Mat>,
 }
 
 impl Hyper {
@@ -119,40 +119,40 @@ fn inject(h: &mut [f32], out: &[f32], inj: &[f32; HC]) {
     }
 }
 
-enum Mixer {
+pub(crate) enum Mixer {
     Gdn { qkv: Mat, z: Mat, a: Mat, b: Mat, out: Mat, a_neg: Vec<f32>, dt_bias: Vec<f32>, conv: Vec<f32>, norm: Vec<f32> },
     Attn { q: Mat, k: Mat, v: Mat, o: Mat, q_norm: Vec<f32>, k_norm: Vec<f32> },
 }
 
-struct Ple {
-    key: Mat,
-    value: Mat,
-    conv: Vec<f32>, // [HCD, PLE_CONV]
-    norm_key: Vec<f32>,
-    norm_query: Vec<f32>,
-    norm_conv: Vec<f32>,
+pub(crate) struct Ple {
+    pub(crate) key: Mat,
+    pub(crate) value: Mat,
+    pub(crate) conv: Vec<f32>, // [HCD, PLE_CONV]
+    pub(crate) norm_key: Vec<f32>,
+    pub(crate) norm_query: Vec<f32>,
+    pub(crate) norm_conv: Vec<f32>,
 }
 
-struct Layer {
-    attn_hc: Hyper,
-    mlp_hc: Hyper,
-    mixer: Mixer,
-    router: Mat,
-    shared_gate: Vec<f32>,
-    sh_gate: Mat,
-    sh_up: Mat,
-    sh_down: Mat,
-    ple: Option<Ple>,
+pub(crate) struct Layer {
+    pub(crate) attn_hc: Hyper,
+    pub(crate) mlp_hc: Hyper,
+    pub(crate) mixer: Mixer,
+    pub(crate) router: Mat,
+    pub(crate) shared_gate: Vec<f32>,
+    pub(crate) sh_gate: Mat,
+    pub(crate) sh_up: Mat,
+    pub(crate) sh_down: Mat,
+    pub(crate) ple: Option<Ple>,
 }
 
 pub struct Weights {
-    pack: Pack,
-    ple_table: PleTable,
-    embed: Mat,
-    lm_head: Mat,
-    out_hc: Hyper,
-    layers: Vec<Layer>,
-    ple_hash: PleHash,
+    pub(crate) pack: Pack,
+    pub(crate) ple_table: PleTable,
+    pub(crate) embed: Mat,
+    pub(crate) lm_head: Mat,
+    pub(crate) out_hc: Hyper,
+    pub(crate) layers: Vec<Layer>,
+    pub(crate) ple_hash: PleHash,
 }
 
 /// 層ごとの状態
@@ -315,13 +315,31 @@ impl Weights {
         &self.pack.e8p
     }
 
+    /// 埋め込みの行 (回転を戻したもの)
+    pub(crate) fn embed_row(&self, tok: u32) -> Vec<f32> {
+        let mut x = vec![0.0; D];
+        self.embed.row(tok as usize, &mut x, self.e8p());
+        fwht128(&mut x);
+        x
+    }
+
+    /// PLE の n-gram 埋め込み (16 頭 x 128 = 2048)。ctx を tok の分だけ進める
+    pub(crate) fn ple_emb(&self, ctx: &mut [u32; NGRAM - 1], tok: u32) -> Vec<f32> {
+        let rows = self.ple_hash.rows(ctx, tok);
+        *ctx = [ctx[1], tok];
+        let hd = PLE_DIM / PLE_HEADS;
+        let mut emb = vec![0.0; PLE_DIM];
+        for (i, r) in rows.iter().enumerate() {
+            self.ple_table.row(*r as usize, &mut emb[i * hd..][..hd]);
+        }
+        emb
+    }
+
     /// 1トークン進めて logits を返す
     pub fn forward(&self, st: &mut State, tok: u32) -> Vec<f32> {
         assert!(st.pos < MAX_CTX, "ponytail: QSA の indexer は未実装なので {MAX_CTX} トークンまで");
         let e8p = self.e8p();
-        let mut x = vec![0.0; D];
-        self.embed.row(tok as usize, &mut x, e8p);
-        fwht128(&mut x);
+        let x = self.embed_row(tok);
         let mut h: Vec<f32> = (0..HC).flat_map(|_| x.iter().copied()).collect();
         for (il, l) in self.layers.iter().enumerate() {
             if let Some(ple) = &l.ple {
@@ -490,13 +508,7 @@ impl Weights {
 
     fn ple(&self, p: &Ple, st: &mut State, h: &[f32], tok: u32) -> Vec<f32> {
         let e8p = self.e8p();
-        let rows = self.ple_hash.rows(&st.ple_ctx, tok);
-        st.ple_ctx = [st.ple_ctx[1], tok];
-        let hd = PLE_DIM / PLE_HEADS;
-        let mut emb = vec![0.0; PLE_DIM];
-        for (i, r) in rows.iter().enumerate() {
-            self.ple_table.row(*r as usize, &mut emb[i * hd..][..hd]);
-        }
+        let emb = self.ple_emb(&mut st.ple_ctx, tok);
         let key = rms_group(&mv(&p.key, &emb, true, e8p), &p.norm_key, D);
         let value = mv(&p.value, &emb, true, e8p);
         let q = rms_group(h, &p.norm_query, D);

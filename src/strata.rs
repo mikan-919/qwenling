@@ -197,6 +197,7 @@ pub struct Pack {
     pub tensors: HashMap<String, Tensor>,
     pub experts: Vec<Expert>, // [層 * 256 + expert]
     pub e8p: Vec<[u8; 8]>,
+    pub sec4: &'static [u8], // expert の本体
 }
 
 impl Pack {
@@ -246,7 +247,7 @@ impl Pack {
             Some(t) => t.data.chunks_exact(8).map(|c| c.try_into().unwrap()).collect(),
             None => e8p_codebook(),
         };
-        Ok(Self { manifest, tensors, experts, e8p })
+        Ok(Self { manifest, tensors, experts, e8p, sec4: s4 })
     }
 
     pub fn get(&self, name: &str) -> &Tensor {
