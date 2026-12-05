@@ -35,15 +35,16 @@ fn main() {
     let pack = strata::Pack::open(&find(dir, |n| n.ends_with(".strata") && !n.contains("MTP") && !n.contains("Vision"))).unwrap();
     let ple = gguf::PleTable::open(&find(dir, |n| n.contains("PLE") && n.ends_with(".gguf"))).unwrap();
     let w = model::Weights::load(pack, ple);
-    let mut fwd: Box<dyn FnMut(u32) -> Vec<f32>> = if std::env::var_os("QWENLING_CPU").is_some() {
+    // fwd(toks) は toks を順に進め、logits [toks.len()][VOCAB] を返す
+    let mut fwd: Box<dyn FnMut(&[u32]) -> Vec<f32>> = if std::env::var_os("QWENLING_CPU").is_some() {
         let w: &'static model::Weights = Box::leak(Box::new(w));
         let mut st = model::State::new();
-        Box::new(move |t| w.forward(&mut st, t))
+        Box::new(move |ts: &[u32]| ts.iter().flat_map(|&t| w.forward(&mut st, t)).collect())
     } else {
         let mut g = gpu::Gpu::new(w);
         eprintln!("VRAM に {:.2} GB 載せた", g.vram as f64 / 1e9);
-        Box::new(move |t| {
-            let l = g.forward(t);
+        Box::new(move |ts: &[u32]| {
+            let l = g.forward(ts);
             if let Some(p) = &g.prof {
                 let mut v: Vec<_> = p.borrow().iter().map(|(k, v)| (k.clone(), *v)).collect();
                 v.sort_by(|a, b| b.1.total_cmp(&a.1));
@@ -75,9 +76,10 @@ fn main() {
 
     let t1 = Instant::now();
     let mut logits = vec![];
-    for &id in &ids {
-        logits = fwd(id);
+    for c in ids.chunks(gpu::NB) {
+        logits = fwd(c);
     }
+    let mut logits = logits.split_off(logits.len() - model::VOCAB);
     let prefill = t1.elapsed();
     let t2 = Instant::now();
     let (mut out, mut printed, mut n) = (vec![], 0, 0);
@@ -95,7 +97,7 @@ fn main() {
             std::io::stdout().flush().ok();
             printed = text.len();
         }
-        logits = fwd(next);
+        logits = fwd(&[next]);
     }
     println!();
     eprintln!(
@@ -108,15 +110,16 @@ fn main() {
 
 /// Strata の --jobs が書いた <id>.tf.bin (int32 rows, int32 K, ids[rows,K], logits[rows,K], lse[rows]) と、教師強制の logits を比べる。
 /// 各位置で、Strata の上位 K 語の log 確率の差と、1位の一致を数える
-fn compare_tf(fwd: &mut dyn FnMut(u32) -> Vec<f32>, ids: &[u32], path: &str) {
+fn compare_tf(fwd: &mut dyn FnMut(&[u32]) -> Vec<f32>, ids: &[u32], path: &str) {
     let b = std::fs::read(path).unwrap();
     let i32_at = |o: usize| i32::from_le_bytes(b[o..o + 4].try_into().unwrap());
     let f32_at = |o: usize| f32::from_le_bytes(b[o..o + 4].try_into().unwrap());
     let (rows, k) = (i32_at(0) as usize, i32_at(4) as usize);
     let (oi, ol, os) = (8, 8 + rows * k * 4, 8 + 2 * rows * k * 4);
     let (mut same, mut kl_sum, mut nll_s, mut nll_m, mut n_nll) = (0, 0f64, 0f64, 0f64, 0usize);
+    let all: Vec<f32> = ids[..rows].chunks(gpu::NB).flat_map(|c| fwd(c)).collect();
     for r in 0..rows {
-        let lg = fwd(ids[r]);
+        let lg = &all[r * model::VOCAB..][..model::VOCAB];
         let mx = lg.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
         let lse = mx + lg.iter().map(|v| (v - mx).exp()).sum::<f32>().ln();
         let top_s = i32_at(oi + r * k * 4) as usize;
