@@ -1,0 +1,539 @@
+//! Qwen4-35B-A3B のテキスト部の順伝播 (CPU、1トークンずつ)。
+//! 仕様は transformers の models/qwen4_moe/modeling_qwen4_moe.py に合わせている。
+//! 40 層のうち (i+1)%4==0 の層が full attention、残りが Gated DeltaNet。残差は hyper-connection で 4 本並べる。
+
+use crate::gguf::PleTable;
+use crate::strata::{Mat, Pack, fwht128};
+use rayon::prelude::*;
+
+pub const D: usize = 2048;
+pub const N_LAYER: usize = 40;
+pub const HC: usize = 4;
+pub const HCD: usize = HC * D;
+pub const VOCAB: usize = 248320;
+const EPS: f32 = 1e-6;
+// full attention
+const N_HEAD: usize = 16;
+const N_KV: usize = 2;
+const HD: usize = 256;
+const ROPE: usize = 64;
+const THETA: f32 = 1.0e7;
+// Gated DeltaNet
+const GK_HEADS: usize = 16;
+const GV_HEADS: usize = 32;
+const GDIM: usize = 128;
+const KEY_DIM: usize = GK_HEADS * GDIM;
+const VAL_DIM: usize = GV_HEADS * GDIM;
+const CONV_DIM: usize = 2 * KEY_DIM + VAL_DIM;
+// MoE
+const N_EXP: usize = 256;
+const TOP_K: usize = 8;
+const FF: usize = 512;
+// PLE (n-gram 埋め込み)。ple_layer_ids = [2] は layer_idx 1 を指す
+pub const PLE_LAYER: usize = 1;
+const NGRAM: usize = 3;
+const PLE_HEADS: usize = (NGRAM - 1) * 8;
+const PLE_DIM: usize = 2048;
+const PLE_CONV: usize = 4;
+pub const EOS: u32 = 248044;
+/// QSA の indexer は 2048 トークン (4 個ずつの塊 512 個) と末尾を選ぶ。それ以下の長さでは全トークンが選ばれ、密な注意と一致する
+pub const MAX_CTX: usize = 2048;
+
+pub fn is_full(il: usize) -> bool {
+    (il + 1) % 4 == 0
+}
+
+fn silu(x: f32) -> f32 {
+    x / (1.0 + (-x).exp())
+}
+fn sigmoid(x: f32) -> f32 {
+    1.0 / (1.0 + (-x).exp())
+}
+fn softplus(x: f32) -> f32 {
+    if x > 20.0 { x } else { x.exp().ln_1p() }
+}
+
+/// group ごとの RMSNorm。重みは (1 + w) で掛ける (Qwen4MoeTextRMSNorm)
+fn rms_group(x: &[f32], w: &[f32], group: usize) -> Vec<f32> {
+    let mut out = vec![0.0; x.len()];
+    for ((o, x), w) in out.chunks_mut(group).zip(x.chunks(group)).zip(w.chunks(group)) {
+        let r = 1.0 / (x.iter().map(|v| v * v).sum::<f32>() / group as f32 + EPS).sqrt();
+        o.iter_mut().zip(x).zip(w).for_each(|((o, x), w)| *o = x * r * (1.0 + w));
+    }
+    out
+}
+
+/// 回転済みの行列は fwht128 した入力で掛ける
+fn mv(m: &Mat, x: &[f32], rot: bool, e8p: &[[u8; 8]]) -> Vec<f32> {
+    let mut y = vec![0.0; m.rows()];
+    if rot {
+        let mut xr = x.to_vec();
+        fwht128(&mut xr);
+        m.matvec(&xr, &mut y, e8p);
+    } else {
+        m.matvec(x, &mut y, e8p);
+    }
+    y
+}
+
+struct Hyper {
+    norm: Vec<f32>,
+    down: Mat,
+    up: Mat,
+    inject: Option<Mat>,
+}
+
+impl Hyper {
+    fn load(p: &Pack, pre: &str, inject: bool) -> Self {
+        Self {
+            norm: p.f32s(&format!("{pre}.hc_norm.weight")),
+            down: p.mat(&format!("{pre}.input_mix_weight_down.weight")),
+            up: p.mat(&format!("{pre}.input_mix_weight_up.weight")),
+            inject: inject.then(|| p.mat(&format!("{pre}.block_inject_weight.weight"))),
+        }
+    }
+
+    /// (混ぜた入力 [D], 注入の重み [HC])
+    fn mix(&self, h: &[f32], e8p: &[[u8; 8]]) -> (Vec<f32>, [f32; HC]) {
+        let hn = rms_group(h, &self.norm, D);
+        let w: Vec<f32> = mv(&self.down, &hn, true, e8p).iter().map(|v| silu(v / HC as f32)).collect();
+        let w = mv(&self.up, &w, true, e8p);
+        let mut mixed = vec![0.0; D];
+        for s in 0..HC {
+            for i in 0..D {
+                mixed[i] += sigmoid(w[s * D + i]) * hn[s * D + i] / HC as f32;
+            }
+        }
+        let mut inj = [0.0; HC];
+        if let Some(m) = &self.inject {
+            let v = mv(m, &hn, true, e8p);
+            (0..HC).for_each(|s| inj[s] = 2.0 * sigmoid(v[s] / HC as f32));
+        }
+        (mixed, inj)
+    }
+}
+
+fn inject(h: &mut [f32], out: &[f32], inj: &[f32; HC]) {
+    for s in 0..HC {
+        h[s * D..][..D].iter_mut().zip(out).for_each(|(h, o)| *h += o * inj[s]);
+    }
+}
+
+enum Mixer {
+    Gdn { qkv: Mat, z: Mat, a: Mat, b: Mat, out: Mat, a_neg: Vec<f32>, dt_bias: Vec<f32>, conv: Vec<f32>, norm: Vec<f32> },
+    Attn { q: Mat, k: Mat, v: Mat, o: Mat, q_norm: Vec<f32>, k_norm: Vec<f32> },
+}
+
+struct Ple {
+    key: Mat,
+    value: Mat,
+    conv: Vec<f32>, // [HCD, PLE_CONV]
+    norm_key: Vec<f32>,
+    norm_query: Vec<f32>,
+    norm_conv: Vec<f32>,
+}
+
+struct Layer {
+    attn_hc: Hyper,
+    mlp_hc: Hyper,
+    mixer: Mixer,
+    router: Mat,
+    shared_gate: Vec<f32>,
+    sh_gate: Mat,
+    sh_up: Mat,
+    sh_down: Mat,
+    ple: Option<Ple>,
+}
+
+pub struct Weights {
+    pack: Pack,
+    ple_table: PleTable,
+    embed: Mat,
+    lm_head: Mat,
+    out_hc: Hyper,
+    layers: Vec<Layer>,
+    ple_hash: PleHash,
+}
+
+/// 層ごとの状態
+enum LayerState {
+    Gdn { conv: Vec<[f32; PLE_CONV - 1]>, s: Vec<f32> }, // conv: [CONV_DIM] の直前3トークン、s: [GV_HEADS, GDIM(k), GDIM(v)]
+    Attn { k: Vec<f32>, v: Vec<f32> },                   // [pos, N_KV*HD]
+}
+
+pub struct State {
+    pub pos: usize,
+    layers: Vec<LayerState>,
+    ple_ctx: [u32; NGRAM - 1],
+    ple_conv: Vec<f32>, // 直前 (PLE_CONV-1)*NGRAM トークン分の norm_conv 出力 [9, HCD] (古い順)
+}
+
+impl State {
+    pub fn new() -> Self {
+        let layers = (0..N_LAYER)
+            .map(|il| {
+                if is_full(il) {
+                    LayerState::Attn { k: vec![], v: vec![] }
+                } else {
+                    LayerState::Gdn { conv: vec![[0.0; 3]; CONV_DIM], s: vec![0.0; GV_HEADS * GDIM * GDIM] }
+                }
+            })
+            .collect();
+        Self { pos: 0, layers, ple_ctx: [EOS; NGRAM - 1], ple_conv: vec![0.0; (PLE_CONV - 1) * NGRAM * HCD] }
+    }
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Qwen4MoeTextNGramEmbedding の hash。transformers の _build_layer_multipliers と _find_nth_prime_after に合わせる
+pub struct PleHash {
+    mult: [u64; NGRAM],
+    vocab: [u64; PLE_HEADS],
+    offset: [u64; PLE_HEADS],
+}
+
+impl PleHash {
+    pub fn new(vocab_base: u64, seed: u64, ple_index: u64) -> Self {
+        fn splitmix(v: u64) -> u64 {
+            let v = v.wrapping_add(0x9E3779B97F4A7C15);
+            let v = (v ^ (v >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
+            let v = (v ^ (v >> 27)).wrapping_mul(0x94D049BB133111EB);
+            v ^ (v >> 31)
+        }
+        fn is_prime(v: u64) -> bool {
+            v >= 2 && (v == 2 || (v % 2 != 0 && (3..).step_by(2).take_while(|d| d * d <= v).all(|d| v % d != 0)))
+        }
+        let half = (((1u64 << 63) - 1) / VOCAB as u64 / 2).max(1);
+        let base = seed + 10007 * ple_index;
+        let mult = std::array::from_fn(|i| 2 * (splitmix(base.wrapping_add(0x9E3779B97F4A7C15u64.wrapping_mul(i as u64 + 1))) % half) + 1);
+        let (mut vocab, mut offset, mut total, mut p) = ([0; PLE_HEADS], [0; PLE_HEADS], 0, vocab_base - 1);
+        for h in 0..PLE_HEADS {
+            // 頭 h の大きさは base-1 の後の (ple_index*16 + h + 1) 番目の素数。ple_index は 0 なので順に次の素数を取ればよい
+            assert_eq!(ple_index, 0);
+            p += 1;
+            while !is_prime(p) {
+                p += 1;
+            }
+            vocab[h] = p;
+            offset[h] = total;
+            total += p;
+        }
+        Self { mult, vocab, offset }
+    }
+
+    /// 現在のトークン tok と直前の ctx (古い順) から、16 個の表の行番号を求める。EOS を挟んだ文脈は EOS に置き換える
+    pub fn rows(&self, ctx: &[u32; NGRAM - 1], tok: u32) -> [u64; PLE_HEADS] {
+        let hist = [ctx[0], ctx[1], tok];
+        let p = NGRAM - 1;
+        let sh: [u64; NGRAM] = std::array::from_fn(|s| if (p - s..p).any(|q| hist[q] == EOS) { EOS as u64 } else { hist[p - s] as u64 });
+        let mut out = [0; PLE_HEADS];
+        for g in 2..=NGRAM {
+            let mut mixed = sh[0].wrapping_mul(self.mult[0]);
+            for pos in 1..g {
+                mixed ^= sh[pos].wrapping_mul(self.mult[pos]);
+            }
+            for hh in 0..8 {
+                let head = (g - 2) * 8 + hh;
+                out[head] = mixed % self.vocab[head] + self.offset[head];
+            }
+        }
+        out
+    }
+}
+
+impl Weights {
+    pub fn load(pack: Pack, ple_table: PleTable) -> Self {
+        let lm = "model.language_model.";
+        let p = &pack;
+        let layers = (0..N_LAYER)
+            .map(|il| {
+                let pre = format!("{lm}layers.{il}.");
+                let m = |n: &str| p.mat(&format!("{pre}{n}"));
+                let f = |n: &str| p.f32s(&format!("{pre}{n}"));
+                let mixer = if is_full(il) {
+                    Mixer::Attn {
+                        q: m("self_attn.q_proj.weight"),
+                        k: m("self_attn.k_proj.weight"),
+                        v: m("self_attn.v_proj.weight"),
+                        o: m("self_attn.o_proj.weight"),
+                        q_norm: f("self_attn.q_norm.weight"),
+                        k_norm: f("self_attn.k_norm.weight"),
+                    }
+                } else {
+                    Mixer::Gdn {
+                        qkv: m("linear_attn.in_proj_qkv.weight"),
+                        z: m("linear_attn.in_proj_z.weight"),
+                        a: m("linear_attn.in_proj_a.weight"),
+                        b: m("linear_attn.in_proj_b.weight"),
+                        out: m("linear_attn.out_proj.weight"),
+                        a_neg: f("linear_attn.A_log").iter().map(|v| -v.exp()).collect(),
+                        dt_bias: f("linear_attn.dt_bias"),
+                        conv: f("linear_attn.conv1d.weight"),
+                        norm: f("linear_attn.norm.weight"),
+                    }
+                };
+                let ple = (il == PLE_LAYER).then(|| Ple {
+                    key: m("ple.key_proj.weight"),
+                    value: m("ple.value_proj.weight"),
+                    conv: f("ple.conv1d.weight"),
+                    norm_key: f("ple.norm_key.weight"),
+                    norm_query: f("ple.norm_query.weight"),
+                    norm_conv: f("ple.norm_conv.weight"),
+                });
+                Layer {
+                    attn_hc: Hyper::load(p, &format!("{pre}attn_hyper_connection"), true),
+                    mlp_hc: Hyper::load(p, &format!("{pre}mlp_hyper_connection"), true),
+                    mixer,
+                    router: m("mlp.gate.weight"),
+                    shared_gate: f("mlp.shared_expert_gate.weight"),
+                    sh_gate: m("mlp.shared_expert.gate_proj.weight"),
+                    sh_up: m("mlp.shared_expert.up_proj.weight"),
+                    sh_down: m("mlp.shared_expert.down_proj.weight"),
+                    ple,
+                }
+            })
+            .collect();
+        let tc = &pack.manifest["config"]["text_config"];
+        let vocab_base = tc["ngram_vocab_size_base"].as_u64().unwrap_or(10_000_000);
+        let seed = tc["seed"].as_u64().unwrap_or(1234);
+        Self {
+            embed: pack.mat(&format!("{lm}embed_tokens.weight")),
+            lm_head: pack.mat("lm_head.weight"),
+            out_hc: Hyper::load(&pack, &format!("{lm}hyper_connection_mixer"), false),
+            layers,
+            ple_hash: PleHash::new(vocab_base, seed, 0),
+            pack,
+            ple_table,
+        }
+    }
+
+    fn e8p(&self) -> &[[u8; 8]] {
+        &self.pack.e8p
+    }
+
+    /// 1トークン進めて logits を返す
+    pub fn forward(&self, st: &mut State, tok: u32) -> Vec<f32> {
+        assert!(st.pos < MAX_CTX, "ponytail: QSA の indexer は未実装なので {MAX_CTX} トークンまで");
+        let e8p = self.e8p();
+        let mut x = vec![0.0; D];
+        self.embed.row(tok as usize, &mut x, e8p);
+        fwht128(&mut x);
+        let mut h: Vec<f32> = (0..HC).flat_map(|_| x.iter().copied()).collect();
+        for (il, l) in self.layers.iter().enumerate() {
+            if let Some(ple) = &l.ple {
+                let add = self.ple(ple, st, &h, tok);
+                h.iter_mut().zip(&add).for_each(|(h, a)| *h += a);
+            }
+            let (xin, inj) = l.attn_hc.mix(&h, e8p);
+            let out = match (&l.mixer, &mut st.layers[il]) {
+                (m @ Mixer::Gdn { .. }, LayerState::Gdn { conv, s }) => self.gdn(m, conv, s, &xin),
+                (m @ Mixer::Attn { .. }, LayerState::Attn { k, v }) => self.attn(m, k, v, st.pos, &xin),
+                _ => unreachable!(),
+            };
+            inject(&mut h, &out, &inj);
+            let (xin, inj) = l.mlp_hc.mix(&h, e8p);
+            let out = self.moe(l, il, &xin);
+            inject(&mut h, &out, &inj);
+        }
+        st.pos += 1;
+        let (y, _) = self.out_hc.mix(&h, e8p);
+        mv(&self.lm_head, &y, true, e8p)
+    }
+
+    fn gdn(&self, m: &Mixer, conv_st: &mut [[f32; 3]], s: &mut [f32], x: &[f32]) -> Vec<f32> {
+        let Mixer::Gdn { qkv, z, a, b, out, a_neg, dt_bias, conv, norm } = m else { unreachable!() };
+        let e8p = self.e8p();
+        let raw = mv(qkv, x, true, e8p);
+        let z = mv(z, x, true, e8p);
+        let a = mv(a, x, false, e8p);
+        let b = mv(b, x, false, e8p);
+        // 因果的な深さ方向の畳み込み (幅 4) と silu。conv の重みは [ch, 4] で、最後が現在のトークン
+        let mut c = vec![0.0; CONV_DIM];
+        for ch in 0..CONV_DIM {
+            let w = &conv[ch * 4..][..4];
+            let hs = &mut conv_st[ch];
+            c[ch] = silu(w[0] * hs[0] + w[1] * hs[1] + w[2] * hs[2] + w[3] * raw[ch]);
+            *hs = [hs[1], hs[2], raw[ch]];
+        }
+        let (q, rest) = c.split_at_mut(KEY_DIM);
+        let (k, v) = rest.split_at_mut(KEY_DIM);
+        let l2 = |v: &mut [f32], scale: f32| {
+            let r = 1.0 / (v.iter().map(|a| a * a).sum::<f32>() + 1e-6).sqrt() * scale;
+            v.iter_mut().for_each(|a| *a *= r);
+        };
+        q.chunks_mut(GDIM).for_each(|q| l2(q, 1.0 / (GDIM as f32).sqrt()));
+        k.chunks_mut(GDIM).for_each(|k| l2(k, 1.0));
+        let mut o = vec![0.0; VAL_DIM];
+        o.par_chunks_mut(GDIM).zip(s.par_chunks_mut(GDIM * GDIM)).enumerate().for_each(|(hv, (o, s))| {
+            let hk = hv / (GV_HEADS / GK_HEADS);
+            let (q, k, v) = (&q[hk * GDIM..][..GDIM], &k[hk * GDIM..][..GDIM], &v[hv * GDIM..][..GDIM]);
+            let decay = (a_neg[hv] * softplus(a[hv] + dt_bias[hv])).exp();
+            let beta = sigmoid(b[hv]);
+            s.iter_mut().for_each(|x| *x *= decay);
+            // kv_mem[j] = sum_i S[i][j] k[i]
+            let mut mem = [0f32; GDIM];
+            for i in 0..GDIM {
+                let row = &s[i * GDIM..][..GDIM];
+                mem.iter_mut().zip(row).for_each(|(m, r)| *m += r * k[i]);
+            }
+            let delta: Vec<f32> = (0..GDIM).map(|j| (v[j] - mem[j]) * beta).collect();
+            for i in 0..GDIM {
+                let row = &mut s[i * GDIM..][..GDIM];
+                row.iter_mut().zip(&delta).for_each(|(r, d)| *r += k[i] * d);
+            }
+            o.iter_mut().for_each(|x| *x = 0.0);
+            for i in 0..GDIM {
+                let row = &s[i * GDIM..][..GDIM];
+                o.iter_mut().zip(row).for_each(|(o, r)| *o += r * q[i]);
+            }
+            // gated RMSNorm: 重みはそのまま掛け (1 + w ではない)、出力ゲートは sigmoid
+            let r = 1.0 / (o.iter().map(|a| a * a).sum::<f32>() / GDIM as f32 + EPS).sqrt();
+            let zz = &z[hv * GDIM..][..GDIM];
+            o.iter_mut().zip(norm).zip(zz).for_each(|((o, w), z)| *o = *o * r * w * sigmoid(*z));
+        });
+        mv(out, &o, true, e8p)
+    }
+
+    fn attn(&self, m: &Mixer, kc: &mut Vec<f32>, vc: &mut Vec<f32>, pos: usize, x: &[f32]) -> Vec<f32> {
+        let Mixer::Attn { q, k, v, o, q_norm, k_norm } = m else { unreachable!() };
+        let e8p = self.e8p();
+        let qg = mv(q, x, true, e8p); // 頭ごとに [query 256, gate 256]
+        let mut kk = mv(k, x, true, e8p);
+        let vv = mv(v, x, true, e8p);
+        let rope = |x: &mut [f32]| {
+            for i in 0..ROPE / 2 {
+                let f = pos as f32 * THETA.powf(-((2 * i) as f32) / ROPE as f32);
+                let (s, c) = f.sin_cos();
+                let (a, b) = (x[i], x[i + ROPE / 2]);
+                x[i] = a * c - b * s;
+                x[i + ROPE / 2] = b * c + a * s;
+            }
+        };
+        let mut qs = vec![0.0; N_HEAD * HD];
+        for hh in 0..N_HEAD {
+            let qn = rms_group(&qg[hh * 2 * HD..][..HD], q_norm, HD);
+            qs[hh * HD..][..HD].copy_from_slice(&qn);
+            rope(&mut qs[hh * HD..][..HD]);
+        }
+        for hh in 0..N_KV {
+            let kn = rms_group(&kk[hh * HD..][..HD], k_norm, HD);
+            kk[hh * HD..][..HD].copy_from_slice(&kn);
+            rope(&mut kk[hh * HD..][..HD]);
+        }
+        kc.extend_from_slice(&kk);
+        vc.extend_from_slice(&vv);
+        let n = pos + 1;
+        let mut out = vec![0.0; N_HEAD * HD];
+        out.par_chunks_mut(HD).enumerate().for_each(|(hh, out)| {
+            let kh = hh / (N_HEAD / N_KV);
+            let q = &qs[hh * HD..][..HD];
+            let mut sc: Vec<f32> =
+                (0..n).map(|t| kc[t * N_KV * HD + kh * HD..][..HD].iter().zip(q).map(|(a, b)| a * b).sum::<f32>() / (HD as f32).sqrt()).collect();
+            let mx = sc.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+            sc.iter_mut().for_each(|s| *s = (*s - mx).exp());
+            let sum: f32 = sc.iter().sum();
+            for (t, p) in sc.iter().enumerate() {
+                out.iter_mut().zip(&vc[t * N_KV * HD + kh * HD..][..HD]).for_each(|(o, v)| *o += p / sum * v);
+            }
+            let g = &qg[hh * 2 * HD + HD..][..HD];
+            out.iter_mut().zip(g).for_each(|(o, g)| *o *= sigmoid(*g));
+        });
+        mv(o, &out, true, e8p)
+    }
+
+    fn moe(&self, l: &Layer, il: usize, x: &[f32]) -> Vec<f32> {
+        let e8p = self.e8p();
+        let logits = mv(&l.router, x, false, e8p);
+        let mx = logits.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+        let mut idx: Vec<usize> = (0..N_EXP).collect();
+        idx.sort_by(|&a, &b| logits[b].total_cmp(&logits[a]));
+        let top = &idx[..TOP_K];
+        let ws: Vec<f32> = top.iter().map(|&e| (logits[e] - mx).exp()).collect();
+        let wsum: f32 = ws.iter().sum();
+        let mut xr = x.to_vec();
+        fwht128(&mut xr);
+        let outs: Vec<Vec<f32>> = top
+            .par_iter()
+            .map(|&e| {
+                let ex = &self.pack.experts[il * N_EXP + e];
+                let (gb, db) = (D / 256 * crate::strata::sb_bytes(ex.gu), FF / 256 * crate::strata::sb_bytes(ex.dn));
+                let w = &ex.body[2 * FF..];
+                let mut act = vec![0.0; FF];
+                for i in 0..FF {
+                    let g = crate::strata::dot_row(ex.gu, &w[i * gb..][..gb], &xr, e8p);
+                    let u = crate::strata::dot_row(ex.gu, &w[(FF + i) * gb..][..gb], &xr, e8p);
+                    let sxd = crate::strata::f16(u16::from_le_bytes([ex.body[2 * i], ex.body[2 * i + 1]]));
+                    act[i] = silu(g) * u / sxd;
+                }
+                fwht128(&mut act);
+                let dn = &ex.body[ex.dn_off..];
+                (0..D).map(|r| crate::strata::dot_row(ex.dn, &dn[r * db..][..db], &act, e8p)).collect()
+            })
+            .collect();
+        let mut y = vec![0.0; D];
+        for (o, w) in outs.iter().zip(&ws) {
+            y.iter_mut().zip(o).for_each(|(y, o)| *y += o * w / wsum);
+        }
+        // 共有 expert
+        let g = mv(&l.sh_gate, x, true, e8p);
+        let u = mv(&l.sh_up, x, true, e8p);
+        let act: Vec<f32> = g.iter().zip(&u).map(|(g, u)| silu(*g) * u).collect();
+        let sh = mv(&l.sh_down, &act, true, e8p);
+        let sg = sigmoid(l.shared_gate.iter().zip(x).map(|(a, b)| a * b).sum());
+        y.iter_mut().zip(&sh).for_each(|(y, s)| *y += sg * s);
+        y
+    }
+
+    fn ple(&self, p: &Ple, st: &mut State, h: &[f32], tok: u32) -> Vec<f32> {
+        let e8p = self.e8p();
+        let rows = self.ple_hash.rows(&st.ple_ctx, tok);
+        st.ple_ctx = [st.ple_ctx[1], tok];
+        let hd = PLE_DIM / PLE_HEADS;
+        let mut emb = vec![0.0; PLE_DIM];
+        for (i, r) in rows.iter().enumerate() {
+            self.ple_table.row(*r as usize, &mut emb[i * hd..][..hd]);
+        }
+        let key = rms_group(&mv(&p.key, &emb, true, e8p), &p.norm_key, D);
+        let value = mv(&p.value, &emb, true, e8p);
+        let q = rms_group(h, &p.norm_query, D);
+        let mut gv = vec![0.0; HCD];
+        for s in 0..HC {
+            let g: f32 = key[s * D..][..D].iter().zip(&q[s * D..][..D]).map(|(a, b)| a * b).sum::<f32>() / (D as f32).sqrt();
+            let g = g.abs().max(1e-6).sqrt() * g.signum();
+            let sg = sigmoid(g);
+            gv[s * D..][..D].iter_mut().zip(&value).for_each(|(o, v)| *o = sg * v);
+        }
+        let gvn = rms_group(&gv, &p.norm_conv, D);
+        // 幅 4、間隔 NGRAM の因果的な畳み込み。履歴は 9 トークン分で、重み k は t - (3-k)*3 のトークンに掛かる
+        let hist = &mut st.ple_conv;
+        let past = |back: usize, ch: usize| hist[(9 - back) * HCD + ch];
+        let mut out = gv.clone();
+        for ch in 0..HCD {
+            let w = &p.conv[ch * PLE_CONV..][..PLE_CONV];
+            let c = w[0] * past(9, ch) + w[1] * past(6, ch) + w[2] * past(3, ch) + w[3] * gvn[ch];
+            out[ch] += silu(c);
+        }
+        hist.copy_within(HCD.., 0);
+        hist[8 * HCD..].copy_from_slice(&gvn);
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// PLE-Q4.gguf の qwen4exp.ple.* に書かれた値と一致する
+    #[test]
+    fn ple_hash_matches_gguf_metadata() {
+        let h = PleHash::new(10_000_000, 1234, 0);
+        assert_eq!(h.mult, [23703573157769, 20109073645365, 8052911324071]);
+        assert_eq!(h.vocab[..3], [10000019, 10000079, 10000103]);
+        assert_eq!(h.vocab[15], 10000339);
+        assert_eq!(h.offset[15], 150002747);
+    }
+}
