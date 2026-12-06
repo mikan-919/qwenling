@@ -1,4 +1,4 @@
-//! qwenling: Qwen4-35B-A3B を動かす。貪欲法で質問に答える (単発モード / 対話モード)。
+//! qwenling: Qwen4-35B-A3B を動かす。貪欲法で質問に答える (単発 / 対話 / OpenAI 互換 HTTP サーバー)。
 //! 既定は GPU (RTX 5060 Ti sm_120 最適化) で、QWENLING_CPU=1 なら CPU の参照実装を使う。
 //!
 //! 単発モード:
@@ -8,12 +8,16 @@
 //!   qwenling <重みのディレクトリ>
 //!   qwenling <重みのディレクトリ> --chat|-i [xhigh|high|low|off] [最大トークン数]
 //!
+//! サーバーモード (OpenAI 互換 HTTP API):
+//!   qwenling <重みのディレクトリ> --serve|-s [host:port|port] [xhigh|high|low|off] [最大トークン数]
+//!
 //! ディレクトリには *.strata (Compact など)、*PLE*.gguf、tokenizer.json を置く。
 //! QWENLING_DFLY=<DFly2 の model.safetensors> を付けると、DFly2 の草稿で投機的デコードをする (GPU のみ)。
 
 mod gguf;
 mod gpu;
 mod model;
+mod server;
 mod strata;
 
 use std::io::{self, BufRead, IsTerminal, Write};
@@ -28,14 +32,25 @@ fn find(dir: &Path, pred: impl Fn(&str) -> bool) -> std::path::PathBuf {
         .unwrap_or_else(|| panic!("{} に必要なファイルがない", dir.display()))
 }
 
-fn valid_effort(e: &str) -> bool {
+pub(crate) fn valid_effort(e: &str) -> bool {
     matches!(e, "xhigh" | "high" | "low" | "off")
+}
+
+fn normalize_bind(s: &str) -> String {
+    if s.starts_with(':') {
+        format!("127.0.0.1{s}")
+    } else if s.parse::<u16>().is_ok() {
+        format!("127.0.0.1:{s}")
+    } else {
+        s.to_string()
+    }
 }
 
 fn print_usage() {
     eprintln!("使い方:");
-    eprintln!("  単発: qwenling <重みのディレクトリ> <質問> [xhigh|high|low|off] [最大トークン数]");
-    eprintln!("  対話: qwenling <重みのディレクトリ> [--chat|-i] [xhigh|high|low|off] [最大トークン数]");
+    eprintln!("  単発:     qwenling <重みのディレクトリ> <質問> [xhigh|high|low|off] [最大トークン数]");
+    eprintln!("  対話:     qwenling <重みのディレクトリ> [--chat|-i] [xhigh|high|low|off] [最大トークン数]");
+    eprintln!("  サーバー: qwenling <重みのディレクトリ> --serve|-s [host:port|port] [xhigh|high|low|off] [最大トークン数]");
 }
 
 fn print_chat_help() {
@@ -53,6 +68,7 @@ fn print_chat_help() {
 enum Mode {
     OneShot { prompt: String, effort: String, max_new: usize },
     Chat { effort: String, max_new: usize },
+    Serve { bind: String, effort: String, max_new: usize },
 }
 
 fn parse_args(args: &[String]) -> Mode {
@@ -72,6 +88,19 @@ fn parse_args(args: &[String]) -> Mode {
         let max_new = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(512usize).max(1);
         return Mode::Chat { effort: effort.into(), max_new };
     }
+    if matches!(args[2].as_str(), "-s" | "--serve" | "--server") {
+        let (bind, eff_idx) = match args.get(3).map(String::as_str) {
+            Some(s) if !valid_effort(s) => (normalize_bind(s), 4),
+            _ => ("127.0.0.1:8080".into(), 3),
+        };
+        let effort = args.get(eff_idx).map(String::as_str).unwrap_or("low");
+        if !valid_effort(effort) {
+            eprintln!("不正な reasoning_effort: {effort} (xhigh|high|low|off を指定してください)");
+            std::process::exit(2);
+        }
+        let max_new = args.get(eff_idx + 1).and_then(|s| s.parse().ok()).unwrap_or(512usize).max(1);
+        return Mode::Serve { bind, effort: effort.into(), max_new };
+    }
     let effort = args.get(3).map(String::as_str).unwrap_or("low");
     if !valid_effort(effort) {
         eprintln!("不正な reasoning_effort: {effort} (xhigh|high|low|off を指定してください)");
@@ -87,6 +116,7 @@ struct StreamPrinter<'a> {
     out: Vec<u32>,
     printed: usize,
     dim_think: bool,
+    dim_active: bool,
     in_think: bool,
     closed_think: bool,
 }
@@ -94,14 +124,14 @@ struct StreamPrinter<'a> {
 impl<'a> StreamPrinter<'a> {
     fn new(tok: &'a tokenizers::Tokenizer, effort: &str, dim_think: bool) -> Self {
         let in_think = effort != "off";
-        if dim_think && in_think {
-            print!("\x1b[2m");
-            io::stdout().flush().ok();
-        }
-        Self { tok, out: Vec::new(), printed: 0, dim_think, in_think, closed_think: !in_think }
+        Self { tok, out: Vec::new(), printed: 0, dim_think, dim_active: false, in_think, closed_think: !in_think }
     }
 
     fn push(&mut self, id: u32) {
+        if self.dim_think && self.in_think && !self.dim_active {
+            print!("\x1b[2m");
+            self.dim_active = true;
+        }
         self.out.push(id);
         let text = self.tok.decode(&self.out, false).unwrap();
         if !text.ends_with('\u{FFFD}') {
@@ -117,8 +147,9 @@ impl<'a> StreamPrinter<'a> {
         if self.in_think {
             if let Some(pos) = chunk.find("</think>") {
                 let end = pos + "</think>".len();
-                if self.dim_think {
+                if self.dim_active {
                     print!("{}\x1b[0m{}", &chunk[..end], &chunk[end..]);
+                    self.dim_active = false;
                 } else {
                     print!("{chunk}");
                 }
@@ -140,7 +171,7 @@ impl<'a> StreamPrinter<'a> {
                 self.write_chunk(&text[self.printed..]);
             }
         }
-        if self.dim_think && self.in_think {
+        if self.dim_active {
             print!("\x1b[0m");
         }
         println!();
@@ -187,6 +218,18 @@ fn build_turn_ids(
     ids
 }
 
+pub(crate) struct GenResult {
+    pub(crate) prefill_toks: usize,
+    pub(crate) prefill_dur: Duration,
+    pub(crate) gen_toks: usize,
+    pub(crate) gen_dur: Duration,
+    pub(crate) turn_rounds: usize,
+    pub(crate) committed: Vec<u32>,
+    pub(crate) unfed: Vec<u32>,
+    pub(crate) hit_stop_tok: bool,
+    pub(crate) hit_ctx_limit: bool,
+}
+
 struct TurnOpts<'a> {
     tok: &'a tokenizers::Tokenizer,
     stops: &'a [u32; 2],
@@ -195,29 +238,33 @@ struct TurnOpts<'a> {
     dim_think: bool,
 }
 
-/// GPU で 1 ターン分の Prefill + 貪欲生成を実行する (単発/対話・DFly2 有無すべて共通)。
-/// ターン終了時、出力済みトークン以外の余分なトークン (stop 以降の草稿など) は絶対に KV/GDN に確定しない。
-fn run_turn_gpu(g: &mut gpu::Gpu, ids: &[u32], opts: &TurnOpts<'_>) -> TurnStats {
-    let TurnOpts { tok, stops, effort, max_new, dim_think } = *opts;
+/// GPU で 1 ターン分の Prefill + 貪欲生成を実行する (単発/対話/サーバー・DFly2 有無すべて共通)。
+/// on_token が false を返すと即座に生成を中断する (stop 文字列一致やクライアント切断時)。
+/// ターン終了時、実際に KV/GDN へ確定された全トークンを committed に厳密記録する。
+fn generate_gpu(g: &mut gpu::Gpu, ids: &[u32], stops: &[u32; 2], max_new: usize, mut on_token: impl FnMut(u32) -> bool) -> GenResult {
+    let start_pos = g.pos;
+    let mut committed = Vec::with_capacity(ids.len() + max_new);
     let t1 = Instant::now();
     let first = g.prefill_prompt(ids);
     let prefill_dur = t1.elapsed();
+    committed.extend_from_slice(ids);
 
     let t2 = Instant::now();
-    let mut printer = StreamPrinter::new(tok, effort, dim_think);
     let mut n = 0usize;
     let mut turn_rounds = 0usize;
     let mut unfed = Vec::new();
+    let mut hit_stop_tok = false;
     let mut hit_ctx_limit = false;
 
-    if max_new == 0 || stops.contains(&first) {
-        // 何も生成せず終了 (first は stop なので未入力のまま)
+    if max_new == 0 {
+        // 何も生成しない
+    } else if stops.contains(&first) {
+        hit_stop_tok = true;
     } else if !g.has_dfly() {
         let mut next = first;
         loop {
-            printer.push(next);
             n += 1;
-            if n >= max_new {
+            if !on_token(next) || n >= max_new {
                 unfed.push(next);
                 break;
             }
@@ -226,8 +273,10 @@ fn run_turn_gpu(g: &mut gpu::Gpu, ids: &[u32], opts: &TurnOpts<'_>) -> TurnStats
                 hit_ctx_limit = true;
                 break;
             }
+            committed.push(next);
             next = g.step_single(next);
             if stops.contains(&next) {
+                hit_stop_tok = true;
                 break;
             }
         }
@@ -239,9 +288,8 @@ fn run_turn_gpu(g: &mut gpu::Gpu, ids: &[u32], opts: &TurnOpts<'_>) -> TurnStats
             g.start_draft_only(anchor);
             draft_running = true;
         }
-        printer.push(anchor);
         n += 1;
-        if n >= max_new {
+        if !on_token(anchor) || n >= max_new {
             unfed.push(anchor);
         } else {
             loop {
@@ -270,39 +318,62 @@ fn run_turn_gpu(g: &mut gpu::Gpu, ids: &[u32], opts: &TurnOpts<'_>) -> TurnStats
 
                     if hit_stop {
                         // anchor + accepted[0..emit_cnt] のみ厳密に確定 (stop 以降を確定させない!)
-                        g.commit_only(&toks[..1 + emit_cnt]);
+                        let commit_slice = &toks[..1 + emit_cnt];
+                        g.commit_only(commit_slice);
+                        committed.extend_from_slice(commit_slice);
                         turn_rounds += 1;
                         for &tk in &accepted[..emit_cnt] {
-                            printer.push(tk);
+                            n += 1;
+                            if !on_token(tk) {
+                                break;
+                            }
                         }
+                        hit_stop_tok = true;
                         break;
                     } else if n + emit_cnt >= max_new {
                         if emit_cnt < keep {
-                            g.commit_only(&toks[..1 + emit_cnt]);
+                            let commit_slice = &toks[..1 + emit_cnt];
+                            g.commit_only(commit_slice);
+                            committed.extend_from_slice(commit_slice);
                         } else {
-                            g.commit_only(&toks[..keep]);
+                            let commit_slice = &toks[..keep];
+                            g.commit_only(commit_slice);
+                            committed.extend_from_slice(commit_slice);
                             unfed.push(accepted[keep - 1]);
                         }
                         turn_rounds += 1;
                         for &tk in &accepted[..emit_cnt] {
-                            printer.push(tk);
+                            n += 1;
+                            if !on_token(tk) {
+                                break;
+                            }
                         }
                         break;
                     } else {
                         let next_anchor = accepted[keep - 1];
+                        let commit_slice = &toks[..keep];
                         if g.pos + keep + gpu::NB <= model::MAX_CTX {
                             // commit + 次の草稿を 1 本の CUDA Graph で即座に非同期起動し、その裏で CPU が出力を行う！
-                            g.start_commit_and_draft(&toks[..keep], next_anchor);
+                            g.start_commit_and_draft(commit_slice, next_anchor);
                             draft_running = true;
                         } else {
-                            g.commit_only(&toks[..keep]);
+                            g.commit_only(commit_slice);
                         }
+                        committed.extend_from_slice(commit_slice);
                         turn_rounds += 1;
+                        let mut aborted = false;
                         for &tk in &accepted {
-                            printer.push(tk);
+                            n += 1;
+                            if !on_token(tk) {
+                                aborted = true;
+                                break;
+                            }
                         }
-                        n += keep;
                         anchor = next_anchor;
+                        if aborted {
+                            unfed.push(anchor);
+                            break;
+                        }
                         if !draft_running && g.pos >= model::MAX_CTX {
                             unfed.push(anchor);
                             hit_ctx_limit = true;
@@ -315,14 +386,15 @@ fn run_turn_gpu(g: &mut gpu::Gpu, ids: &[u32], opts: &TurnOpts<'_>) -> TurnStats
                         hit_ctx_limit = true;
                         break;
                     }
+                    committed.push(anchor);
                     let next = g.step_single(anchor);
                     if stops.contains(&next) {
+                        hit_stop_tok = true;
                         break;
                     }
-                    printer.push(next);
                     n += 1;
                     anchor = next;
-                    if n >= max_new {
+                    if !on_token(next) || n >= max_new {
                         unfed.push(anchor);
                         break;
                     }
@@ -334,32 +406,37 @@ fn run_turn_gpu(g: &mut gpu::Gpu, ids: &[u32], opts: &TurnOpts<'_>) -> TurnStats
         }
     }
 
+    debug_assert_eq!(g.pos, start_pos + committed.len());
     let gen_dur = t2.elapsed();
-    let (gen_toks, closed_think) = printer.finish();
-    TurnStats { prefill_toks: ids.len(), prefill_dur, gen_toks, gen_dur, turn_rounds, unfed, closed_think, hit_ctx_limit }
+    GenResult { prefill_toks: ids.len(), prefill_dur, gen_toks: n, gen_dur, turn_rounds, committed, unfed, hit_stop_tok, hit_ctx_limit }
 }
 
-fn run_turn_cpu(w: &model::Weights, st: &mut model::State, ids: &[u32], opts: &TurnOpts<'_>) -> TurnStats {
-    let TurnOpts { tok, stops, effort, max_new, dim_think } = *opts;
+fn generate_cpu(w: &model::Weights, st: &mut model::State, ids: &[u32], stops: &[u32; 2], max_new: usize, mut on_token: impl FnMut(u32) -> bool) -> GenResult {
+    let start_pos = st.pos;
+    let mut committed = Vec::with_capacity(ids.len() + max_new);
     let t1 = Instant::now();
     let mut logits = vec![];
     for &t in ids {
         logits = w.forward(st, t);
+        committed.push(t);
     }
     let first = argmax(&logits);
     let prefill_dur = t1.elapsed();
 
     let t2 = Instant::now();
-    let mut printer = StreamPrinter::new(tok, effort, dim_think);
     let mut n = 0usize;
     let mut unfed = Vec::new();
+    let mut hit_stop_tok = false;
     let mut hit_ctx_limit = false;
-    if max_new > 0 && !stops.contains(&first) {
+    if max_new == 0 {
+        // 何も生成しない
+    } else if stops.contains(&first) {
+        hit_stop_tok = true;
+    } else {
         let mut next = first;
         loop {
-            printer.push(next);
             n += 1;
-            if n >= max_new {
+            if !on_token(next) || n >= max_new {
                 unfed.push(next);
                 break;
             }
@@ -368,15 +445,17 @@ fn run_turn_cpu(w: &model::Weights, st: &mut model::State, ids: &[u32], opts: &T
                 hit_ctx_limit = true;
                 break;
             }
+            committed.push(next);
             next = argmax(&w.forward(st, next));
             if stops.contains(&next) {
+                hit_stop_tok = true;
                 break;
             }
         }
     }
+    debug_assert_eq!(st.pos, start_pos + committed.len());
     let gen_dur = t2.elapsed();
-    let (gen_toks, closed_think) = printer.finish();
-    TurnStats { prefill_toks: ids.len(), prefill_dur, gen_toks, gen_dur, turn_rounds: 0, unfed, closed_think, hit_ctx_limit }
+    GenResult { prefill_toks: ids.len(), prefill_dur, gen_toks: n, gen_dur, turn_rounds: 0, committed, unfed, hit_stop_tok, hit_ctx_limit }
 }
 
 /// 対話モード用入力リーダ (行末 \ による改行継続と """ 複数行ブロックに対応)
@@ -431,35 +510,54 @@ fn read_user_input(reader: &mut impl BufRead, is_tty: bool) -> io::Result<Option
     }
 }
 
-enum Engine {
+pub(crate) enum Engine {
     Gpu(Box<gpu::Gpu>),
     Cpu(Box<model::Weights>, model::State),
 }
 
 impl Engine {
-    fn pos(&self) -> usize {
+    pub(crate) fn pos(&self) -> usize {
         match self {
             Engine::Gpu(g) => g.pos,
             Engine::Cpu(_, st) => st.pos,
         }
     }
-    fn reset(&mut self) {
+    pub(crate) fn reset(&mut self) {
         match self {
             Engine::Gpu(g) => g.reset(),
             Engine::Cpu(_, st) => *st = model::State::new(),
         }
     }
-    fn label(&self) -> &'static str {
+    pub(crate) fn label(&self) -> &'static str {
         match self {
             Engine::Gpu(g) if g.has_dfly() => "GPU+DFly2",
             Engine::Gpu(_) => "GPU",
             Engine::Cpu(_, _) => "CPU",
         }
     }
-    fn run_turn(&mut self, ids: &[u32], opts: &TurnOpts<'_>) -> TurnStats {
+    pub(crate) fn generate(&mut self, ids: &[u32], stops: &[u32; 2], max_new: usize, on_token: impl FnMut(u32) -> bool) -> GenResult {
         match self {
-            Engine::Gpu(g) => run_turn_gpu(g, ids, opts),
-            Engine::Cpu(w, st) => run_turn_cpu(w, st, ids, opts),
+            Engine::Gpu(g) => generate_gpu(g, ids, stops, max_new, on_token),
+            Engine::Cpu(w, st) => generate_cpu(w, st, ids, stops, max_new, on_token),
+        }
+    }
+    fn run_turn(&mut self, ids: &[u32], opts: &TurnOpts<'_>) -> TurnStats {
+        let mut printer = StreamPrinter::new(opts.tok, opts.effort, opts.dim_think);
+        let res = self.generate(ids, opts.stops, opts.max_new, |tk| {
+            printer.push(tk);
+            true
+        });
+        let (gen_toks, closed_think) = printer.finish();
+        debug_assert_eq!(gen_toks, res.gen_toks);
+        TurnStats {
+            prefill_toks: res.prefill_toks,
+            prefill_dur: res.prefill_dur,
+            gen_toks,
+            gen_dur: res.gen_dur,
+            turn_rounds: res.turn_rounds,
+            unfed: res.unfed,
+            closed_think,
+            hit_ctx_limit: res.hit_ctx_limit,
         }
     }
 }
@@ -633,6 +731,9 @@ fn main() {
     match mode {
         Mode::Chat { effort, max_new } => {
             run_chat(eng, &tok, &stops, effort, max_new);
+        }
+        Mode::Serve { bind, effort, max_new } => {
+            server::run_server(eng, &tok, &stops, &bind, effort, max_new);
         }
         Mode::OneShot { prompt, effort, max_new } => {
             let ids = build_turn_ids(&tok, true, &[], false, &effort, None, &prompt);

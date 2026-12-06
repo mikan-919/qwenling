@@ -9,6 +9,7 @@ RTX 5060 Ti 16GB（Blackwell / `sm_120`）向けに極限最適化した GPU 実
 - **Blackwell (`sm_120`) 向けカスタム CUDA カーネル**: NVRTC コンパイル（PTX キャッシュ付き）、Tensor Core MMA、レジスタ常駐 GDN 状態更新、Chunked WY Prefill（`PF=1024`）、Coarse-to-Fine `lm_head`、PDL + CUDA Graph 再生
 - **DFly2 投機的デコード**: 本体の全注意 KV キャッシュ（層 27/31/35/39）を共有して 7 語を草稿し、本体が 8 行一括検証・非同期 `commit+draft` オーバーラップ実行
 - **増分マルチターン対話モード**: 過去ターンの KV / GDN / PLE 状態をそのまま引き継ぎ、`/clear` では重み・CUDA Graph を保持したまま状態のみ瞬時にリセット
+- **OpenAI 互換 HTTP サーバーモード**: 外部依存追加なしで `/v1/chat/completions`・`/v1/completions`・`/v1/models`・`/health` を提供（SSE ストリーミング・`reasoning_content` 分離・`stop` 文字列・自動 KV/GDN プレフィックスキャッシュ再利用対応）
 
 ## 必要環境・モデルファイル
 
@@ -64,6 +65,38 @@ QWENLING_DFLY=models/dfly2/model.safetensors \
 
 - 行末に `\` を置くと改行継続、単独行の `"""` で囲むと複数行ブロック入力ができます（ブロック内の先頭 `/` はコマンドとして解釈されません）。
 - TTY 出力時は `<think>...</think>` 内を薄字表示します。
+
+### サーバーモード（OpenAI 互換 HTTP API）
+
+```bash
+# 既定で起動 (http://127.0.0.1:8080, effort=low, max_new=512)
+nix develop -c ./target/release/qwenling models/compact --serve
+
+# アドレス/ポート・effort・max_new と DFly2 を指定 (--serve / --server / -s いずれも可)
+QWENLING_DFLY=models/dfly2/model.safetensors \
+  nix develop -c ./target/release/qwenling models/compact --serve 127.0.0.1:8080 low 512
+```
+
+#### 対応エンドポイント
+
+| メソッド・パス | 説明 |
+| :--- | :--- |
+| `GET /health` | 稼働状態・使用エンジン・`max_ctx` を返す（推論中でも即応） |
+| `GET /v1/models` | OpenAI 互換モデル一覧（`qwen4-35b-a3b`） |
+| `POST /v1/chat/completions` | チャット補完（`stream: true` の SSE、`reasoning_effort`、`enable_thinking`、`reasoning_content`、`max_tokens`/`max_completion_tokens`、`stop`、`stream_options.include_usage` 対応） |
+| `POST /v1/completions` | 生プロンプトのテキスト補完（`stream` / `stop` 対応） |
+
+```bash
+# 非ストリーミング呼び出し例
+curl -s http://127.0.0.1:8080/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"qwen4-35b-a3b","reasoning_effort":"low","max_tokens":256,"messages":[{"role":"user","content":"1+1は？"}]}'
+
+# SSE ストリーミング呼び出し例
+curl -N http://127.0.0.1:8080/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"stream":true,"reasoning_effort":"off","messages":[{"role":"user","content":"日本の四季を一言で"}]}'
+```
 
 ### 単発モード
 
