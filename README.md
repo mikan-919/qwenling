@@ -5,11 +5,13 @@ RTX 5060 Ti 16GB（Blackwell / `sm_120`）向けに極限最適化した GPU 実
 
 ## 特徴
 
-- **Strata 量子化形式をそのまま GPU 実行**: S1.5 / S2_E8P / S3_K / S4_K / S6_K / S8_K をロード時にコアレスド再配置して VRAM 約 11.2–11.6 GB に収め、埋め込み表・CPU-GPU I/O は Mapped Pinned Host Memory でゼロコピー駆動
+- **Strata 量子化形式をそのまま GPU 実行**: S1.5 / S2_E8P / S3_K / S4_K / S6_K / S8_K をロード時にコアレスド再配置して VRAM に収め、埋め込み表・CPU-GPU I/O は Mapped Pinned Host Memory でゼロコピー駆動
+- **QSA (Qwen Sparse Attention) Indexer 完全対応・長文コンテキスト**: 4 トークン圧縮キー＋上位 512 ブロック (2048 tok)＋末尾 (0..3 tok) の厳密 Radix Select による O(1) デコード＆GQA 8 倍共有 Tensor Core Prefill。既定 `65,536`（64K）トークン、`--ctx` / `QWENLING_CTX` と `QWENLING_KV`（`auto` / `bf16` / `q8` / `bf16-host` / `q8-host`）で最大 `1,048,576`（1M）トークンまで拡張可能
 - **Blackwell (`sm_120`) 向けカスタム CUDA カーネル**: NVRTC コンパイル（PTX キャッシュ付き）、Tensor Core MMA、レジスタ常駐 GDN 状態更新、Chunked WY Prefill（`PF=1024`）、Coarse-to-Fine `lm_head`、PDL + CUDA Graph 再生
-- **DFly2 投機的デコード**: 本体の全注意 KV キャッシュ（層 27/31/35/39）を共有して 7 語を草稿し、本体が 8 行一括検証・非同期 `commit+draft` オーバーラップ実行
+- **確率サンプリング＋厳密 Speculative Rejection Sampling**: Qwen4 の `generation_config.json` に合わせ、既定は `temperature=1.0, top_k=20, top_p=0.95`（`min_p` / `seed` / `--temp 0`・`--greedy` による貪欲法にも対応）。DFly2 有効時は草稿モデルも GPU グラフ内で確率サンプリングし、本体との間で数学的に無バイアスな Speculative Rejection Sampling（Leviathan/Chen 2023）を実行
+- **DFly2 投機的デコード**: 本体の全注意 KV キャッシュと QSA 選択ブロック（層 27/31/35/39）をそのまま共有して 7 語を草稿し、本体が 8 行一括検証・非同期 `commit+draft` オーバーラップ実行（長文でも O(1) 帯域）
 - **増分マルチターン対話モード**: 過去ターンの KV / GDN / PLE 状態をそのまま引き継ぎ、`/clear` では重み・CUDA Graph を保持したまま状態のみ瞬時にリセット
-- **OpenAI 互換 HTTP サーバーモード**: 外部依存追加なしで `/v1/chat/completions`・`/v1/completions`・`/v1/models`・`/health` を提供（SSE ストリーミング・`reasoning_content` 分離・`stop` 文字列・自動 KV/GDN プレフィックスキャッシュ再利用対応）
+- **OpenAI 互換 HTTP サーバーモード**: 外部依存追加なしで `/v1/chat/completions`・`/v1/completions`・`/v1/models`・`/health` を提供（SSE ストリーミング・`temperature`/`top_k`/`top_p`/`min_p`/`seed`・`reasoning_content` 分離・`stop` 文字列・自動 KV/GDN プレフィックスキャッシュ再利用対応）
 
 ## 必要環境・モデルファイル
 
@@ -58,6 +60,11 @@ QWENLING_DFLY=models/dfly2/model.safetensors \
 | `/clear`, `/reset` | 会話履歴と KV / GDN / PLE 状態をリセット（重み・CUDA Graph は維持） |
 | `/effort <xhigh\|high\|low\|off>` | `reasoning_effort` を変更して履歴をリセット |
 | `/max <N>` | 1 ターンあたりの最大生成トークン数を変更 |
+| `/temp <F>`, `/greedy` | `temperature` を変更（`0` または `/greedy` で貪欲法、履歴は維持） |
+| `/topk <N>` | `top_k` を変更（`0` で無効） |
+| `/topp <F>` | `top_p` を変更（`1.0` で無効） |
+| `/minp <F>` | `min_p` を変更（`0` で無効） |
+| `/seed <N\|random>` | 乱数シードを変更 |
 | `/system [テキスト]` | システムプロンプトを設定／引数なしで解除（履歴をリセット） |
 | `/stats` | 現在のコンテキスト使用量と設定を表示 |
 | `/help` | コマンド一覧を表示 |
@@ -81,28 +88,32 @@ QWENLING_DFLY=models/dfly2/model.safetensors \
 
 | メソッド・パス | 説明 |
 | :--- | :--- |
-| `GET /health` | 稼働状態・使用エンジン・`max_ctx` を返す（推論中でも即応） |
+| `GET /health` | 稼働状態・使用エンジン・`max_ctx`・既定サンプリング設定を返す（推論中でも即応） |
 | `GET /v1/models` | OpenAI 互換モデル一覧（`qwen4-35b-a3b`） |
-| `POST /v1/chat/completions` | チャット補完（`stream: true` の SSE、`reasoning_effort`、`enable_thinking`、`reasoning_content`、`max_tokens`/`max_completion_tokens`、`stop`、`stream_options.include_usage` 対応） |
-| `POST /v1/completions` | 生プロンプトのテキスト補完（`stream` / `stop` 対応） |
+| `POST /v1/chat/completions` | チャット補完（`stream: true` の SSE、`temperature`/`top_k`/`top_p`/`min_p`/`seed`、`reasoning_effort`、`enable_thinking`、`reasoning_content`、`max_tokens`/`max_completion_tokens`、`stop`、`stream_options.include_usage` 対応） |
+| `POST /v1/completions` | 生プロンプトのテキスト補完（`stream` / `stop` / サンプリングパラメータ対応） |
 
 ```bash
-# 非ストリーミング呼び出し例
+# 非ストリーミング呼び出し例 (既定: temperature=1.0, top_k=20, top_p=0.95)
 curl -s http://127.0.0.1:8080/v1/chat/completions \
   -H 'Content-Type: application/json' \
-  -d '{"model":"qwen4-35b-a3b","reasoning_effort":"low","max_tokens":256,"messages":[{"role":"user","content":"1+1は？"}]}'
+  -d '{"model":"qwen4-35b-a3b","temperature":0.7,"top_p":0.9,"reasoning_effort":"low","max_tokens":256,"messages":[{"role":"user","content":"1+1は？"}]}'
 
-# SSE ストリーミング呼び出し例
+# SSE ストリーミング呼び出し例 (temperature=0 で貪欲法)
 curl -N http://127.0.0.1:8080/v1/chat/completions \
   -H 'Content-Type: application/json' \
-  -d '{"stream":true,"reasoning_effort":"off","messages":[{"role":"user","content":"日本の四季を一言で"}]}'
+  -d '{"stream":true,"temperature":0,"reasoning_effort":"off","messages":[{"role":"user","content":"日本の四季を一言で"}]}'
 ```
 
 ### 単発モード
 
 ```bash
-# 基本形: qwenling <重みディレクトリ> <質問> [xhigh|high|low|off] [最大トークン数]
+# 基本形 (既定で temperature=1.0, top_k=20, top_p=0.95)
 nix develop -c ./target/release/qwenling models/compact "Rust でクイックソートを書いて" low 256
+
+# サンプリングパラメータ指定・シード固定 / 貪欲法 (--temp 0 または --greedy)
+nix develop -c ./target/release/qwenling models/compact --temp 0.7 --top-k 40 --top-p 0.9 --seed 42 "短い俳句を1つ" off 64
+nix develop -c ./target/release/qwenling models/compact --temp 0 "1+1は？" off 32
 
 # DFly2 付き
 QWENLING_DFLY=models/dfly2/model.safetensors \
@@ -116,6 +127,13 @@ QWENLING_CPU=1 nix develop -c ./target/release/qwenling models/compact "1+1は�
 
 | 環境変数 | 説明 |
 | :--- | :--- |
+| `QWENLING_TEMP=<F>` | 既定の `temperature`（既定: `1.0`、`0` 以下で貪欲法。CLI `--temp` / `--temperature` / `--greedy` でも指定可） |
+| `QWENLING_TOP_K=<N>` | 既定の `top_k`（既定: `20`、`0` で無効。CLI `--top-k` でも指定可） |
+| `QWENLING_TOP_P=<F>` | 既定の `top_p`（既定: `0.95`、`1.0` で無効。CLI `--top-p` でも指定可） |
+| `QWENLING_MIN_P=<F>` | 既定の `min_p`（既定: `0.0`、`0` で無効。CLI `--min-p` でも指定可） |
+| `QWENLING_SEED=<N\|random>` | 既定の乱数シード（既定: `random`。CLI `--seed` でも指定可） |
+| `QWENLING_CTX=<N\|64k\|128k\|256k\|1m>` | 最大コンテキスト長を指定（`2048..=1048576`、既定: `65536`。CLI の `--ctx <N>` でも指定可） |
+| `QWENLING_KV=<auto\|bf16\|q8\|bf16-host\|q8-host>` | KV キャッシュの形式・配置先（既定: `auto`。空き VRAM に応じて `bf16` → `q8` → `q8-host` を自動選択） |
 | `QWENLING_DFLY=<path>` | DFly2 の `model.safetensors` を指定して投機的デコードを有効化（GPU 専用） |
 | `QWENLING_DFLY_Q4=1` | DFly2 重みを Q4_32 化して VRAM を約 140 MB 削減（既定は FP8 E4M3） |
 | `QWENLING_CPU=1` | GPU を使わず CPU 参照実装で実行 |
@@ -135,8 +153,8 @@ QWENLING_CPU=1 nix develop -c ./target/release/qwenling models/compact "1+1は�
 
 ## 制限事項
 
-- 最大コンテキスト長は `2048` トークンです（QSA の indexer は未実装のため、全トークンが選ばれる 2048 以下に限定）。
-- サンプリングは貪欲法（argmax）のみ対応しています。
+- 最大コンテキスト長は既定で `65,536` トークン（`--ctx` / `QWENLING_CTX` で最大 `1,048,576` まで指定可能。RTX 5060 Ti 16GB では VRAM のみで `bf16` 最大 ~128K、`q8` 最大 ~256K、それ以上は `q8-host` で主記憶に配置）。
+- 通常サンプリング時（`1 <= top_k <= 64`、既定 `top_k=20`）は 576 候補 Coarse-to-Fine + 厳密 S8_K 再採点を使用し、`top_k=0`・`top_k > 64`・`QWENLING_LM=exact` 指定時は全 248,320 語彙の厳密 S8_K logits へ自動フォールバックします。
 
 ## ライセンス
 

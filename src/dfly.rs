@@ -4,7 +4,7 @@
 //!   前半は全 8 スロットを一括バッチ (Tensor Core)、後半の e0 分は slot 0/1 で共有し、帯域をほぼ半減！
 //! - lm_head は既定でフル 2048 次元 1-bit Coarse-to-Fine + 全 288 候補マルチブロック並列 S8_K 厳密再採点 (QWENLING_DFLY_LM=dyn|1|2|exact で切替可)
 
-use super::{Arg, GMixer, Gpu, NB, P};
+use super::{Arg, GMixer, Gpu, HIO_DR_Q_IDS, HIO_DR_Q_LEN, HIO_DR_Q_PROBS, HIO_SAMPLE_PARAMS, LM_CANDS_SAMPLE, LM_GRID_SAMPLE, NB, P};
 use crate::model::{D, VOCAB};
 use cudarc::driver::result;
 use rayon::prelude::*;
@@ -103,9 +103,13 @@ pub struct Dfly {
     lm_qsum: P,
     cand_v: P,
     cand_i: P,
+    cand_v_exact: P,
+    cand_i_exact: P,
     best: P,
     pub(super) draft_only_graph: Option<(cudarc::driver::CudaGraph, Vec<&'static str>)>,
     pub(super) commit_draft_graph: Option<(cudarc::driver::CudaGraph, Vec<&'static str>)>,
+    pub(super) draft_only_sample_graph: Option<(cudarc::driver::CudaGraph, Vec<&'static str>)>,
+    pub(super) commit_draft_sample_graph: Option<(cudarc::driver::CudaGraph, Vec<&'static str>)>,
 }
 
 fn safetensors(path: &Path) -> HashMap<String, (Vec<usize>, &'static [u8])> {
@@ -391,11 +395,15 @@ impl Gpu {
             lm_sel_dim: up.alloc(D * 2),
             lm_xq: up.f4(D / 4),
             lm_qsum: up.f4(1),
-            cand_v: up.f4(512),
-            cand_i: up.f4(512),
+            cand_v: up.f4(LM_CANDS_SAMPLE),
+            cand_i: up.f4(LM_CANDS_SAMPLE),
+            cand_v_exact: up.f4(LM_CANDS_SAMPLE),
+            cand_i_exact: up.f4(LM_CANDS_SAMPLE),
             best: up.zeros(8),
             draft_only_graph: None,
             commit_draft_graph: None,
+            draft_only_sample_graph: None,
+            commit_draft_sample_graph: None,
         };
         self.stream.synchronize().unwrap();
         unsafe { result::free_sync(tmp_gpu) }.unwrap();
@@ -404,7 +412,7 @@ impl Gpu {
         self.dfly = Some(Box::new(d));
     }
 
-    pub(super) fn draft_body(&self, d: &Dfly, anchor_ptr: P, pos_ptr: P, keep_ptr: P) {
+    pub(super) fn draft_body(&self, d: &Dfly, anchor_ptr: P, pos_ptr: P, keep_ptr: P, sample: bool) {
         let b = &self.b;
         let n = NB;
         // MTPFusion
@@ -415,12 +423,17 @@ impl Gpu {
         self.mv_dmat_n1(&d.eh, d.cat, 0u64, d.fo);
         k!(self, "dr_init", n * D / 256, 256, 0; d.x, d.e0, d.fo, d.fus_gate, d.mask);
 
+        let is_q8 = self.kv_mode.is_q8();
+        let qk_name = if is_q8 { "qk_prep_q8" } else { "qk_prep_bf16" };
+        let dr_attn_name = if is_q8 { "dr_attn_q8" } else { "dr_attn_bf16" };
+        let dr_cattn_name = if is_q8 { "dr_cattn_q8" } else { "dr_cattn_bf16" };
+
         for (l, &tl) in d.layers.iter().zip(&LAYERS) {
-            let GMixer::Attn { kc, vc, .. } = &self.layers[tl].mixer else { unreachable!("層 {tl} は全注意ではない") };
+            let GMixer::Attn { kc, vc, ks, vs, last_sel, .. } = &self.layers[tl].mixer else { unreachable!("層 {tl} は全注意ではない") };
             k!(self, "rms_group", n, 256, 0; d.x, l.in_norm, d.hn, D as i32, 1i32);
             self.mv_dmat_tc(&l.qkv, d.hn, d.qkv_out, n, 0);
-            k!(self, "qk_prep_bf16", (18, n), 256, 0; d.qkv_out, l.q_norm, l.k_norm, d.qs, *kc, *vc, pos_ptr, 9216i32);
-            k!(self, "dr_attn_bf16", (16, n), 256, 0; d.qs, *kc, *vc, d.qkv_out, d.ao, pos_ptr, n as i32);
+            k!(self, qk_name, (18, n), 256, 0; d.qkv_out, l.q_norm, l.k_norm, 0u64, d.qs, *kc, *vc, *ks, *vs, 0u64, pos_ptr, 9216i32);
+            k!(self, dr_attn_name, (16, n), 256, 0; d.qs, *kc, *vc, *ks, *vs, d.qkv_out, *last_sel, keep_ptr, d.ao, pos_ptr, n as i32);
             self.mv_dmat_tc(&l.o, d.ao, d.x, n, 1);
             k!(self, "rms_group", n, 256, 0; d.x, l.post_norm, d.hn, D as i32, 1i32);
             self.mv_dmat_tc(&l.gu, d.hn, d.act6, n, 2);
@@ -435,7 +448,7 @@ impl Gpu {
         k!(self, "rms_group", 1, 256, 0; d.e0, d.c_enorm, d.cat, D as i32, 1i32);
         self.mv_dmat_n1(&d.c_all_e, d.cat, 0u64, d.call_e0);
 
-        let GMixer::Attn { kc, vc, .. } = &self.layers[LAYERS[3]].mixer else { unreachable!() };
+        let GMixer::Attn { kc, vc, ks, vs, last_sel, .. } = &self.layers[LAYERS[3]].mixer else { unreachable!() };
         for slot in 0..n {
             let hk = d.hf + (slot * D * 4) as u64;
             let ch_slot = d.call_h + (slot * CALL_ROWS * 4) as u64;
@@ -454,33 +467,65 @@ impl Gpu {
             k!(self, "dr_qk", 18, 256, 0; d.call_out, d.cq, d.kbc, d.vbc, d.c_qnorm, d.c_kbnorm, slot as i32, pos_ptr);
             k!(self, "swiglu", 2048 / 256, 256, 0; d.call_out + 5120 * 4, d.call_out + 7168 * 4, d.cg, 2048i32);
             self.mv_dmat_n1(&d.c_down, d.cg, 0u64, d.cd);
-            k!(self, "dr_cattn_bf16", 16, 256, 0; d.cq, *kc, *vc, pos_ptr, d.kbc, d.vbc, slot as i32, d.c_sink, d.c_relb, d.call_out + 9216 * 4, d.c_gbias, d.co);
+            k!(self, dr_cattn_name, 16, 256, 0; d.cq, *kc, *vc, *ks, *vs, *last_sel, keep_ptr, pos_ptr, d.kbc, d.vbc, slot as i32, d.c_sink, d.c_relb, d.call_out + 9216 * 4, d.c_gbias, d.co);
             self.mv_dmat_n1(&d.c_o, d.co, 0u64, d.ca);
             k!(self, "add3", D / 256, 256, 0; d.h1, hk, d.cd, d.ca, D as i32);
             let out_slot = d.drafts + ((slot - 1) * 4) as u64;
-            match d.lm_mode {
-                LmMode::Q1Dyn => {
-                    k!(self, "quant_x_lm_dyn", 1, 512, 0; d.h1, d.h1_rot, d.lm_sel_dim, d.lm_xq, d.lm_qsum, d.lm_dyn_k as i32);
-                    k!(self, "lm_q1_dyn_topk", DYN_GRID, 128, 0; d.lm_q, d.lm_sc, d.lm_sel_dim, d.lm_xq, d.lm_qsum, d.cand_v, d.cand_i, VOCAB as i32, NG32_PAD as i32, d.lm_dyn_k as i32);
-                    k!(self, "lm_s8k_rescore_mt", (DYN_CANDS.div_ceil(16), 1usize), 256, 0; self.lm_head.q, self.lm_head.eff, self.lm_head.padded_rows as i32, d.h1_rot, d.cand_v, d.cand_i, DYN_CANDS as i32, d.best);
-                    k!(self, "unpack_argmax", 1, 32, 0; d.best, out_slot, 1i32);
+            if sample {
+                let params_ptr = self.hio_dev + HIO_SAMPLE_PARAMS as u64;
+                let q_len_ptr = self.hio_dev + HIO_DR_Q_LEN as u64;
+                let q_ids_ptr = self.hio_dev + HIO_DR_Q_IDS as u64;
+                let q_probs_ptr = self.hio_dev + HIO_DR_Q_PROBS as u64;
+                match d.lm_mode {
+                    LmMode::Q1Dyn => {
+                        k!(self, "quant_x_lm_dyn", 1, 512, 0; d.h1, d.h1_rot, d.lm_sel_dim, d.lm_xq, d.lm_qsum, d.lm_dyn_k as i32);
+                        k!(self, "lm_q1_dyn_topk", DYN_GRID, 128, 0; d.lm_q, d.lm_sc, d.lm_sel_dim, d.lm_xq, d.lm_qsum, d.cand_v, d.cand_i, VOCAB as i32, NG32_PAD as i32, d.lm_dyn_k as i32);
+                        k!(self, "lm_s8k_rescore_write", (DYN_CANDS.div_ceil(16), 1usize), 256, 0; self.lm_head.q, self.lm_head.eff, self.lm_head.padded_rows as i32, d.h1_rot, d.cand_v, d.cand_i, DYN_CANDS as i32, d.cand_v_exact, d.cand_i_exact, 0i32);
+                        k!(self, "gpu_sample_cands", 1usize, 256, 0; d.cand_v_exact, d.cand_i_exact, DYN_CANDS as i32, params_ptr, slot as i32, out_slot, q_len_ptr, q_ids_ptr, q_probs_ptr, LM_CANDS_SAMPLE as i32);
+                    }
+                    LmMode::Q1 => {
+                        k!(self, "quant_x_lm_bp6", 1, 512, 0; d.h1, d.h1_rot, d.lm_xq, d.lm_qsum);
+                        k!(self, "lm_q1_topk", LM_GRID_SAMPLE, 256, 0; d.lm_q, d.lm_sc, d.lm_xq, d.lm_qsum, d.cand_v, d.cand_i, VOCAB as i32);
+                        k!(self, "lm_s8k_rescore_write", (LM_CANDS_SAMPLE.div_ceil(16), 1usize), 256, 0; self.lm_head.q, self.lm_head.eff, self.lm_head.padded_rows as i32, d.h1_rot, d.cand_v, d.cand_i, LM_CANDS_SAMPLE as i32, d.cand_v_exact, d.cand_i_exact, 0i32);
+                        k!(self, "gpu_sample_cands", 1usize, 256, 0; d.cand_v_exact, d.cand_i_exact, LM_CANDS_SAMPLE as i32, params_ptr, slot as i32, out_slot, q_len_ptr, q_ids_ptr, q_probs_ptr, LM_CANDS_SAMPLE as i32);
+                    }
+                    LmMode::Q2 => {
+                        k!(self, "quant_x_lm", 1, 512, 0; d.h1, d.h1_rot, d.lm_xq, d.lm_qsum);
+                        k!(self, "lm_q2_topk", LM_GRID_SAMPLE, 256, 0; d.lm_q, d.lm_sc, d.lm_xq, d.lm_qsum, d.cand_v, d.cand_i, VOCAB as i32);
+                        k!(self, "lm_s8k_rescore_write", (LM_CANDS_SAMPLE.div_ceil(16), 1usize), 256, 0; self.lm_head.q, self.lm_head.eff, self.lm_head.padded_rows as i32, d.h1_rot, d.cand_v, d.cand_i, LM_CANDS_SAMPLE as i32, d.cand_v_exact, d.cand_i_exact, 0i32);
+                        k!(self, "gpu_sample_cands", 1usize, 256, 0; d.cand_v_exact, d.cand_i_exact, LM_CANDS_SAMPLE as i32, params_ptr, slot as i32, out_slot, q_len_ptr, q_ids_ptr, q_probs_ptr, LM_CANDS_SAMPLE as i32);
+                    }
+                    LmMode::Exact => {
+                        k!(self, "fwht", D / 128, 32, 0; d.h1, d.h1_rot);
+                        k!(self, "mv_s8k_n1_lm", 288usize, 256, 0; self.lm_head.q, self.lm_head.eff, d.h1_rot, 0u64, d.best, self.lm_head.logical_rows as i32, self.lm_head.padded_rows as i32, D as i32);
+                        k!(self, "dfly_write_greedy_q", 1usize, 32, 0; d.best, slot as i32, out_slot, q_len_ptr, q_ids_ptr, q_probs_ptr, LM_CANDS_SAMPLE as i32);
+                    }
                 }
-                LmMode::Q1 => {
-                    k!(self, "quant_x_lm_bp6", 1, 512, 0; d.h1, d.h1_rot, d.lm_xq, d.lm_qsum);
-                    k!(self, "lm_q1_topk", LM_GRID, 256, 0; d.lm_q, d.lm_sc, d.lm_xq, d.lm_qsum, d.cand_v, d.cand_i, VOCAB as i32);
-                    k!(self, "lm_s8k_rescore_mt", (LM_CANDS.div_ceil(16), 1usize), 256, 0; self.lm_head.q, self.lm_head.eff, self.lm_head.padded_rows as i32, d.h1_rot, d.cand_v, d.cand_i, LM_CANDS as i32, d.best);
-                    k!(self, "unpack_argmax", 1, 32, 0; d.best, out_slot, 1i32);
-                }
-                LmMode::Q2 => {
-                    k!(self, "quant_x_lm", 1, 512, 0; d.h1, d.h1_rot, d.lm_xq, d.lm_qsum);
-                    k!(self, "lm_q2_topk", LM_GRID, 256, 0; d.lm_q, d.lm_sc, d.lm_xq, d.lm_qsum, d.cand_v, d.cand_i, VOCAB as i32);
-                    k!(self, "lm_s8k_rescore_mt", (LM_CANDS.div_ceil(16), 1usize), 256, 0; self.lm_head.q, self.lm_head.eff, self.lm_head.padded_rows as i32, d.h1_rot, d.cand_v, d.cand_i, LM_CANDS as i32, d.best);
-                    k!(self, "unpack_argmax", 1, 32, 0; d.best, out_slot, 1i32);
-                }
-                LmMode::Exact => {
-                    k!(self, "fwht", D / 128, 32, 0; d.h1, d.h1_rot);
-                    k!(self, "mv_s8k_n1_lm", 288usize, 256, 0; self.lm_head.q, self.lm_head.eff, d.h1_rot, 0u64, d.best, self.lm_head.logical_rows as i32, self.lm_head.padded_rows as i32, D as i32);
-                    k!(self, "unpack_argmax", 1, 32, 0; d.best, out_slot, 1i32);
+            } else {
+                match d.lm_mode {
+                    LmMode::Q1Dyn => {
+                        k!(self, "quant_x_lm_dyn", 1, 512, 0; d.h1, d.h1_rot, d.lm_sel_dim, d.lm_xq, d.lm_qsum, d.lm_dyn_k as i32);
+                        k!(self, "lm_q1_dyn_topk", DYN_GRID, 128, 0; d.lm_q, d.lm_sc, d.lm_sel_dim, d.lm_xq, d.lm_qsum, d.cand_v, d.cand_i, VOCAB as i32, NG32_PAD as i32, d.lm_dyn_k as i32);
+                        k!(self, "lm_s8k_rescore_mt", (DYN_CANDS.div_ceil(16), 1usize), 256, 0; self.lm_head.q, self.lm_head.eff, self.lm_head.padded_rows as i32, d.h1_rot, d.cand_v, d.cand_i, DYN_CANDS as i32, d.best);
+                        k!(self, "unpack_argmax", 1, 32, 0; d.best, out_slot, 1i32);
+                    }
+                    LmMode::Q1 => {
+                        k!(self, "quant_x_lm_bp6", 1, 512, 0; d.h1, d.h1_rot, d.lm_xq, d.lm_qsum);
+                        k!(self, "lm_q1_topk", LM_GRID, 256, 0; d.lm_q, d.lm_sc, d.lm_xq, d.lm_qsum, d.cand_v, d.cand_i, VOCAB as i32);
+                        k!(self, "lm_s8k_rescore_mt", (LM_CANDS.div_ceil(16), 1usize), 256, 0; self.lm_head.q, self.lm_head.eff, self.lm_head.padded_rows as i32, d.h1_rot, d.cand_v, d.cand_i, LM_CANDS as i32, d.best);
+                        k!(self, "unpack_argmax", 1, 32, 0; d.best, out_slot, 1i32);
+                    }
+                    LmMode::Q2 => {
+                        k!(self, "quant_x_lm", 1, 512, 0; d.h1, d.h1_rot, d.lm_xq, d.lm_qsum);
+                        k!(self, "lm_q2_topk", LM_GRID, 256, 0; d.lm_q, d.lm_sc, d.lm_xq, d.lm_qsum, d.cand_v, d.cand_i, VOCAB as i32);
+                        k!(self, "lm_s8k_rescore_mt", (LM_CANDS.div_ceil(16), 1usize), 256, 0; self.lm_head.q, self.lm_head.eff, self.lm_head.padded_rows as i32, d.h1_rot, d.cand_v, d.cand_i, LM_CANDS as i32, d.best);
+                        k!(self, "unpack_argmax", 1, 32, 0; d.best, out_slot, 1i32);
+                    }
+                    LmMode::Exact => {
+                        k!(self, "fwht", D / 128, 32, 0; d.h1, d.h1_rot);
+                        k!(self, "mv_s8k_n1_lm", 288usize, 256, 0; self.lm_head.q, self.lm_head.eff, d.h1_rot, 0u64, d.best, self.lm_head.logical_rows as i32, self.lm_head.padded_rows as i32, D as i32);
+                        k!(self, "unpack_argmax", 1, 32, 0; d.best, out_slot, 1i32);
+                    }
                 }
             }
         }

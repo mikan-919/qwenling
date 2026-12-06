@@ -9,7 +9,8 @@
 //! 連続ターンでプロンプト先頭が直前の KV/GDN 状態と一致する場合は自動的に増分 Prefill のみ実行し、
 //! 再計算を省く (不一致時のみ Gpu::reset() で即時リセット)。
 
-use crate::{Engine, model, valid_effort};
+use crate::sampling::{Rng, SampleConfig};
+use crate::{Engine, GenOpts, valid_effort};
 use serde_json::{Value, json};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -19,7 +20,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const DEFAULT_MODEL_ID: &str = "qwen4-35b-a3b";
 const MAX_HEADER_BYTES: usize = 64 * 1024;
-const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
+const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
 
 struct HttpRequest {
@@ -250,15 +251,49 @@ fn extract_effort(body: &Value, default_effort: &str) -> Result<String, String> 
     }
 }
 
-fn extract_max_tokens(body: &Value, default_max: usize) -> Result<usize, String> {
+fn extract_max_tokens(body: &Value, default_max: usize, max_ctx: usize) -> Result<usize, String> {
     let raw = body.get("max_completion_tokens").or_else(|| body.get("max_tokens"));
     match raw {
-        None | Some(Value::Null) => Ok(default_max),
+        None | Some(Value::Null) => Ok(default_max.min(max_ctx)),
         Some(v) => {
             let n = v.as_u64().ok_or_else(|| "max_tokens は 0 以上の整数で指定してください".to_string())?;
-            Ok((n as usize).min(model::MAX_CTX))
+            Ok((n as usize).min(max_ctx))
         }
     }
+}
+
+fn extract_sampling(body: &Value, default_sample: SampleConfig) -> Result<SampleConfig, String> {
+    let mut cfg = default_sample;
+    if let Some(v) = body.get("temperature").filter(|v| !v.is_null()) {
+        let f = v.as_f64().ok_or_else(|| "temperature は 0 以上の数値で指定してください".to_string())? as f32;
+        if !f.is_finite() || f < 0.0 {
+            return Err("temperature は 0 以上の有限値で指定してください".into());
+        }
+        cfg.temperature = f;
+    }
+    if let Some(v) = body.get("top_k").filter(|v| !v.is_null()) {
+        let k = v.as_u64().ok_or_else(|| "top_k は 0 以上の整数で指定してください".to_string())?;
+        cfg.top_k = k as usize;
+    }
+    if let Some(v) = body.get("top_p").filter(|v| !v.is_null()) {
+        let p = v.as_f64().ok_or_else(|| "top_p は (0, 1] の数値で指定してください".to_string())? as f32;
+        if !p.is_finite() || p <= 0.0 || p > 1.0 {
+            return Err("top_p は (0, 1] の範囲で指定してください".into());
+        }
+        cfg.top_p = p;
+    }
+    if let Some(v) = body.get("min_p").filter(|v| !v.is_null()) {
+        let p = v.as_f64().ok_or_else(|| "min_p は [0, 1] の数値で指定してください".to_string())? as f32;
+        if !p.is_finite() || !(0.0..=1.0).contains(&p) {
+            return Err("min_p は [0, 1] の範囲で指定してください".into());
+        }
+        cfg.min_p = p;
+    }
+    if let Some(v) = body.get("seed").filter(|v| !v.is_null()) {
+        let s = v.as_u64().ok_or_else(|| "seed は 0 以上の整数で指定してください".to_string())?;
+        cfg.seed = Some(s);
+    }
+    Ok(cfg)
 }
 
 fn extract_stop_seqs(body: &Value) -> Result<Vec<String>, String> {
@@ -353,6 +388,7 @@ struct InferenceRequest {
     prompt_text: String,
     effort: String,
     max_tokens: usize,
+    sample: SampleConfig,
     stream: bool,
     include_usage: bool,
     stop_seqs: Vec<String>,
@@ -363,20 +399,21 @@ struct Job {
     stream: TcpStream,
 }
 
-fn parse_chat_request(body: &[u8], default_effort: &str, default_max: usize) -> Result<InferenceRequest, String> {
+fn parse_chat_request(body: &[u8], default_effort: &str, default_max: usize, max_ctx: usize, default_sample: SampleConfig) -> Result<InferenceRequest, String> {
     let v: Value = serde_json::from_slice(body).map_err(|e| format!("JSON パースエラー: {e}"))?;
     let model_id = v.get("model").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or(DEFAULT_MODEL_ID).to_string();
     let messages = v.get("messages").and_then(Value::as_array).ok_or_else(|| "messages 配列が必要です".to_string())?;
     let effort = extract_effort(&v, default_effort)?;
-    let max_tokens = extract_max_tokens(&v, default_max)?;
+    let max_tokens = extract_max_tokens(&v, default_max, max_ctx)?;
+    let sample = extract_sampling(&v, default_sample)?;
     let stream = v.get("stream").and_then(Value::as_bool).unwrap_or(false);
     let include_usage = v.get("stream_options").and_then(|o| o.get("include_usage")).and_then(Value::as_bool).unwrap_or(false);
     let stop_seqs = extract_stop_seqs(&v)?;
     let prompt_text = render_chat_messages(messages, &effort)?;
-    Ok(InferenceRequest { kind: EndpointKind::Chat, model_id, prompt_text, effort, max_tokens, stream, include_usage, stop_seqs })
+    Ok(InferenceRequest { kind: EndpointKind::Chat, model_id, prompt_text, effort, max_tokens, sample, stream, include_usage, stop_seqs })
 }
 
-fn parse_completion_request(body: &[u8], default_max: usize) -> Result<InferenceRequest, String> {
+fn parse_completion_request(body: &[u8], default_max: usize, max_ctx: usize, default_sample: SampleConfig) -> Result<InferenceRequest, String> {
     let v: Value = serde_json::from_slice(body).map_err(|e| format!("JSON パースエラー: {e}"))?;
     let model_id = v.get("model").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or(DEFAULT_MODEL_ID).to_string();
     let prompt_text = match v.get("prompt") {
@@ -387,11 +424,12 @@ fn parse_completion_request(body: &[u8], default_max: usize) -> Result<Inference
     if prompt_text.is_empty() {
         return Err("prompt は空にできません".into());
     }
-    let max_tokens = extract_max_tokens(&v, default_max)?;
+    let max_tokens = extract_max_tokens(&v, default_max, max_ctx)?;
+    let sample = extract_sampling(&v, default_sample)?;
     let stream = v.get("stream").and_then(Value::as_bool).unwrap_or(false);
     let include_usage = v.get("stream_options").and_then(|o| o.get("include_usage")).and_then(Value::as_bool).unwrap_or(false);
     let stop_seqs = extract_stop_seqs(&v)?;
-    Ok(InferenceRequest { kind: EndpointKind::Completion, model_id, prompt_text, effort: "off".into(), max_tokens, stream, include_usage, stop_seqs })
+    Ok(InferenceRequest { kind: EndpointKind::Completion, model_id, prompt_text, effort: "off".into(), max_tokens, sample, stream, include_usage, stop_seqs })
 }
 
 /// 文字列 s の末尾にある needle の最長接頭辞長 (bytes) を返す (分割された `</think>` の検出用)。
@@ -592,13 +630,14 @@ impl<'a> ServerState<'a> {
             send_error(&mut stream, 400, "Bad Request", "invalid_request_error", "プロンプトが空です");
             return;
         }
-        if prompt_ids.len() > model::MAX_CTX {
+        let max_ctx = self.eng.max_ctx();
+        if prompt_ids.len() > max_ctx {
             send_error(
                 &mut stream,
                 400,
                 "Bad Request",
                 "invalid_request_error",
-                &format!("プロンプト長 ({}) が最大コンテキスト長 ({}) を超えています", prompt_ids.len(), model::MAX_CTX),
+                &format!("プロンプト長 ({}) が最大コンテキスト長 ({max_ctx}) を超えています", prompt_ids.len()),
             );
             return;
         }
@@ -671,7 +710,8 @@ impl<'a> ServerState<'a> {
             send_sse_json(&mut stream, &chunk).is_ok()
         });
 
-        let res = self.eng.generate(feed_ids, self.stops, req.max_tokens, |tk| emitter.push(tk));
+        let mut rng = Rng::new(req.sample.seed);
+        let res = self.eng.generate(feed_ids, GenOpts { stops: self.stops, max_new: req.max_tokens, sample: req.sample }, &mut rng, |tk| emitter.push(tk));
         self.cached_ids.extend_from_slice(&res.committed);
         debug_assert_eq!(self.cached_ids.len(), self.eng.pos());
 
@@ -768,22 +808,35 @@ impl<'a> ServerState<'a> {
         };
         let cache_str = if cache_hit > 0 { format!("hit({cache_hit})") } else { "miss".into() };
         eprintln!(
-            "POST {path} stream={} cache={cache_str} prefill={} tok ({pf_tps:.0} tok/s) gen={} tok ({gen_tps:.1} tok/s{dfly}) finish={finish_reason} ctx={}/{}",
+            "POST {path} stream={} sample={} cache={cache_str} prefill={} tok ({pf_tps:.0} tok/s) gen={} tok ({gen_tps:.1} tok/s{dfly}) finish={finish_reason} ctx={}/{max_ctx}",
             req.stream,
+            req.sample.summary(),
             res.prefill_toks,
             res.gen_toks,
             self.eng.pos(),
-            model::MAX_CTX
         );
     }
 }
 
-pub(crate) fn run_server(eng: Engine, tok: &tokenizers::Tokenizer, stops: &[u32; 2], bind: &str, default_effort: String, default_max_new: usize) {
+pub(crate) fn run_server(
+    eng: Engine,
+    tok: &tokenizers::Tokenizer,
+    stops: &[u32; 2],
+    bind: &str,
+    default_effort: String,
+    default_max_new: usize,
+    default_sample: SampleConfig,
+) {
     let listener = TcpListener::bind(bind).unwrap_or_else(|e| panic!("{bind} で待受できません: {e}"));
     let actual_addr = listener.local_addr().map(|a| a.to_string()).unwrap_or_else(|_| bind.to_string());
     let engine_label = eng.label();
+    let kv_label = eng.kv_label();
+    let max_ctx = eng.max_ctx();
 
-    eprintln!("サーバー起動: http://{actual_addr} ({engine_label}, effort={default_effort}, max_new={default_max_new}, max_ctx={})", model::MAX_CTX);
+    eprintln!(
+        "サーバー起動: http://{actual_addr} ({engine_label}, kv={kv_label}, sample={}, effort={default_effort}, max_new={default_max_new}, max_ctx={max_ctx})",
+        default_sample.summary()
+    );
     eprintln!("  GET  /health");
     eprintln!("  GET  /v1/models");
     eprintln!("  POST /v1/chat/completions");
@@ -818,6 +871,7 @@ pub(crate) fn run_server(eng: Engine, tok: &tokenizers::Tokenizer, stops: &[u32;
                 }
                 match (req.method.as_str(), req.path.as_str()) {
                     ("GET", "/health" | "/") => {
+                        let round6 = |x: f32| ((x as f64) * 1e6).round() / 1e6;
                         send_json(
                             &mut stream,
                             200,
@@ -825,8 +879,15 @@ pub(crate) fn run_server(eng: Engine, tok: &tokenizers::Tokenizer, stops: &[u32;
                             &json!({
                                 "status": "ok",
                                 "engine": engine_label,
+                                "kv_cache": kv_label,
                                 "model": DEFAULT_MODEL_ID,
-                                "max_ctx": model::MAX_CTX
+                                "max_ctx": max_ctx,
+                                "sampling": {
+                                    "temperature": round6(default_sample.temperature),
+                                    "top_k": default_sample.top_k,
+                                    "top_p": round6(default_sample.top_p),
+                                    "min_p": round6(default_sample.min_p)
+                                }
                             }),
                         );
                     }
@@ -846,14 +907,14 @@ pub(crate) fn run_server(eng: Engine, tok: &tokenizers::Tokenizer, stops: &[u32;
                             }),
                         );
                     }
-                    ("POST", "/v1/chat/completions") => match parse_chat_request(&req.body, &effort, default_max_new) {
+                    ("POST", "/v1/chat/completions") => match parse_chat_request(&req.body, &effort, default_max_new, max_ctx, default_sample) {
                         Ok(parsed) => {
                             let _ = stream.set_read_timeout(None);
                             let _ = tx.send(Job { req: parsed, stream });
                         }
                         Err(msg) => send_error(&mut stream, 400, "Bad Request", "invalid_request_error", &msg),
                     },
-                    ("POST", "/v1/completions") => match parse_completion_request(&req.body, default_max_new) {
+                    ("POST", "/v1/completions") => match parse_completion_request(&req.body, default_max_new, max_ctx, default_sample) {
                         Ok(parsed) => {
                             let _ = stream.set_read_timeout(None);
                             let _ = tx.send(Job { req: parsed, stream });
@@ -915,6 +976,32 @@ mod tests {
         assert_eq!(extract_effort(&json!({"enable_thinking": true}), "off").unwrap(), "low");
         assert!(extract_effort(&json!({"enable_thinking": false, "reasoning_effort": "low"}), "low").is_err());
         assert!(extract_effort(&json!({"enable_thinking": true, "reasoning_effort": "off"}), "low").is_err());
+    }
+
+    #[test]
+    fn extract_sampling_defaults_overrides_and_validation() {
+        let def = SampleConfig::default();
+        assert_eq!(extract_sampling(&json!({}), def).unwrap(), def);
+        assert_eq!(def.temperature, 1.0);
+        assert_eq!(def.top_k, 20);
+        assert!((def.top_p - 0.95).abs() < 1e-6);
+
+        let custom = extract_sampling(&json!({"temperature": 0.7, "top_k": 40, "top_p": 0.9, "min_p": 0.05, "seed": 42}), def).unwrap();
+        assert!((custom.temperature - 0.7).abs() < 1e-6);
+        assert_eq!(custom.top_k, 40);
+        assert!((custom.top_p - 0.9).abs() < 1e-6);
+        assert!((custom.min_p - 0.05).abs() < 1e-6);
+        assert_eq!(custom.seed, Some(42));
+
+        let greedy = extract_sampling(&json!({"temperature": 0}), def).unwrap();
+        assert!(greedy.is_greedy());
+
+        assert!(extract_sampling(&json!({"temperature": -0.1}), def).is_err());
+        assert!(extract_sampling(&json!({"top_p": 0.0}), def).is_err());
+        assert!(extract_sampling(&json!({"top_p": 1.5}), def).is_err());
+        assert!(extract_sampling(&json!({"min_p": -0.1}), def).is_err());
+        assert!(extract_sampling(&json!({"top_k": -1}), def).is_err());
+        assert!(extract_sampling(&json!({"seed": "abc"}), def).is_err());
     }
 
     #[test]

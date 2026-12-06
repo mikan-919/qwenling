@@ -36,8 +36,46 @@ const PLE_HEADS: usize = (NGRAM - 1) * 8;
 const PLE_DIM: usize = 2048;
 const PLE_CONV: usize = 4;
 pub const EOS: u32 = 248044;
-/// QSA の indexer は 2048 トークン (4 個ずつの塊 512 個) と末尾を選ぶ。それ以下の長さでは全トークンが選ばれ、密な注意と一致する
-pub const MAX_CTX: usize = 2048;
+// QSA (Qwen Sparse Attention) indexer: 4 トークンを 1 ブロックに圧縮し、上位 512 ブロック (2048 tok) + 未完成末尾 (0..3 tok) を選択
+pub const IX_NH: usize = 4;
+pub const IX_HD: usize = 128;
+pub const IX_BLK: usize = 4;
+pub const IX_BUDGET: usize = 2048;
+pub const IX_TOPK: usize = IX_BUDGET / IX_BLK;
+/// 既定の最大コンテキスト長 (QWENLING_CTX / --ctx で 2048..=1048576 の範囲で変更可能)
+pub const DEFAULT_MAX_CTX: usize = 65_536;
+pub const MIN_CTX: usize = IX_BUDGET;
+pub const MODEL_MAX_CTX: usize = 1_048_576;
+
+pub fn parse_ctx_len(raw: &str) -> Result<usize, String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return Err("コンテキスト長が空です".into());
+    }
+    let (num_str, mult) = if let Some(p) = s.strip_suffix(['k', 'K']) {
+        (p, 1024usize)
+    } else if let Some(p) = s.strip_suffix(['m', 'M']) {
+        (p, 1024usize * 1024)
+    } else {
+        (s, 1usize)
+    };
+    let base = num_str.trim().parse::<usize>().map_err(|_| format!("不正なコンテキスト長: {raw} (例: 32768, 64k, 128k, 256k)"))?;
+    let val = base.checked_mul(mult).ok_or_else(|| format!("コンテキスト長が大きすぎます: {raw}"))?;
+    if !(MIN_CTX..=MODEL_MAX_CTX).contains(&val) {
+        return Err(format!("コンテキスト長は {MIN_CTX}..={MODEL_MAX_CTX} の範囲で指定してください (指定値: {val})"));
+    }
+    Ok(val.next_multiple_of(IX_BLK).min(MODEL_MAX_CTX))
+}
+
+pub fn resolve_max_ctx(cli_ctx: Option<usize>) -> usize {
+    if let Some(v) = cli_ctx {
+        return v.clamp(MIN_CTX, MODEL_MAX_CTX).next_multiple_of(IX_BLK).min(MODEL_MAX_CTX);
+    }
+    match std::env::var("QWENLING_CTX") {
+        Ok(raw) if !raw.trim().is_empty() => parse_ctx_len(&raw).unwrap_or_else(|e| panic!("QWENLING_CTX: {e}")),
+        _ => DEFAULT_MAX_CTX,
+    }
+}
 
 pub fn is_full(il: usize) -> bool {
     (il + 1).is_multiple_of(4)
@@ -121,7 +159,7 @@ fn inject(h: &mut [f32], out: &[f32], inj: &[f32; HC]) {
 
 pub(crate) enum Mixer {
     Gdn { qkv: Mat, z: Mat, a: Mat, b: Mat, out: Mat, a_neg: Vec<f32>, dt_bias: Vec<f32>, conv: Vec<f32>, norm: Vec<f32> },
-    Attn { q: Mat, k: Mat, v: Mat, o: Mat, q_norm: Vec<f32>, k_norm: Vec<f32> },
+    Attn { q: Mat, k: Mat, v: Mat, o: Mat, q_norm: Vec<f32>, k_norm: Vec<f32>, ix_qk: Mat, ix_q_norm: Vec<f32>, ix_k_norm: Vec<f32> },
 }
 
 pub(crate) struct Ple {
@@ -158,28 +196,33 @@ pub struct Weights {
 /// 層ごとの状態
 enum LayerState {
     Gdn { conv: Vec<[f32; PLE_CONV - 1]>, s: Vec<f32> }, // conv: [CONV_DIM] の直前3トークン、s: [GV_HEADS, GDIM(k), GDIM(v)]
-    Attn { k: Vec<f32>, v: Vec<f32> },                   // [pos, N_KV*HD]
+    Attn { k: Vec<f32>, v: Vec<f32>, ix_tail: Vec<f32>, ix_pooled: Vec<f32> }, // k/v: [pos, N_KV*HD], ix_tail: [0..3, IX_HD], ix_pooled: [n_blk, IX_HD]
 }
 
 pub struct State {
     pub pos: usize,
+    pub max_ctx: usize,
     layers: Vec<LayerState>,
     ple_ctx: [u32; NGRAM - 1],
     ple_conv: Vec<f32>, // 直前 (PLE_CONV-1)*NGRAM トークン分の norm_conv 出力 [9, HCD] (古い順)
 }
 
 impl State {
-    pub fn new() -> Self {
+    pub fn new_with_ctx(max_ctx: usize) -> Self {
         let layers = (0..N_LAYER)
             .map(|il| {
                 if is_full(il) {
-                    LayerState::Attn { k: vec![], v: vec![] }
+                    LayerState::Attn { k: vec![], v: vec![], ix_tail: vec![], ix_pooled: vec![] }
                 } else {
                     LayerState::Gdn { conv: vec![[0.0; 3]; CONV_DIM], s: vec![0.0; GV_HEADS * GDIM * GDIM] }
                 }
             })
             .collect();
-        Self { pos: 0, layers, ple_ctx: [EOS; NGRAM - 1], ple_conv: vec![0.0; (PLE_CONV - 1) * NGRAM * HCD] }
+        Self { pos: 0, max_ctx, layers, ple_ctx: [EOS; NGRAM - 1], ple_conv: vec![0.0; (PLE_CONV - 1) * NGRAM * HCD] }
+    }
+
+    pub fn new() -> Self {
+        Self::new_with_ctx(DEFAULT_MAX_CTX)
     }
 }
 
@@ -245,6 +288,47 @@ impl PleHash {
     }
 }
 
+/// 先頭 ROPE (=64) 次元に位置 pos の回転位置埋め込みを適用する (Main Attn HD=256 / Indexer IX_HD=128 共通)
+pub(crate) fn rope_at(x: &mut [f32], pos: usize) {
+    for i in 0..ROPE / 2 {
+        let f = pos as f32 * THETA.powf(-((2 * i) as f32) / ROPE as f32);
+        let (s, c) = f.sin_cos();
+        let (a, b) = (x[i], x[i + ROPE / 2]);
+        x[i] = a * c - b * s;
+        x[i + ROPE / 2] = b * c + a * s;
+    }
+}
+
+/// QSA Indexer のブロック選択 (transformers の Qwen4MoeTextQSAIndexer / select_compression_indices 準拠)。
+/// pos までの完全ブロック n_blk = (pos + 1) / 4 が 512 以下なら None (全トークン選択 = 密な注意)。
+/// 512 を超える場合は上位 512 ブロックの ID を昇順で返す (末尾の未完成 0..3 トークンは呼び出し側で常に含める)。
+pub(crate) fn qsa_select_blocks(iq: &[f32], ix_pooled: &[f32], pos: usize) -> Option<Vec<usize>> {
+    let n_blk = (pos + 1) / IX_BLK;
+    if n_blk <= IX_TOPK {
+        return None;
+    }
+    let scale = 1.0 / (IX_HD as f32).sqrt();
+    let mut scored: Vec<(f32, usize)> = (0..n_blk)
+        .map(|b| {
+            let kb = &ix_pooled[b * IX_HD..][..IX_HD];
+            let mut sum = 0.0f32;
+            for h in 0..IX_NH {
+                let qh = &iq[h * IX_HD..][..IX_HD];
+                let d: f32 = qh.iter().zip(kb).map(|(a, b)| a * b).sum();
+                if d > 0.0 {
+                    sum += d;
+                }
+            }
+            (sum * scale, b)
+        })
+        .collect();
+    // スコア降順、同点時はブロック番号昇順で安定化
+    scored.select_nth_unstable_by(IX_TOPK - 1, |a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let mut top: Vec<usize> = scored[..IX_TOPK].iter().map(|&(_, b)| b).collect();
+    top.sort_unstable();
+    Some(top)
+}
+
 impl Weights {
     pub fn load(pack: Pack, ple_table: PleTable) -> Self {
         let lm = "model.language_model.";
@@ -262,6 +346,9 @@ impl Weights {
                         o: m("self_attn.o_proj.weight"),
                         q_norm: f("self_attn.q_norm.weight"),
                         k_norm: f("self_attn.k_norm.weight"),
+                        ix_qk: m("self_attn.indexer.index_qk_proj.weight"),
+                        ix_q_norm: f("self_attn.indexer.q_layernorm.weight"),
+                        ix_k_norm: f("self_attn.indexer.k_layernorm.weight"),
                     }
                 } else {
                     Mixer::Gdn {
@@ -337,7 +424,7 @@ impl Weights {
 
     /// 1トークン進めて logits を返す
     pub fn forward(&self, st: &mut State, tok: u32) -> Vec<f32> {
-        assert!(st.pos < MAX_CTX, "ponytail: QSA の indexer は未実装なので {MAX_CTX} トークンまで");
+        assert!(st.pos < st.max_ctx, "コンテキスト上限 ({}) に達しました", st.max_ctx);
         let e8p = self.e8p();
         let x = self.embed_row(tok);
         let mut h: Vec<f32> = (0..HC).flat_map(|_| x.iter().copied()).collect();
@@ -349,7 +436,7 @@ impl Weights {
             let (xin, inj) = l.attn_hc.mix(&h, e8p);
             let out = match (&l.mixer, &mut st.layers[il]) {
                 (m @ Mixer::Gdn { .. }, LayerState::Gdn { conv, s }) => self.gdn(m, conv, s, &xin),
-                (m @ Mixer::Attn { .. }, LayerState::Attn { k, v }) => self.attn(m, k, v, st.pos, &xin),
+                (m @ Mixer::Attn { .. }, LayerState::Attn { k, v, ix_tail, ix_pooled }) => self.attn(m, k, v, ix_tail, ix_pooled, st.pos, &xin),
                 _ => unreachable!(),
             };
             inject(&mut h, &out, &inj);
@@ -416,46 +503,85 @@ impl Weights {
         mv(out, &o, true, e8p)
     }
 
-    fn attn(&self, m: &Mixer, kc: &mut Vec<f32>, vc: &mut Vec<f32>, pos: usize, x: &[f32]) -> Vec<f32> {
-        let Mixer::Attn { q, k, v, o, q_norm, k_norm } = m else { unreachable!() };
+    #[allow(clippy::too_many_arguments)]
+    fn attn(&self, m: &Mixer, kc: &mut Vec<f32>, vc: &mut Vec<f32>, ix_tail: &mut Vec<f32>, ix_pooled: &mut Vec<f32>, pos: usize, x: &[f32]) -> Vec<f32> {
+        let Mixer::Attn { q, k, v, o, q_norm, k_norm, ix_qk, ix_q_norm, ix_k_norm } = m else { unreachable!() };
         let e8p = self.e8p();
         let qg = mv(q, x, true, e8p); // 頭ごとに [query 256, gate 256]
         let mut kk = mv(k, x, true, e8p);
         let vv = mv(v, x, true, e8p);
-        let rope = |x: &mut [f32]| {
-            for i in 0..ROPE / 2 {
-                let f = pos as f32 * THETA.powf(-((2 * i) as f32) / ROPE as f32);
-                let (s, c) = f.sin_cos();
-                let (a, b) = (x[i], x[i + ROPE / 2]);
-                x[i] = a * c - b * s;
-                x[i + ROPE / 2] = b * c + a * s;
-            }
-        };
+        let ix = mv(ix_qk, x, true, e8p);
         let mut qs = vec![0.0; N_HEAD * HD];
         for hh in 0..N_HEAD {
             let qn = rms_group(&qg[hh * 2 * HD..][..HD], q_norm, HD);
             qs[hh * HD..][..HD].copy_from_slice(&qn);
-            rope(&mut qs[hh * HD..][..HD]);
+            rope_at(&mut qs[hh * HD..][..HD], pos);
         }
         for hh in 0..N_KV {
             let kn = rms_group(&kk[hh * HD..][..HD], k_norm, HD);
             kk[hh * HD..][..HD].copy_from_slice(&kn);
-            rope(&mut kk[hh * HD..][..HD]);
+            rope_at(&mut kk[hh * HD..][..HD], pos);
         }
         kc.extend_from_slice(&kk);
         vc.extend_from_slice(&vv);
+
+        // QSA Indexer: 4 トークンごとの raw key 平均 -> k_layernorm -> ブロック先頭位置の RoPE
+        ix_tail.extend_from_slice(&ix[IX_NH * IX_HD..][..IX_HD]);
+        if ix_tail.len() == IX_BLK * IX_HD {
+            let mut mean = [0.0f32; IX_HD];
+            for j in 0..IX_BLK {
+                let s = &ix_tail[j * IX_HD..][..IX_HD];
+                for (m, &v) in mean.iter_mut().zip(s) {
+                    *m += v * (1.0 / IX_BLK as f32);
+                }
+            }
+            let mut kn = rms_group(&mean, ix_k_norm, IX_HD);
+            rope_at(&mut kn, (pos + 1) - IX_BLK);
+            ix_pooled.extend_from_slice(&kn);
+            ix_tail.clear();
+        }
+        let mut iq = vec![0.0; IX_NH * IX_HD];
+        for hh in 0..IX_NH {
+            let qn = rms_group(&ix[hh * IX_HD..][..IX_HD], ix_q_norm, IX_HD);
+            iq[hh * IX_HD..][..IX_HD].copy_from_slice(&qn);
+            rope_at(&mut iq[hh * IX_HD..][..IX_HD], pos);
+        }
+
         let n = pos + 1;
+        let selected: Option<Vec<usize>> = qsa_select_blocks(&iq, ix_pooled, pos).map(|blks| {
+            let n_blk = n / IX_BLK;
+            let tail_start = n_blk * IX_BLK;
+            let mut toks = Vec::with_capacity(IX_BUDGET + (n - tail_start));
+            for b in blks {
+                let base = b * IX_BLK;
+                toks.extend_from_slice(&[base, base + 1, base + 2, base + 3]);
+            }
+            toks.extend(tail_start..n);
+            toks
+        });
+
         let mut out = vec![0.0; N_HEAD * HD];
         out.par_chunks_mut(HD).enumerate().for_each(|(hh, out)| {
             let kh = hh / (N_HEAD / N_KV);
             let q = &qs[hh * HD..][..HD];
-            let mut sc: Vec<f32> =
-                (0..n).map(|t| kc[t * N_KV * HD + kh * HD..][..HD].iter().zip(q).map(|(a, b)| a * b).sum::<f32>() / (HD as f32).sqrt()).collect();
-            let mx = sc.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
-            sc.iter_mut().for_each(|s| *s = (*s - mx).exp());
-            let sum: f32 = sc.iter().sum();
-            for (t, p) in sc.iter().enumerate() {
-                out.iter_mut().zip(&vc[t * N_KV * HD + kh * HD..][..HD]).for_each(|(o, v)| *o += p / sum * v);
+            let scale = 1.0 / (HD as f32).sqrt();
+            if let Some(toks) = &selected {
+                let mut sc: Vec<f32> =
+                    toks.iter().map(|&t| kc[t * N_KV * HD + kh * HD..][..HD].iter().zip(q).map(|(a, b)| a * b).sum::<f32>() * scale).collect();
+                let mx = sc.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+                sc.iter_mut().for_each(|s| *s = (*s - mx).exp());
+                let sum: f32 = sc.iter().sum();
+                for (&t, &p) in toks.iter().zip(&sc) {
+                    out.iter_mut().zip(&vc[t * N_KV * HD + kh * HD..][..HD]).for_each(|(o, v)| *o += p / sum * v);
+                }
+            } else {
+                let mut sc: Vec<f32> = (0..n).map(|t| kc[t * N_KV * HD + kh * HD..][..HD].iter().zip(q).map(|(a, b)| a * b).sum::<f32>() * scale).collect();
+                let mx = sc.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+                sc.iter_mut().for_each(|s| *s = (*s - mx).exp());
+                let sum: f32 = sc.iter().sum();
+                for (t, p) in sc.iter().enumerate() {
+                    out.iter_mut().zip(&vc[t * N_KV * HD + kh * HD..][..HD]).for_each(|(o, v)| *o += p / sum * v);
+                }
             }
             let g = &qg[hh * 2 * HD + HD..][..HD];
             out.iter_mut().zip(g).for_each(|(o, g)| *o *= sigmoid(*g));
@@ -547,5 +673,37 @@ mod tests {
         assert_eq!(h.vocab[..3], [10000019, 10000079, 10000103]);
         assert_eq!(h.vocab[15], 10000339);
         assert_eq!(h.offset[15], 150002747);
+    }
+
+    #[test]
+    fn parse_ctx_len_accepts_suffixes_and_validates_bounds() {
+        assert_eq!(parse_ctx_len("2048").unwrap(), 2048);
+        assert_eq!(parse_ctx_len("2050").unwrap(), 2052);
+        assert_eq!(parse_ctx_len("64k").unwrap(), 65_536);
+        assert_eq!(parse_ctx_len("128K").unwrap(), 131_072);
+        assert_eq!(parse_ctx_len("1m").unwrap(), 1_048_576);
+        assert!(parse_ctx_len("1024").is_err());
+        assert!(parse_ctx_len("2m").is_err());
+        assert!(parse_ctx_len("abc").is_err());
+    }
+
+    #[test]
+    fn qsa_select_blocks_boundary_and_topk() {
+        let iq = vec![1.0f32; IX_NH * IX_HD];
+        let mut pooled = vec![0.0f32; 600 * IX_HD];
+        for b in 0..600 {
+            // ブロック番号 b が大きいほどスコアを高くする (ただし b=5 は突出させる)
+            let v = if b == 5 { 1000.0 } else { (b as f32) * 0.01 };
+            pooled[b * IX_HD] = v;
+        }
+        // pos=2050 -> n_blk = 512 -> 全ブロック選択 (None)
+        assert!(qsa_select_blocks(&iq, &pooled, 2050).is_none());
+        // pos=2051 -> n_blk = 513 -> 上位 512 ブロック (最小スコアの b=0 が落ち、b=1..=512 が残る)
+        let sel = qsa_select_blocks(&iq, &pooled, 2051).unwrap();
+        assert_eq!(sel.len(), IX_TOPK);
+        assert!(!sel.contains(&0));
+        assert!(sel.contains(&5));
+        assert_eq!(sel[0], 1);
+        assert_eq!(sel[IX_TOPK - 1], 512);
     }
 }

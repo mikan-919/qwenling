@@ -1,15 +1,23 @@
-//! qwenling: Qwen4-35B-A3B を動かす。貪欲法で質問に答える (単発 / 対話 / OpenAI 互換 HTTP サーバー)。
+//! qwenling: Qwen4-35B-A3B を動かす。確率サンプリング（既定 temperature=1.0, top_k=20, top_p=0.95; --temp 0 で貪欲法）で質問に答える (単発 / 対話 / OpenAI 互換 HTTP サーバー)。
 //! 既定は GPU (RTX 5060 Ti sm_120 最適化) で、QWENLING_CPU=1 なら CPU の参照実装を使う。
 //!
 //! 単発モード:
-//!   qwenling <重みのディレクトリ> <質問> [xhigh|high|low|off] [最大トークン数]
+//!   qwenling <重みのディレクトリ> [オプション] <質問> [xhigh|high|low|off] [最大トークン数]
 //!
 //! 対話モード:
-//!   qwenling <重みのディレクトリ>
-//!   qwenling <重みのディレクトリ> --chat|-i [xhigh|high|low|off] [最大トークン数]
+//!   qwenling <重みのディレクトリ> [オプション]
+//!   qwenling <重みのディレクトリ> [オプション] --chat|-i [xhigh|high|low|off] [最大トークン数]
 //!
 //! サーバーモード (OpenAI 互換 HTTP API):
-//!   qwenling <重みのディレクトリ> --serve|-s [host:port|port] [xhigh|high|low|off] [最大トークン数]
+//!   qwenling <重みのディレクトリ> [オプション] --serve|-s [host:port|port] [xhigh|high|low|off] [最大トークン数]
+//!
+//! オプション:
+//!   --ctx <N|64k|128k|256k|1m>  最大コンテキスト長 (既定 65536)
+//!   --temp <F> / --greedy       temperature (既定 1.0, 0 以下で貪欲法)
+//!   --top-k <N>                 top-k (既定 20, 0 で無効)
+//!   --top-p <F>                 top-p / nucleus (既定 0.95, 1.0 で無効)
+//!   --min-p <F>                 min-p (既定 0.0, 0 で無効)
+//!   --seed <N|random>           乱数シード (既定 random)
 //!
 //! ディレクトリには *.strata (Compact など)、*PLE*.gguf、tokenizer.json を置く。
 //! QWENLING_DFLY=<DFly2 の model.safetensors> を付けると、DFly2 の草稿で投機的デコードをする (GPU のみ)。
@@ -17,6 +25,7 @@
 mod gguf;
 mod gpu;
 mod model;
+mod sampling;
 mod server;
 mod strata;
 
@@ -48,21 +57,126 @@ fn normalize_bind(s: &str) -> String {
 
 fn print_usage() {
     eprintln!("使い方:");
-    eprintln!("  単発:     qwenling <重みのディレクトリ> <質問> [xhigh|high|low|off] [最大トークン数]");
-    eprintln!("  対話:     qwenling <重みのディレクトリ> [--chat|-i] [xhigh|high|low|off] [最大トークン数]");
-    eprintln!("  サーバー: qwenling <重みのディレクトリ> --serve|-s [host:port|port] [xhigh|high|low|off] [最大トークン数]");
+    eprintln!("  単発:     qwenling <重みのディレクトリ> [オプション] <質問> [xhigh|high|low|off] [最大トークン数]");
+    eprintln!("  対話:     qwenling <重みのディレクトリ> [オプション] [--chat|-i] [xhigh|high|low|off] [最大トークン数]");
+    eprintln!("  サーバー: qwenling <重みのディレクトリ> [オプション] --serve|-s [host:port|port] [xhigh|high|low|off] [最大トークン数]");
+    eprintln!("  オプション:");
+    eprintln!("    --ctx <N|64k|128k|256k|1m>    最大コンテキスト長 (既定 {})", model::DEFAULT_MAX_CTX);
+    eprintln!("    --temp <F> / --greedy         temperature (既定 {:.1}, 0 で貪欲法)", sampling::DEFAULT_TEMPERATURE);
+    eprintln!("    --top-k <N>                   top-k (既定 {}, 0 で無効)", sampling::DEFAULT_TOP_K);
+    eprintln!("    --top-p <F>                   top-p (既定 {:.2}, 1.0 で無効)", sampling::DEFAULT_TOP_P);
+    eprintln!("    --min-p <F>                   min-p (既定 {:.1}, 0 で無効)", sampling::DEFAULT_MIN_P);
+    eprintln!("    --seed <N|random>             乱数シード (既定 random)");
+    eprintln!(
+        "  環境変数: QWENLING_CTX, QWENLING_KV=<auto|bf16|q8|bf16-host|q8-host>, QWENLING_TEMP, QWENLING_TOP_K, QWENLING_TOP_P, QWENLING_MIN_P, QWENLING_SEED"
+    );
 }
 
 fn print_chat_help() {
     eprintln!("コマンド一覧:");
-    eprintln!("  /clear, /reset          会話履歴と KV/GDN 状態をリセット");
+    eprintln!("  /clear, /reset                会話履歴と KV/GDN 状態をリセット");
     eprintln!("  /effort <xhigh|high|low|off>  推論モードを変更 (履歴をリセット)");
-    eprintln!("  /max <N>                1 ターンあたりの最大生成トークン数を変更");
-    eprintln!("  /system [テキスト]      システムプロンプトを設定/解除 (履歴をリセット)");
-    eprintln!("  /stats                  現在のコンテキスト使用量と設定を表示");
-    eprintln!("  /help                   このヘルプを表示");
-    eprintln!("  /exit, /quit, Ctrl-D    終了");
+    eprintln!("  /max <N>                      1 ターンあたりの最大生成トークン数を変更");
+    eprintln!("  /temp <F> / /greedy           temperature を変更 (0 で貪欲法)");
+    eprintln!("  /topk <N>                     top-k を変更 (0 で無効)");
+    eprintln!("  /topp <F>                     top-p を変更 (1.0 で無効)");
+    eprintln!("  /minp <F>                     min-p を変更 (0 で無効)");
+    eprintln!("  /seed <N|random>              乱数シードを変更");
+    eprintln!("  /system [テキスト]            システムプロンプトを設定/解除 (履歴をリセット)");
+    eprintln!("  /stats                        現在のコンテキスト使用量と設定を表示");
+    eprintln!("  /help                         このヘルプを表示");
+    eprintln!("  /exit, /quit, Ctrl-D          終了");
     eprintln!("入力ヒント: 行末に \\ で改行継続、単独行 \"\"\" で複数行ブロック入力");
+}
+
+struct CliFlags {
+    ctx: Option<usize>,
+    sample: sampling::SampleConfig,
+}
+
+fn extract_flags_with_base(args: &[String], base_sample: sampling::SampleConfig) -> Result<(Vec<String>, CliFlags), String> {
+    let mut rest = Vec::with_capacity(args.len());
+    let mut flags = CliFlags { ctx: None, sample: base_sample };
+    let mut i = 0;
+    let mut end_opts = false;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if i > 0 && !end_opts {
+            if a == "--" {
+                end_opts = true;
+                i += 1;
+                continue;
+            }
+            if a == "--greedy" {
+                flags.sample.temperature = 0.0;
+                i += 1;
+                continue;
+            }
+            let (opt, inline_val) = match a.split_once('=') {
+                Some((k, v)) => (k, Some(v)),
+                None => (a, None),
+            };
+            let take_val = |name: &str, idx: usize| -> Result<(&str, usize), String> {
+                if let Some(v) = inline_val {
+                    Ok((v, 1))
+                } else if let Some(v) = args.get(idx + 1) {
+                    Ok((v.as_str(), 2))
+                } else {
+                    Err(format!("{name} には値を指定してください"))
+                }
+            };
+            match opt {
+                "--ctx" => {
+                    let (v, step) = take_val("--ctx", i)?;
+                    flags.ctx = Some(model::parse_ctx_len(v).map_err(|e| format!("--ctx: {e}"))?);
+                    i += step;
+                    continue;
+                }
+                "--temp" | "--temperature" => {
+                    let (v, step) = take_val(opt, i)?;
+                    flags.sample.temperature = sampling::parse_temperature(v).map_err(|e| format!("{opt}: {e}"))?;
+                    i += step;
+                    continue;
+                }
+                "--top-k" | "--topk" => {
+                    let (v, step) = take_val(opt, i)?;
+                    flags.sample.top_k = sampling::parse_top_k(v).map_err(|e| format!("{opt}: {e}"))?;
+                    i += step;
+                    continue;
+                }
+                "--top-p" | "--topp" => {
+                    let (v, step) = take_val(opt, i)?;
+                    flags.sample.top_p = sampling::parse_top_p(v).map_err(|e| format!("{opt}: {e}"))?;
+                    i += step;
+                    continue;
+                }
+                "--min-p" | "--minp" => {
+                    let (v, step) = take_val(opt, i)?;
+                    flags.sample.min_p = sampling::parse_min_p(v).map_err(|e| format!("{opt}: {e}"))?;
+                    i += step;
+                    continue;
+                }
+                "--seed" => {
+                    let (v, step) = take_val("--seed", i)?;
+                    flags.sample.seed = sampling::parse_seed(v).map_err(|e| format!("--seed: {e}"))?;
+                    i += step;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        rest.push(args[i].clone());
+        i += 1;
+    }
+    Ok((rest, flags))
+}
+
+/// コマンドライン引数から任意の場所の `--ctx` やサンプリングオプションを抽出し、残りの位置引数を返す
+fn extract_flags(args: &[String]) -> (Vec<String>, CliFlags) {
+    extract_flags_with_base(args, sampling::SampleConfig::from_env()).unwrap_or_else(|e| {
+        eprintln!("{e}");
+        std::process::exit(2);
+    })
 }
 
 enum Mode {
@@ -230,22 +344,30 @@ pub(crate) struct GenResult {
     pub(crate) hit_ctx_limit: bool,
 }
 
+pub(crate) struct GenOpts<'a> {
+    pub(crate) stops: &'a [u32; 2],
+    pub(crate) max_new: usize,
+    pub(crate) sample: sampling::SampleConfig,
+}
+
 struct TurnOpts<'a> {
     tok: &'a tokenizers::Tokenizer,
     stops: &'a [u32; 2],
     effort: &'a str,
     max_new: usize,
+    sample: sampling::SampleConfig,
     dim_think: bool,
 }
 
-/// GPU で 1 ターン分の Prefill + 貪欲生成を実行する (単発/対話/サーバー・DFly2 有無すべて共通)。
+/// GPU で 1 ターン分の Prefill + 生成 (確率サンプリング / 貪欲法) を実行する (単発/対話/サーバー・DFly2 有無すべて共通)。
 /// on_token が false を返すと即座に生成を中断する (stop 文字列一致やクライアント切断時)。
 /// ターン終了時、実際に KV/GDN へ確定された全トークンを committed に厳密記録する。
-fn generate_gpu(g: &mut gpu::Gpu, ids: &[u32], stops: &[u32; 2], max_new: usize, mut on_token: impl FnMut(u32) -> bool) -> GenResult {
+fn generate_gpu(g: &mut gpu::Gpu, ids: &[u32], opts: GenOpts<'_>, rng: &mut sampling::Rng, mut on_token: impl FnMut(u32) -> bool) -> GenResult {
+    let GenOpts { stops, max_new, sample } = opts;
     let start_pos = g.pos;
     let mut committed = Vec::with_capacity(ids.len() + max_new);
     let t1 = Instant::now();
-    let first = g.prefill_prompt(ids);
+    let first = g.prefill_prompt(ids, sample, rng);
     let prefill_dur = t1.elapsed();
     committed.extend_from_slice(ids);
 
@@ -268,13 +390,13 @@ fn generate_gpu(g: &mut gpu::Gpu, ids: &[u32], stops: &[u32; 2], max_new: usize,
                 unfed.push(next);
                 break;
             }
-            if g.pos >= model::MAX_CTX {
+            if g.pos >= g.max_ctx {
                 unfed.push(next);
                 hit_ctx_limit = true;
                 break;
             }
             committed.push(next);
-            next = g.step_single(next);
+            next = g.step_single(next, sample, rng);
             if stops.contains(&next) {
                 hit_stop_tok = true;
                 break;
@@ -283,9 +405,9 @@ fn generate_gpu(g: &mut gpu::Gpu, ids: &[u32], stops: &[u32; 2], max_new: usize,
     } else {
         let mut anchor = first;
         let mut draft_running = false;
-        if max_new > 1 && g.pos + gpu::NB <= model::MAX_CTX {
+        if max_new > 1 && g.pos + gpu::NB <= g.max_ctx {
             // 初回の草稿を GPU で非同期起動しながら、最初の 1 トークンを表示する
-            g.start_draft_only(anchor);
+            g.start_draft_only(anchor, sample, rng);
             draft_running = true;
         }
         n += 1;
@@ -294,14 +416,26 @@ fn generate_gpu(g: &mut gpu::Gpu, ids: &[u32], stops: &[u32; 2], max_new: usize,
         } else {
             loop {
                 if draft_running {
-                    let drafts = g.wait_draft();
-                    draft_running = false;
-                    let mut toks = [0u32; gpu::NB];
-                    toks[0] = anchor;
-                    toks[1..].copy_from_slice(&drafts);
-                    let am = g.verify_step(&toks);
-                    let keep = 1 + (0..gpu::NB - 1).take_while(|&j| am[j] == toks[j + 1]).count();
-                    let accepted: Vec<u32> = toks[1..keep].iter().copied().chain([am[keep - 1]]).collect();
+                    let (toks, accepted, keep) = if sample.is_greedy() {
+                        let drafts = g.wait_draft();
+                        draft_running = false;
+                        let mut toks = [0u32; gpu::NB];
+                        toks[0] = anchor;
+                        toks[1..].copy_from_slice(&drafts);
+                        let am = g.verify_step(&toks);
+                        let keep = 1 + (0..gpu::NB - 1).take_while(|&j| am[j] == toks[j + 1]).count();
+                        let accepted: Vec<u32> = toks[1..keep].iter().copied().chain([am[keep - 1]]).collect();
+                        (toks, accepted, keep)
+                    } else {
+                        let (drafts, draft_dists) = g.wait_draft_sample();
+                        draft_running = false;
+                        let mut toks = [0u32; gpu::NB];
+                        toks[0] = anchor;
+                        toks[1..].copy_from_slice(&drafts);
+                        let target_dists = g.verify_step_sample(&toks, sample);
+                        let (accepted, keep) = sampling::verify_speculative(&drafts, &draft_dists, &target_dists, rng);
+                        (toks, accepted, keep)
+                    };
 
                     let mut emit_cnt = 0usize;
                     let mut hit_stop = false;
@@ -352,9 +486,9 @@ fn generate_gpu(g: &mut gpu::Gpu, ids: &[u32], stops: &[u32; 2], max_new: usize,
                     } else {
                         let next_anchor = accepted[keep - 1];
                         let commit_slice = &toks[..keep];
-                        if g.pos + keep + gpu::NB <= model::MAX_CTX {
+                        if g.pos + keep + gpu::NB <= g.max_ctx {
                             // commit + 次の草稿を 1 本の CUDA Graph で即座に非同期起動し、その裏で CPU が出力を行う！
-                            g.start_commit_and_draft(commit_slice, next_anchor);
+                            g.start_commit_and_draft(commit_slice, next_anchor, sample, rng);
                             draft_running = true;
                         } else {
                             g.commit_only(commit_slice);
@@ -374,20 +508,20 @@ fn generate_gpu(g: &mut gpu::Gpu, ids: &[u32], stops: &[u32; 2], max_new: usize,
                             unfed.push(anchor);
                             break;
                         }
-                        if !draft_running && g.pos >= model::MAX_CTX {
+                        if !draft_running && g.pos >= g.max_ctx {
                             unfed.push(anchor);
                             hit_ctx_limit = true;
                             break;
                         }
                     }
                 } else {
-                    if g.pos >= model::MAX_CTX {
+                    if g.pos >= g.max_ctx {
                         unfed.push(anchor);
                         hit_ctx_limit = true;
                         break;
                     }
                     committed.push(anchor);
-                    let next = g.step_single(anchor);
+                    let next = g.step_single(anchor, sample, rng);
                     if stops.contains(&next) {
                         hit_stop_tok = true;
                         break;
@@ -411,7 +545,15 @@ fn generate_gpu(g: &mut gpu::Gpu, ids: &[u32], stops: &[u32; 2], max_new: usize,
     GenResult { prefill_toks: ids.len(), prefill_dur, gen_toks: n, gen_dur, turn_rounds, committed, unfed, hit_stop_tok, hit_ctx_limit }
 }
 
-fn generate_cpu(w: &model::Weights, st: &mut model::State, ids: &[u32], stops: &[u32; 2], max_new: usize, mut on_token: impl FnMut(u32) -> bool) -> GenResult {
+fn generate_cpu(
+    w: &model::Weights,
+    st: &mut model::State,
+    ids: &[u32],
+    opts: GenOpts<'_>,
+    rng: &mut sampling::Rng,
+    mut on_token: impl FnMut(u32) -> bool,
+) -> GenResult {
+    let GenOpts { stops, max_new, sample } = opts;
     let start_pos = st.pos;
     let mut committed = Vec::with_capacity(ids.len() + max_new);
     let t1 = Instant::now();
@@ -420,7 +562,7 @@ fn generate_cpu(w: &model::Weights, st: &mut model::State, ids: &[u32], stops: &
         logits = w.forward(st, t);
         committed.push(t);
     }
-    let first = argmax(&logits);
+    let first = sampling::sample_from_logits(&logits, sample, rng);
     let prefill_dur = t1.elapsed();
 
     let t2 = Instant::now();
@@ -440,13 +582,13 @@ fn generate_cpu(w: &model::Weights, st: &mut model::State, ids: &[u32], stops: &
                 unfed.push(next);
                 break;
             }
-            if st.pos >= model::MAX_CTX {
+            if st.pos >= st.max_ctx {
                 unfed.push(next);
                 hit_ctx_limit = true;
                 break;
             }
             committed.push(next);
-            next = argmax(&w.forward(st, next));
+            next = sampling::sample_from_logits(&w.forward(st, next), sample, rng);
             if stops.contains(&next) {
                 hit_stop_tok = true;
                 break;
@@ -522,10 +664,22 @@ impl Engine {
             Engine::Cpu(_, st) => st.pos,
         }
     }
+    pub(crate) fn max_ctx(&self) -> usize {
+        match self {
+            Engine::Gpu(g) => g.max_ctx,
+            Engine::Cpu(_, st) => st.max_ctx,
+        }
+    }
+    pub(crate) fn kv_label(&self) -> &'static str {
+        match self {
+            Engine::Gpu(g) => g.kv_mode.label(),
+            Engine::Cpu(_, _) => "f32",
+        }
+    }
     pub(crate) fn reset(&mut self) {
         match self {
             Engine::Gpu(g) => g.reset(),
-            Engine::Cpu(_, st) => *st = model::State::new(),
+            Engine::Cpu(_, st) => *st = model::State::new_with_ctx(st.max_ctx),
         }
     }
     pub(crate) fn label(&self) -> &'static str {
@@ -535,15 +689,15 @@ impl Engine {
             Engine::Cpu(_, _) => "CPU",
         }
     }
-    pub(crate) fn generate(&mut self, ids: &[u32], stops: &[u32; 2], max_new: usize, on_token: impl FnMut(u32) -> bool) -> GenResult {
+    pub(crate) fn generate(&mut self, ids: &[u32], opts: GenOpts<'_>, rng: &mut sampling::Rng, on_token: impl FnMut(u32) -> bool) -> GenResult {
         match self {
-            Engine::Gpu(g) => generate_gpu(g, ids, stops, max_new, on_token),
-            Engine::Cpu(w, st) => generate_cpu(w, st, ids, stops, max_new, on_token),
+            Engine::Gpu(g) => generate_gpu(g, ids, opts, rng, on_token),
+            Engine::Cpu(w, st) => generate_cpu(w, st, ids, opts, rng, on_token),
         }
     }
-    fn run_turn(&mut self, ids: &[u32], opts: &TurnOpts<'_>) -> TurnStats {
+    fn run_turn(&mut self, ids: &[u32], opts: &TurnOpts<'_>, rng: &mut sampling::Rng) -> TurnStats {
         let mut printer = StreamPrinter::new(opts.tok, opts.effort, opts.dim_think);
-        let res = self.generate(ids, opts.stops, opts.max_new, |tk| {
+        let res = self.generate(ids, GenOpts { stops: opts.stops, max_new: opts.max_new, sample: opts.sample }, rng, |tk| {
             printer.push(tk);
             true
         });
@@ -562,18 +716,21 @@ impl Engine {
     }
 }
 
-fn run_chat(mut eng: Engine, tok: &tokenizers::Tokenizer, stops: &[u32; 2], mut effort: String, mut max_new: usize) {
+fn run_chat(mut eng: Engine, tok: &tokenizers::Tokenizer, stops: &[u32; 2], mut effort: String, mut max_new: usize, mut sample: sampling::SampleConfig) {
     let stdin_tty = io::stdin().is_terminal();
     let stdout_tty = io::stdout().is_terminal();
     let mut system_prompt: Option<String> = None;
     let mut is_first = true;
     let mut unfed: Vec<u32> = Vec::new();
     let mut prev_unclosed_think = false;
+    let mut rng = sampling::Rng::new(sample.seed);
 
+    let max_ctx = eng.max_ctx();
     eprintln!(
-        "対話モード開始 ({}, effort={effort}, max_new={max_new}, max_ctx={}) — /help でコマンド一覧、/exit または Ctrl-D で終了",
+        "対話モード開始 ({}, kv={}, sample={}, effort={effort}, max_new={max_new}, max_ctx={max_ctx}) — /help でコマンド一覧、/exit または Ctrl-D で終了",
         eng.label(),
-        model::MAX_CTX
+        eng.kv_label(),
+        sample.summary(),
     );
 
     let stdin = io::stdin();
@@ -603,7 +760,7 @@ fn run_chat(mut eng: Engine, tok: &tokenizers::Tokenizer, stops: &[u32; 2], mut 
                     is_first = true;
                     unfed.clear();
                     prev_unclosed_think = false;
-                    eprintln!("[履歴をリセットしました (ctx 0/{})]", model::MAX_CTX);
+                    eprintln!("[履歴をリセットしました (ctx 0/{max_ctx})]");
                 }
                 "effort" => {
                     if valid_effort(rest) {
@@ -627,6 +784,76 @@ fn run_chat(mut eng: Engine, tok: &tokenizers::Tokenizer, stops: &[u32; 2], mut 
                         eprintln!("使い方: /max <1以上の整数> (現在: {max_new})");
                     }
                 }
+                "greedy" => {
+                    sample.temperature = 0.0;
+                    eprintln!("[サンプリングを {} に変更しました]", sample.summary());
+                }
+                "temp" | "temperature" => {
+                    if rest.is_empty() {
+                        eprintln!("現在: temperature={} ({})", sample.temperature, sample.summary());
+                    } else {
+                        match sampling::parse_temperature(rest) {
+                            Ok(v) => {
+                                sample.temperature = v;
+                                eprintln!("[サンプリングを {} に変更しました]", sample.summary());
+                            }
+                            Err(e) => eprintln!("{e}"),
+                        }
+                    }
+                }
+                "topk" | "top_k" | "top-k" => {
+                    if rest.is_empty() {
+                        eprintln!("現在: top_k={} ({})", sample.top_k, sample.summary());
+                    } else {
+                        match sampling::parse_top_k(rest) {
+                            Ok(v) => {
+                                sample.top_k = v;
+                                eprintln!("[サンプリングを {} に変更しました]", sample.summary());
+                            }
+                            Err(e) => eprintln!("{e}"),
+                        }
+                    }
+                }
+                "topp" | "top_p" | "top-p" => {
+                    if rest.is_empty() {
+                        eprintln!("現在: top_p={} ({})", sample.top_p, sample.summary());
+                    } else {
+                        match sampling::parse_top_p(rest) {
+                            Ok(v) => {
+                                sample.top_p = v;
+                                eprintln!("[サンプリングを {} に変更しました]", sample.summary());
+                            }
+                            Err(e) => eprintln!("{e}"),
+                        }
+                    }
+                }
+                "minp" | "min_p" | "min-p" => {
+                    if rest.is_empty() {
+                        eprintln!("現在: min_p={} ({})", sample.min_p, sample.summary());
+                    } else {
+                        match sampling::parse_min_p(rest) {
+                            Ok(v) => {
+                                sample.min_p = v;
+                                eprintln!("[サンプリングを {} に変更しました]", sample.summary());
+                            }
+                            Err(e) => eprintln!("{e}"),
+                        }
+                    }
+                }
+                "seed" => {
+                    if rest.is_empty() {
+                        eprintln!("現在: seed={}", sample.seed.map(|s| s.to_string()).unwrap_or_else(|| "random".into()));
+                    } else {
+                        match sampling::parse_seed(rest) {
+                            Ok(s) => {
+                                sample.seed = s;
+                                rng = sampling::Rng::new(sample.seed);
+                                eprintln!("[サンプリングを {} に変更しました]", sample.summary());
+                            }
+                            Err(e) => eprintln!("{e}"),
+                        }
+                    }
+                }
                 "system" => {
                     if rest.is_empty() {
                         system_prompt = None;
@@ -642,10 +869,11 @@ fn run_chat(mut eng: Engine, tok: &tokenizers::Tokenizer, stops: &[u32; 2], mut 
                 }
                 "stats" => {
                     eprintln!(
-                        "[{} | ctx {}/{} | effort={effort} | max_new={max_new} | system={}]",
+                        "[{} (kv={}) | sample={} | ctx {}/{max_ctx} | effort={effort} | max_new={max_new} | system={}]",
                         eng.label(),
-                        (eng.pos() + unfed.len()).min(model::MAX_CTX),
-                        model::MAX_CTX,
+                        eng.kv_label(),
+                        sample.summary(),
+                        (eng.pos() + unfed.len()).min(max_ctx),
                         system_prompt.as_deref().unwrap_or("(なし)")
                     );
                 }
@@ -655,10 +883,9 @@ fn run_chat(mut eng: Engine, tok: &tokenizers::Tokenizer, stops: &[u32; 2], mut 
         }
 
         let ids = build_turn_ids(tok, is_first, &unfed, prev_unclosed_think, &effort, system_prompt.as_deref(), &input);
-        if eng.pos() + ids.len() > model::MAX_CTX {
+        if eng.pos() + ids.len() > max_ctx {
             eprintln!(
-                "[コンテキスト上限 {} を超えます (現在 {} + 入力 {} = {})。/clear で履歴をリセットしてください]",
-                model::MAX_CTX,
+                "[コンテキスト上限 {max_ctx} を超えます (現在 {} + 入力 {} = {})。/clear で履歴をリセットしてください]",
                 eng.pos(),
                 ids.len(),
                 eng.pos() + ids.len()
@@ -666,7 +893,7 @@ fn run_chat(mut eng: Engine, tok: &tokenizers::Tokenizer, stops: &[u32; 2], mut 
             continue;
         }
 
-        let stats = eng.run_turn(&ids, &TurnOpts { tok, stops, effort: &effort, max_new, dim_think: stdout_tty });
+        let stats = eng.run_turn(&ids, &TurnOpts { tok, stops, effort: &effort, max_new, sample, dim_think: stdout_tty }, &mut rng);
         is_first = false;
         unfed = stats.unfed;
         prev_unclosed_think = effort != "off" && !stats.closed_think;
@@ -675,23 +902,25 @@ fn run_chat(mut eng: Engine, tok: &tokenizers::Tokenizer, stops: &[u32; 2], mut 
         let gen_tps = stats.gen_toks as f64 / stats.gen_dur.as_secs_f64().max(1e-9);
         let dfly_info = if stats.turn_rounds > 0 { format!(", τ={:.2}", stats.gen_toks as f64 / stats.turn_rounds as f64) } else { String::new() };
         eprintln!(
-            "[prefill {} tok ({:.0} tok/s) | gen {} tok ({:.1} tok/s{dfly_info}) | ctx {}/{}]",
+            "[prefill {} tok ({:.0} tok/s) | gen {} tok ({:.1} tok/s{dfly_info}) | ctx {}/{max_ctx}]",
             stats.prefill_toks,
             pf_tps,
             stats.gen_toks,
             gen_tps,
-            (eng.pos() + unfed.len()).min(model::MAX_CTX),
-            model::MAX_CTX
+            (eng.pos() + unfed.len()).min(max_ctx),
         );
         if stats.hit_ctx_limit {
-            eprintln!("[コンテキスト上限 ({}) に達しました。続けるには /clear を実行してください]", model::MAX_CTX);
+            eprintln!("[コンテキスト上限 ({max_ctx}) に達しました。続けるには /clear を実行してください]");
         }
     }
 }
 
 fn main() {
-    let args: Vec<String> = std::env::args().collect();
+    let raw_args: Vec<String> = std::env::args().collect();
+    let (args, flags) = extract_flags(&raw_args);
     let mode = parse_args(&args);
+    let max_ctx = model::resolve_max_ctx(flags.ctx);
+    let sample = flags.sample;
     let dir = Path::new(&args[1]);
 
     let t0 = Instant::now();
@@ -715,13 +944,13 @@ fn main() {
 
     let cpu_mode = std::env::var_os("QWENLING_CPU").is_some();
     let mut eng = if cpu_mode {
-        Engine::Cpu(Box::new(w), model::State::new())
+        Engine::Cpu(Box::new(w), model::State::new_with_ctx(max_ctx))
     } else {
-        let mut g = gpu::Gpu::new(w);
+        let mut g = gpu::Gpu::new(w, max_ctx);
         if let Some(p) = std::env::var_os("QWENLING_DFLY") {
             g.load_dfly(Path::new(&p));
         }
-        eprintln!("VRAM に {:.2} GB 載せた", g.vram as f64 / 1e9);
+        eprintln!("VRAM に {:.2} GB 載せた (max_ctx={}, kv={})", g.vram as f64 / 1e9, g.max_ctx, g.kv_mode.label());
         Engine::Gpu(Box::new(g))
     };
     let tok = tok_handle.join().unwrap();
@@ -730,26 +959,32 @@ fn main() {
 
     match mode {
         Mode::Chat { effort, max_new } => {
-            run_chat(eng, &tok, &stops, effort, max_new);
+            run_chat(eng, &tok, &stops, effort, max_new, sample);
         }
         Mode::Serve { bind, effort, max_new } => {
-            server::run_server(eng, &tok, &stops, &bind, effort, max_new);
+            server::run_server(eng, &tok, &stops, &bind, effort, max_new, sample);
         }
         Mode::OneShot { prompt, effort, max_new } => {
             let ids = build_turn_ids(&tok, true, &[], false, &effort, None, &prompt);
+            if ids.len() > eng.max_ctx() {
+                eprintln!("プロンプト長 ({}) が最大コンテキスト長 ({}) を超えています (--ctx や QWENLING_CTX で拡張してください)", ids.len(), eng.max_ctx());
+                std::process::exit(1);
+            }
             if let Ok(path) = std::env::var("QWENLING_TF") {
                 match &mut eng {
                     Engine::Cpu(w, st) => return compare_tf(&mut |ts| ts.iter().flat_map(|&t| w.forward(st, t)).collect(), &ids, &path),
                     Engine::Gpu(g) => return compare_tf(&mut |ts| g.forward(ts), &ids, &path),
                 }
             }
-            let stats = eng.run_turn(&ids, &TurnOpts { tok: &tok, stops: &stops, effort: &effort, max_new, dim_think: false });
+            let mut rng = sampling::Rng::new(sample.seed);
+            let stats = eng.run_turn(&ids, &TurnOpts { tok: &tok, stops: &stops, effort: &effort, max_new, sample, dim_think: false }, &mut rng);
             eprintln!(
-                "prompt {} トークン ({:.2} tok/s)、生成 {} トークン ({:.2} tok/s)",
+                "prompt {} トークン ({:.2} tok/s)、生成 {} トークン ({:.2} tok/s) [{}]",
                 stats.prefill_toks,
                 stats.prefill_toks as f32 / stats.prefill_dur.as_secs_f32(),
                 stats.gen_toks,
-                stats.gen_toks as f32 / stats.gen_dur.as_secs_f32()
+                stats.gen_toks as f32 / stats.gen_dur.as_secs_f32(),
+                sample.summary()
             );
             if let Engine::Gpu(g) = &eng {
                 if g.rounds > 0 {
@@ -776,10 +1011,6 @@ fn main() {
             }
         }
     }
-}
-
-fn argmax(l: &[f32]) -> u32 {
-    l.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0 as u32
 }
 
 /// Strata の --jobs が書いた <id>.tf.bin と教師強制の logits を比べる
@@ -835,6 +1066,43 @@ mod tests {
         assert_eq!(read_user_input(&mut cursor, false).unwrap(), Some(("line1\nline2".into(), false)));
         assert_eq!(read_user_input(&mut cursor, false).unwrap(), Some(("/not-a-cmd\nsecond".into(), true)));
         assert_eq!(read_user_input(&mut cursor, false).unwrap(), None);
+    }
+
+    #[test]
+    fn extract_flags_parses_sampling_and_ctx() {
+        let raw: Vec<String> = [
+            "qwenling",
+            "models/compact",
+            "--ctx",
+            "128k",
+            "--temp=0.7",
+            "--top-k",
+            "40",
+            "--top-p=0.9",
+            "--min-p",
+            "0.05",
+            "--seed",
+            "1234",
+            "hello",
+            "off",
+            "64",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let (rest, flags) = extract_flags_with_base(&raw, sampling::SampleConfig::default()).unwrap();
+        assert_eq!(rest, vec!["qwenling", "models/compact", "hello", "off", "64"]);
+        assert_eq!(flags.ctx, Some(131072));
+        assert!((flags.sample.temperature - 0.7).abs() < 1e-6);
+        assert_eq!(flags.sample.top_k, 40);
+        assert!((flags.sample.top_p - 0.9).abs() < 1e-6);
+        assert!((flags.sample.min_p - 0.05).abs() < 1e-6);
+        assert_eq!(flags.sample.seed, Some(1234));
+
+        let greedy_raw: Vec<String> = ["qwenling", "models/compact", "--greedy", "--chat"].into_iter().map(String::from).collect();
+        let (g_rest, g_flags) = extract_flags_with_base(&greedy_raw, sampling::SampleConfig::default()).unwrap();
+        assert_eq!(g_rest, vec!["qwenling", "models/compact", "--chat"]);
+        assert!(g_flags.sample.is_greedy());
     }
 
     #[test]
