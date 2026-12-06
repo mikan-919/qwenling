@@ -107,4 +107,4 @@ QWENLING_CPU=1 nix develop -c ./target/release/qwenling models/compact "1+1は�
 
 ## ライセンス
 
-MIT
+[MIT License](LICENSE)
