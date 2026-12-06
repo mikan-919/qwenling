@@ -40,7 +40,7 @@ pub const EOS: u32 = 248044;
 pub const MAX_CTX: usize = 2048;
 
 pub fn is_full(il: usize) -> bool {
-    (il + 1) % 4 == 0
+    (il + 1).is_multiple_of(4)
 }
 
 fn silu(x: f32) -> f32 {
@@ -205,7 +205,7 @@ impl PleHash {
             v ^ (v >> 31)
         }
         fn is_prime(v: u64) -> bool {
-            v >= 2 && (v == 2 || (v % 2 != 0 && (3..).step_by(2).take_while(|d| d * d <= v).all(|d| v % d != 0)))
+            v >= 2 && (v == 2 || (!v.is_multiple_of(2) && (3..).step_by(2).take_while(|d| d * d <= v).all(|d| !v.is_multiple_of(d))))
         }
         let half = (((1u64 << 63) - 1) / VOCAB as u64 / 2).max(1);
         let base = seed + 10007 * ple_index;
@@ -233,8 +233,8 @@ impl PleHash {
         let mut out = [0; PLE_HEADS];
         for g in 2..=NGRAM {
             let mut mixed = sh[0].wrapping_mul(self.mult[0]);
-            for pos in 1..g {
-                mixed ^= sh[pos].wrapping_mul(self.mult[pos]);
+            for (&s, &m) in sh[1..g].iter().zip(&self.mult[1..g]) {
+                mixed ^= s.wrapping_mul(m);
             }
             for hh in 0..8 {
                 let head = (g - 2) * 8 + hh;
