@@ -412,7 +412,29 @@ impl Gpu {
         self.dfly = Some(Box::new(d));
     }
 
+    fn mv_dmat_tc16(&self, m: &DMat, x: P, y: P, n: usize, mode: u8) {
+        if m.is_q4 {
+            self.mv_dmat_tc(m, x, y, n, mode);
+            return;
+        }
+        let name = match mode {
+            0 => "mv_fp8_tc16",
+            1 => "mv_fp8_tc16_add",
+            2 => "mv_fp8_tc16_swiglu",
+            _ => unreachable!(),
+        };
+        k!(self, name, m.rows.div_ceil(16), 128, 0; m.w, m.sc, x, y, m.rows as i32, m.cols as i32, n as i32);
+    }
+
+    fn mv_dmat_n1_persist(&self, stream: &cudarc::driver::CudaStream, m: &DMat, x: P, base: P, y: P) {
+        let w_bytes = if m.is_q4 { m.rows * (m.cols / 2) } else { m.rows * m.cols };
+        let l2 = Some((m.w, w_bytes, cudarc::driver::sys::CUaccessProperty::CU_ACCESS_PROPERTY_PERSISTING));
+        let name = if m.is_q4 { "mv_q4_n1" } else { "mv_fp8_n1" };
+        k_l2!(self, stream, name, m.rows.div_ceil(16), 128, 0, l2; m.w, m.sc, x, base, y, m.rows as i32, m.cols as i32);
+    }
+
     pub(super) fn draft_body(&self, d: &Dfly, anchor_ptr: P, pos_ptr: P, keep_ptr: P, sample: bool) {
+        let _ = d.ep;
         let b = &self.b;
         let n = NB;
         // MTPFusion
@@ -431,22 +453,33 @@ impl Gpu {
         for (l, &tl) in d.layers.iter().zip(&LAYERS) {
             let GMixer::Attn { kc, vc, ks, vs, last_sel, .. } = &self.layers[tl].mixer else { unreachable!("層 {tl} は全注意ではない") };
             k!(self, "rms_group", n, 256, 0; d.x, l.in_norm, d.hn, D as i32, 1i32);
-            self.mv_dmat_tc(&l.qkv, d.hn, d.qkv_out, n, 0);
+            self.mv_dmat_tc16(&l.qkv, d.hn, d.qkv_out, n, 0);
             k!(self, qk_name, (18, n), 256, 0; d.qkv_out, l.q_norm, l.k_norm, 0u64, d.qs, *kc, *vc, *ks, *vs, 0u64, pos_ptr, 9216i32);
             k!(self, dr_attn_name, (16, n), 256, 0; d.qs, *kc, *vc, *ks, *vs, d.qkv_out, *last_sel, keep_ptr, d.ao, pos_ptr, n as i32);
-            self.mv_dmat_tc(&l.o, d.ao, d.x, n, 1);
+            self.mv_dmat_tc16(&l.o, d.ao, d.x, n, 1);
             k!(self, "rms_group", n, 256, 0; d.x, l.post_norm, d.hn, D as i32, 1i32);
-            self.mv_dmat_tc(&l.gu, d.hn, d.act6, n, 2);
-            self.mv_dmat_tc(&l.down, d.act6, d.x, n, 1);
+            self.mv_dmat_tc16(&l.gu, d.hn, d.act6, n, 2);
+            self.mv_dmat_tc16(&l.down, d.act6, d.x, n, 1);
         }
         k!(self, "rms_group", n, 256, 0; d.x, d.norm, d.hf, D as i32, 1i32);
 
-        // HiddenStatesCorrection 前半: 全 8 スロットの h_norm(hf) と c_all_h を 1 回の Tensor Core GEMM で一括計算！
-        k!(self, "rms_group", n, 256, 0; d.hf, d.c_hnorm, d.hn, D as i32, 1i32);
-        self.mv_dmat_tc(&d.c_all_h, d.hn, d.call_h, n, 0);
-        // slot 0 & slot 1 共通の e_norm(e0) -> c_all_e を 1 回だけ計算！
-        k!(self, "rms_group", 1, 256, 0; d.e0, d.c_enorm, d.cat, D as i32, 1i32);
-        self.mv_dmat_n1(&d.c_all_e, d.cat, 0u64, d.call_e0);
+        // HiddenStatesCorrection 前半 (8 スロット一括 c_all_h) と slot 0/1 共通 c_all_e(e0) を 2 ストリーム並列実行！
+        self.fork_join(
+            |s| {
+                k!(s, "rms_group", n, 256, 0; d.hf, d.c_hnorm, d.hn, D as i32, 1i32);
+                s.mv_dmat_tc16(&d.c_all_h, d.hn, d.call_h, n, 0);
+            },
+            |s, s2| {
+                k_on!(s, s2, "rms_group", 1, 256, 0; d.e0, d.c_enorm, d.cat, D as i32, 1i32);
+                s.mv_dmat_n1_persist(s2, &d.c_all_e, d.cat, 0u64, d.call_e0);
+            },
+        );
+
+        let stream_prop = cudarc::driver::sys::CUaccessProperty::CU_ACCESS_PROPERTY_STREAMING;
+        let persist_prop = cudarc::driver::sys::CUaccessProperty::CU_ACCESS_PROPERTY_PERSISTING;
+        let lm_q1_l2 = Some((d.lm_q, VOCAB * (D / 32) * 4, stream_prop));
+        let lm_q2_l2 = Some((d.lm_q, VOCAB * (D / 16) * 4, stream_prop));
+        let cd_l2 = Some((d.c_down.w, d.c_down.rows * d.c_down.cols, persist_prop));
 
         let GMixer::Attn { kc, vc, ks, vs, last_sel, .. } = &self.layers[LAYERS[3]].mixer else { unreachable!() };
         for slot in 0..n {
@@ -460,16 +493,31 @@ impl Gpu {
             if slot == 1 {
                 k!(self, "add2", CALL_ROWS.div_ceil(256), 256, 0; d.call_out, ch_slot, d.call_e0, CALL_ROWS as i32);
             } else {
-                k!(self, "embed_one", D / 128, 32, 0; self.embed_dev, d.drafts + ((slot - 2) * 4) as u64, d.ep);
-                k!(self, "rms_group", 1, 256, 0; d.ep, d.c_enorm, d.cat, D as i32, 1i32);
-                self.mv_dmat_n1(&d.c_all_e, d.cat, ch_slot, d.call_out);
+                k!(self, "embed_one_rms", 1usize, 256, 0; self.embed_dev, d.drafts + ((slot - 2) * 4) as u64, d.c_enorm, d.cat);
+                self.mv_dmat_n1_persist(&self.stream, &d.c_all_e, d.cat, ch_slot, d.call_out);
             }
-            k!(self, "dr_qk", 18, 256, 0; d.call_out, d.cq, d.kbc, d.vbc, d.c_qnorm, d.c_kbnorm, slot as i32, pos_ptr);
-            k!(self, "swiglu", 2048 / 256, 256, 0; d.call_out + 5120 * 4, d.call_out + 7168 * 4, d.cg, 2048i32);
-            self.mv_dmat_n1(&d.c_down, d.cg, 0u64, d.cd);
-            k!(self, dr_cattn_name, 16, 256, 0; d.cq, *kc, *vc, *ks, *vs, *last_sel, keep_ptr, pos_ptr, d.kbc, d.vbc, slot as i32, d.c_sink, d.c_relb, d.call_out + 9216 * 4, d.c_gbias, d.co);
-            self.mv_dmat_n1(&d.c_o, d.co, 0u64, d.ca);
-            k!(self, "add3", D / 256, 256, 0; d.h1, hk, d.cd, d.ca, D as i32);
+            // Attention 経路 (dr_qk -> dr_cattn) と MLP 経路 (swiglu + c_down) を 2 ストリーム完全並列実行！
+            self.fork_join(
+                |s| {
+                    k!(s, "dr_qk", 18, 256, 0; d.call_out, d.cq, d.kbc, d.vbc, d.c_qnorm, d.c_kbnorm, slot as i32, pos_ptr);
+                    k!(s, dr_cattn_name, 16, 256, 0; d.cq, *kc, *vc, *ks, *vs, *last_sel, keep_ptr, pos_ptr, d.kbc, d.vbc, slot as i32, d.c_sink, d.c_relb, d.call_out + 9216 * 4, d.c_gbias, d.co);
+                },
+                |s, s2| {
+                    if d.c_down.is_q4 {
+                        k_on!(s, s2, "swiglu", 2048 / 256, 256, 0; d.call_out + 5120 * 4, d.call_out + 7168 * 4, d.cg, 2048i32);
+                        s.mv_dmat_n1_persist(s2, &d.c_down, d.cg, 0u64, d.cd);
+                    } else {
+                        k_l2!(s, s2, "mv_fp8_n1_in_swiglu", d.c_down.rows.div_ceil(16), 128, 0, cd_l2;
+                            d.c_down.w, d.c_down.sc, d.call_out + 5120 * 4, d.call_out + 7168 * 4, 0u64, d.cd, d.c_down.rows as i32, d.c_down.cols as i32);
+                    }
+                },
+            );
+            if d.c_o.is_q4 {
+                self.mv_dmat_n1(&d.c_o, d.co, 0u64, d.ca);
+                k!(self, "add3", D / 256, 256, 0; d.h1, hk, d.cd, d.ca, D as i32);
+            } else {
+                k!(self, "mv_fp8_n1_add2", d.c_o.rows.div_ceil(16), 128, 0; d.c_o.w, d.c_o.sc, d.co, hk, d.cd, d.h1, d.c_o.rows as i32, d.c_o.cols as i32);
+            }
             let out_slot = d.drafts + ((slot - 1) * 4) as u64;
             if sample {
                 let params_ptr = self.hio_dev + HIO_SAMPLE_PARAMS as u64;
@@ -485,13 +533,13 @@ impl Gpu {
                     }
                     LmMode::Q1 => {
                         k!(self, "quant_x_lm_bp6", 1, 512, 0; d.h1, d.h1_rot, d.lm_xq, d.lm_qsum);
-                        k!(self, "lm_q1_topk", LM_GRID_SAMPLE, 256, 0; d.lm_q, d.lm_sc, d.lm_xq, d.lm_qsum, d.cand_v, d.cand_i, VOCAB as i32);
+                        k_l2!(self, &self.stream, "lm_q1_topk", LM_GRID_SAMPLE, 256, 0, lm_q1_l2; d.lm_q, d.lm_sc, d.lm_xq, d.lm_qsum, d.cand_v, d.cand_i, VOCAB as i32);
                         k!(self, "lm_s8k_rescore_write", (LM_CANDS_SAMPLE.div_ceil(16), 1usize), 256, 0; self.lm_head.q, self.lm_head.eff, self.lm_head.padded_rows as i32, d.h1_rot, d.cand_v, d.cand_i, LM_CANDS_SAMPLE as i32, d.cand_v_exact, d.cand_i_exact, 0i32);
                         k!(self, "gpu_sample_cands", 1usize, 256, 0; d.cand_v_exact, d.cand_i_exact, LM_CANDS_SAMPLE as i32, params_ptr, slot as i32, out_slot, q_len_ptr, q_ids_ptr, q_probs_ptr, LM_CANDS_SAMPLE as i32);
                     }
                     LmMode::Q2 => {
                         k!(self, "quant_x_lm", 1, 512, 0; d.h1, d.h1_rot, d.lm_xq, d.lm_qsum);
-                        k!(self, "lm_q2_topk", LM_GRID_SAMPLE, 256, 0; d.lm_q, d.lm_sc, d.lm_xq, d.lm_qsum, d.cand_v, d.cand_i, VOCAB as i32);
+                        k_l2!(self, &self.stream, "lm_q2_topk", LM_GRID_SAMPLE, 256, 0, lm_q2_l2; d.lm_q, d.lm_sc, d.lm_xq, d.lm_qsum, d.cand_v, d.cand_i, VOCAB as i32);
                         k!(self, "lm_s8k_rescore_write", (LM_CANDS_SAMPLE.div_ceil(16), 1usize), 256, 0; self.lm_head.q, self.lm_head.eff, self.lm_head.padded_rows as i32, d.h1_rot, d.cand_v, d.cand_i, LM_CANDS_SAMPLE as i32, d.cand_v_exact, d.cand_i_exact, 0i32);
                         k!(self, "gpu_sample_cands", 1usize, 256, 0; d.cand_v_exact, d.cand_i_exact, LM_CANDS_SAMPLE as i32, params_ptr, slot as i32, out_slot, q_len_ptr, q_ids_ptr, q_probs_ptr, LM_CANDS_SAMPLE as i32);
                     }
@@ -511,13 +559,13 @@ impl Gpu {
                     }
                     LmMode::Q1 => {
                         k!(self, "quant_x_lm_bp6", 1, 512, 0; d.h1, d.h1_rot, d.lm_xq, d.lm_qsum);
-                        k!(self, "lm_q1_topk", LM_GRID, 256, 0; d.lm_q, d.lm_sc, d.lm_xq, d.lm_qsum, d.cand_v, d.cand_i, VOCAB as i32);
+                        k_l2!(self, &self.stream, "lm_q1_topk", LM_GRID, 256, 0, lm_q1_l2; d.lm_q, d.lm_sc, d.lm_xq, d.lm_qsum, d.cand_v, d.cand_i, VOCAB as i32);
                         k!(self, "lm_s8k_rescore_mt", (LM_CANDS.div_ceil(16), 1usize), 256, 0; self.lm_head.q, self.lm_head.eff, self.lm_head.padded_rows as i32, d.h1_rot, d.cand_v, d.cand_i, LM_CANDS as i32, d.best);
                         k!(self, "unpack_argmax", 1, 32, 0; d.best, out_slot, 1i32);
                     }
                     LmMode::Q2 => {
                         k!(self, "quant_x_lm", 1, 512, 0; d.h1, d.h1_rot, d.lm_xq, d.lm_qsum);
-                        k!(self, "lm_q2_topk", LM_GRID, 256, 0; d.lm_q, d.lm_sc, d.lm_xq, d.lm_qsum, d.cand_v, d.cand_i, VOCAB as i32);
+                        k_l2!(self, &self.stream, "lm_q2_topk", LM_GRID, 256, 0, lm_q2_l2; d.lm_q, d.lm_sc, d.lm_xq, d.lm_qsum, d.cand_v, d.cand_i, VOCAB as i32);
                         k!(self, "lm_s8k_rescore_mt", (LM_CANDS.div_ceil(16), 1usize), 256, 0; self.lm_head.q, self.lm_head.eff, self.lm_head.padded_rows as i32, d.h1_rot, d.cand_v, d.cand_i, LM_CANDS as i32, d.best);
                         k!(self, "unpack_argmax", 1, 32, 0; d.best, out_slot, 1i32);
                     }
