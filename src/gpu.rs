@@ -1210,17 +1210,11 @@ impl Gpu {
 
     fn hyper_pf(&self, hc: &GHyper, n: usize) {
         let b = &self.b;
-        let split_k = if n >= 512 {
-            1usize
-        } else if n >= 128 {
-            2usize
-        } else {
-            4usize
-        };
+        let split_k = 4usize;
         k!(self, "rms_fwht_hc_f16_pf", HC * n, 256, 0; b.h, hc.norm, b.hn, b.xr);
-        let inj_dst = if hc.has_inj { if split_k == 1 { b.inj } else { b.inj_part } } else { 0u64 };
+        let inj_dst = if hc.has_inj { b.inj_part } else { 0u64 };
         let inj_out = if hc.has_inj { b.inj } else { 0u64 };
-        k!(self, "hc_down_inj_pf", (n.div_ceil(64), 4usize, split_k), 256, 0; hc.down_inj.q, hc.down_inj.eff, b.xr, b.t1, inj_dst, hc.down_inj.logical_rows as i32, hc.down_inj.padded_rows as i32, n as i32);
+        k!(self, "hc_down_inj_pf", (n.div_ceil(128), hc.down_inj.logical_rows.div_ceil(64), split_k), 256, 0; hc.down_inj.q, hc.down_inj.eff, b.xr, b.t1, inj_dst, hc.down_inj.logical_rows as i32, hc.down_inj.padded_rows as i32, n as i32);
         k!(self, "hc_t1_reduce_fwht_sk_pf", n, 64, 0; b.t1, b.inj_part, b.t2, inj_out, n as i32, split_k as i32);
         k!(self, "hc_up_mix_pf", (n.div_ceil(128), 128usize), 256, 0; hc.up.q, hc.up.eff, b.t2, b.hn, b.xin, n as i32);
     }
@@ -1531,14 +1525,14 @@ impl Gpu {
             k!(self, "router_topk_pf", n.div_ceil(8), 256, 0; b.t1, b.ids, b.wts, b.sg, n as i32);
             k!(self, "router_sort_pf", 1usize, 256, 0; b.ids, b.order, b.off, b.task_e, b.task_beg, b.task_cnt, b.ntasks, n as i32);
             k!(self, "fwht_quant_q8_f16_pf", (D / 128, n), 32, 0; b.xin, b.xr, b.xq, b.xss, D as i32);
-            // Shared expert を先に実行し b.t3 = sigm(sg)*sh_dn で初期化 (67MB yd を完全撤廃し L2 常駐 8.4MB b.t3 に直接 weighted atomicAdd!)
+            // Shared expert を先に実行し L2 常駐 16.8MB i64 バッファ b.t1 を sigm(sg)*sh_dn*2^28 で初期化 (67MB yd 完全撤廃 & 100% ビット決定論!)
             k!(self, "mv_s8k_pf_swiglu", (n.div_ceil(128), l.sh_gu.logical_rows.div_ceil(64)), 256, 0; l.sh_gu.q, l.sh_gu.eff, b.xr, b.t1, l.sh_gu.logical_rows as i32, l.sh_gu.padded_rows as i32, D as i32, n as i32);
             k!(self, "fwht_f16_pf", n * 512 / 128, 32, 0; b.t1, b.t2);
-            k!(self, "mv_s8k_pf_sg", (n.div_ceil(128), l.sh_dn.logical_rows.div_ceil(64)), 256, 0; l.sh_dn.q, l.sh_dn.eff, b.t2, b.t3, b.sg, l.sh_dn.logical_rows as i32, l.sh_dn.padded_rows as i32, l.sh_dn.cols as i32, n as i32);
+            k!(self, "mv_s8k_pf_sg", (n.div_ceil(128), l.sh_dn.logical_rows.div_ceil(64)), 256, 0; l.sh_dn.q, l.sh_dn.eff, b.t2, b.t1, b.sg, l.sh_dn.logical_rows as i32, l.sh_dn.padded_rows as i32, l.sh_dn.cols as i32, n as i32);
             k!(self, "moe_gu_pf", (max_tasks, 8usize), 256, 0; self.exp_meta, il as i32, b.order, b.task_e, b.task_beg, b.task_cnt, b.ntasks, b.xq, b.xss, b.act, self.s15_lut, self.e8p_lut);
             k!(self, "fwht_quant_q8", (512 / 128, n * 8), 32, 0; b.act, 0u64, b.aq, b.ass, 512i32);
-            k!(self, "moe_dn_pf", (max_tasks, D / 128), 256, 0; self.exp_meta, il as i32, b.order, b.task_e, b.task_beg, b.task_cnt, b.ntasks, b.aq, b.ass, b.t3, b.wts, self.s15_lut, self.e8p_lut);
-            k!(self, "moe_finish_inject_pf", (n * (D / 4)).div_ceil(256), 256, 0; b.t3, b.inj, b.h, n as i32);
+            k!(self, "moe_dn_pf", (max_tasks, D / 128), 256, 0; self.exp_meta, il as i32, b.order, b.task_e, b.task_beg, b.task_cnt, b.ntasks, b.aq, b.ass, b.t1, b.wts, self.s15_lut, self.e8p_lut);
+            k!(self, "moe_finish_inject_pf", (n * (D / 4)).div_ceil(256), 256, 0; b.t1, b.inj, b.h, n as i32);
         }
 
         if let Some(kind) = last_lm {
@@ -2348,12 +2342,22 @@ mod tests {
             }
             launch("hc_down_inj_n1", ((pr / 4) as u32, 1, 1), 128, &[dwdq, dwde, dxr, t1_n1, inj_n1, lr as u64, pr as u64]);
             launch("hc_up_mix_n1", (128, 1, 1), 128, &[dwuq, dwue, t1_n1, dhn, xin_n1]);
-            // Split-K = 4 path
-            launch("hc_down_inj_pf", (t.div_ceil(64) as u32, 4, 4), 256, &[dwdq, dwde, dxr_h, t1_pf, injp_pf, lr as u64, pr as u64, t as u64]);
+            // Split-K = 4 path (BN=128, grid.y=5)
+            launch(
+                "hc_down_inj_pf",
+                (t.div_ceil(128) as u32, lr.div_ceil(64) as u32, 4),
+                256,
+                &[dwdq, dwde, dxr_h, t1_pf, injp_pf, lr as u64, pr as u64, t as u64],
+            );
             launch("hc_t1_reduce_fwht_sk_pf", (t as u32, 1, 1), 64, &[t1_pf, injp_pf, t1h, inj_pf, t as u64, 4]);
             launch("hc_up_mix_pf", (t.div_ceil(128) as u32, 128, 1), 256, &[dwuq, dwue, t1h, dhn_pf, xin_pf, t as u64]);
             // Split-K = 1 path (direct inj write, no inj_part reduce)
-            launch("hc_down_inj_pf", (t.div_ceil(64) as u32, 4, 1), 256, &[dwdq, dwde, dxr_h, t1_pf, inj_pf1, lr as u64, pr as u64, t as u64]);
+            launch(
+                "hc_down_inj_pf",
+                (t.div_ceil(128) as u32, lr.div_ceil(64) as u32, 1),
+                256,
+                &[dwdq, dwde, dxr_h, t1_pf, inj_pf1, lr as u64, pr as u64, t as u64],
+            );
             launch("hc_t1_reduce_fwht_sk_pf", (t as u32, 1, 1), 64, &[t1_pf, injp_pf, t1h, inj_pf1, t as u64, 1]);
             launch("hc_up_mix_pf", (t.div_ceil(128) as u32, 128, 1), 256, &[dwuq, dwue, t1h, dhn_pf, xin_pf1, t as u64]);
             stream.synchronize().unwrap();
@@ -2490,7 +2494,10 @@ mod tests {
                 };
                 assert!(tier >= prev_tier, "router_sort_pf 3-tier order violated at task {k}");
                 prev_tier = tier;
+                let mut prev_asg = -1i32;
                 for &asg in &ord_h[beg..beg + cnt] {
+                    assert!(asg > prev_asg, "router_sort_pf non-ascending order inside task {k}");
+                    prev_asg = asg;
                     let a = asg as usize;
                     assert_eq!(ids_h[a], e, "order/task_e mismatch");
                     assert!(!seen[a], "duplicate assignment {a}");
@@ -2498,6 +2505,13 @@ mod tests {
                 }
             }
             assert!(seen.iter().all(|&x| x), "router_sort_pf missed assignments");
+            // 2 回目実行で order が 100% ビット完全一致することを検証 (ゼロ atomic 決定論!)
+            let ord_pf2 = up.f4(t * 8);
+            launch("router_sort_pf", (1, 1, 1), 256, &[ids_pf, ord_pf2, off_pf, te, tb, tc_b, nt_b, t as u64]);
+            stream.synchronize().unwrap();
+            let mut ord_h2 = vec![0i32; t * 8];
+            unsafe { result::memcpy_dtoh_sync(&mut ord_h2, ord_pf2).unwrap() };
+            assert_eq!(ord_h, ord_h2, "router_sort_pf non-deterministic order!");
         }
 
         // 4. moe_gu_pf & moe_dn_pf (256T/CTA, PF_MT=64: cnt=29 Split-K=2 & cnt=55 2-N-warp shared-weight + weighted atomicAdd + moe_finish_inject_pf) vs moe_gu_t & moe_dn_t for all 4 codes (1, 7, 3, 4)
@@ -2627,7 +2641,7 @@ mod tests {
                 &[dmeta, 0, dorder_pf, dact_list, dtask_beg, dtask_cnt, dact_cnt, daq, dass, yd_pf, 0, s15_lut, e8p_lut],
             );
 
-            // Weighted atomicAdd + mv_s8k_pf_sg + moe_finish_inject_pf parity (only slots 0..4 active, slots 4..8 weight=0)
+            // Deterministic i64 atomicAdd + mv_s8k_pf_sg + moe_finish_inject_pf parity & bit-exact task-permutation invariance!
             let wts_v: Vec<f32> = (0..t * 8).map(|i| if i % 8 < 4 { rng().abs() * 0.4 + 0.05 } else { 0.0 }).collect();
             let sg_v: Vec<f32> = (0..t).map(|_| rng()).collect();
             let inj_v: Vec<f32> = (0..t * HC).map(|_| rng()).collect();
@@ -2635,11 +2649,12 @@ mod tests {
             let sh_wq: Vec<u8> = (0..D * 512).map(|_| ((rng() * 120.0) as i8) as u8).collect();
             let sh_wsc = make_s8_sc(D, 512, 0x2c00, &mut rng);
             let sh_x: Vec<f32> = (0..t * 512).map(|_| rng()).collect();
-            let (dwts, dsg, dinj, dh_ref, dh_pf) = (up.f32s(&wts_v), up.f32s(&sg_v), up.f32s(&inj_v), up.f32s(&h0_v), up.f32s(&h0_v));
+            let (dwts, dsg, dinj, dh_ref, dh_pf, dh_pf_rev) =
+                (up.f32s(&wts_v), up.f32s(&sg_v), up.f32s(&inj_v), up.f32s(&h0_v), up.f32s(&h0_v), up.f32s(&h0_v));
             let (dsh_wq, dsh_wsc, dsh_xraw) = (up.bytes(&sh_wq), up.bytes(&sh_wsc), up.f32s(&sh_x));
             let dsh_xh = up.f4(t * 256);
             launch("fwht_f16_pf", ((t * 512 / 128) as u32, 1, 1), 32, &[dsh_xraw, dsh_xh]);
-            let (dsh_ref, dytot_pf) = (up.f4(t * D), up.f4(t * D));
+            let (dsh_ref, dytot_pf, dytot_pf_rev) = (up.f4(t * D), up.alloc(t * D * 8), up.alloc(t * D * 8));
             launch("mv_s8k_pf", (t.div_ceil(128) as u32, (D / 64) as u32, 1), 256, &[dsh_wq, dsh_wsc, dsh_xh, dsh_ref, D as u64, D as u64, 512, t as u64]);
             launch("moe_finish_inject", ((t * D / 256) as u32, 1, 1), 256, &[yd_t, dwts, dsh_ref, dsg, dinj, dh_ref, t as u64]);
             launch(
@@ -2655,6 +2670,23 @@ mod tests {
                 &[dmeta, 0, dorder_pf, dact_list, dtask_beg, dtask_cnt, dact_cnt, daq, dass, dytot_pf, dwts, s15_lut, e8p_lut],
             );
             launch("moe_finish_inject_pf", ((t * (D / 4)).div_ceil(256) as u32, 1, 1), 256, &[dytot_pf, dinj, dh_pf, t as u64]);
+            // Reversed task order (3, 2, 1, 0) must yield BIT-IDENTICAL output!
+            let act_list_rev = [3i32, 2, 1, 0];
+            let task_beg_rev = [(3 * t) as i32, (2 * t) as i32, t as i32, 0i32];
+            let (dact_list_rev, dtask_beg_rev) = (up.bytes(as_bytes(&act_list_rev)), up.bytes(as_bytes(&task_beg_rev)));
+            launch(
+                "mv_s8k_pf_sg",
+                (t.div_ceil(128) as u32, (D / 64) as u32, 1),
+                256,
+                &[dsh_wq, dsh_wsc, dsh_xh, dytot_pf_rev, dsg, D as u64, D as u64, 512, t as u64],
+            );
+            launch(
+                "moe_dn_pf",
+                (4, (D / 128) as u32, 1),
+                256,
+                &[dmeta, 0, dorder_pf, dact_list_rev, dtask_beg_rev, dtask_cnt, dact_cnt, daq, dass, dytot_pf_rev, dwts, s15_lut, e8p_lut],
+            );
+            launch("moe_finish_inject_pf", ((t * (D / 4)).div_ceil(256) as u32, 1, 1), 256, &[dytot_pf_rev, dinj, dh_pf_rev, t as u64]);
             // Also verify fwht_quant_q8_f16_pf matches fwht_quant_q8 bit-exact on xq/xss and fwht_f16_pf on xr_h!
             let xin_q: Vec<f32> = (0..t * D).map(|_| rng()).collect();
             let dxin_q = up.f32s(&xin_q);
@@ -2678,13 +2710,20 @@ mod tests {
             let yd_t_h = dtoh(yd_t, t * 8 * D);
             let act_pf_h = dtoh(act_pf, t * 8 * 512);
             let yd_pf_h = dtoh(yd_pf, t * 8 * D);
+            let dh_pf_h = dtoh(dh_pf, t * HCD);
+            let dh_pf_rev_h = dtoh(dh_pf_rev, t * HCD);
             check("moe_gu_pf_sk2_t29", &act_t_h[..t_sk * 8 * 512], &dtoh(act_sk, t_sk * 8 * 512), 1e-4);
             check("moe_dn_pf_sk2_t29", &yd_t_h[..t_sk * 8 * D], &dtoh(yd_sk, t_sk * 8 * D), 1e-4);
             check("moe_gu_pf_2nw_t55", &act_t_h, &act_pf_h, 1e-4);
             check("moe_dn_pf_2nw_t55", &yd_t_h, &yd_pf_h, 1e-4);
             check("moe_gu_n1_all4", &dtoh(act_n1, 4 * 512), &act_pf_h[..4 * 512], 1e-4);
             check("moe_dn_n1_all4", &dtoh(yd_n1, 4 * D), &yd_pf_h[..4 * D], 1e-4);
-            check("moe_atomic_fin_t55", &dtoh(dh_ref, t * HCD), &dtoh(dh_pf, t * HCD), 1e-4);
+            check("moe_atomic_fin_t55", &dtoh(dh_ref, t * HCD), &dh_pf_h, 1e-4);
+            assert_eq!(
+                dh_pf_h.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                dh_pf_rev_h.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                "moe_dn_pf i64 atomicAdd was NOT bit-deterministic under reversed task order!"
+            );
         }
 
         // 5. gdn_step_reg (n=8 vs 8x n=1) & gdn_commit_reg (V-split=4 keep=5 vs 5x n=1 on S4 & hist!)

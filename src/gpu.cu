@@ -690,11 +690,18 @@ extern "C" __global__ void __launch_bounds__(128, 6) mv_s8k_tc_swiglu(const sign
     mv_s8k_tc16_impl<2>(wq, wsc, x, y, lr, pr, cols, T, nullptr, nullptr);
 }
 
+// Prefill MoE 固定小数点 i64 加算スケール (2^28: 正確な 2 冪なので丸め誤差 0、~3.7e-9 精度、最大 1e9 x 9 項でも i64 オーバーフロー 0、100% ビット決定論!)
+constexpr float MOE_Q64_SCALE = 268435456.f;
+constexpr float MOE_Q64_INV   = 1.f / 268435456.f;
+__device__ __forceinline__ long long f32_to_moe_q64(float v) {
+    return __float2ll_rn(fminf(fmaxf(v, -1e9f), 1e9f) * MOE_Q64_SCALE);
+}
+
 // Prefill バッチ S8_K 行列積: BM=64 x BN=128 x BK=64 (256T = 4 M-warps x 2 N-warps, 2段 cp.async + 0-way LDS.64 + SMEM 転置 128B コアレスド出力!)
 // grid = (ceil(T/128), ceil(logical_rows/64)), block = 256, smem = 34,816 B (2 blocks/SM)
 template <int MODE, bool X_F16>
 __device__ __forceinline__ void mv_s8k_pf_impl(const signed char* __restrict__ wq, const u8* __restrict__ wsc, const void* __restrict__ x_raw,
-                                               float* __restrict__ y, int logical_rows, int padded_rows, int cols, int T,
+                                               void* __restrict__ y_raw, int logical_rows, int padded_rows, int cols, int T,
                                                float* __restrict__ h, const float* __restrict__ inj) {
     __shared__ __align__(16) unsigned s_xh[2][128][34]; // 34,816 B (epilogue では float s_out[128][68] = 34,816 B として共用!)
     int tid = threadIdx.x, lane = tid & 31, wp = tid >> 5, g = lane >> 2, q = lane & 3;
@@ -859,8 +866,9 @@ __device__ __forceinline__ void mv_s8k_pf_impl(const signed char* __restrict__ w
         int oc = tid & 31, tl0 = tid >> 5;
         int og = (r0 >> 1) + oc;
         if (og < out_rows) {
+            float* yf = (float*)y_raw;
             for (int tl = tl0; tl < n_blk; tl += 8) {
-                y[(size_t)(t0 + tl) * out_rows + og] = s_out[tl * 36 + oc];
+                yf[(size_t)(t0 + tl) * out_rows + og] = s_out[tl * 36 + oc];
             }
         }
     } else {
@@ -888,7 +896,7 @@ __device__ __forceinline__ void mv_s8k_pf_impl(const signed char* __restrict__ w
                 int tt = t0 + tl;
                 float v = s_out[tl * 68 + rl];
                 if constexpr (MODE == 0) {
-                    y[(size_t)tt * logical_rows + r] = v;
+                    ((float*)y_raw)[(size_t)tt * logical_rows + r] = v;
                 } else if constexpr (MODE == 1) {
                     float g0 = 2.f * sigm(inj[tt * HC + 0] * 0.25f);
                     float g1 = 2.f * sigm(inj[tt * HC + 1] * 0.25f);
@@ -897,7 +905,7 @@ __device__ __forceinline__ void mv_s8k_pf_impl(const signed char* __restrict__ w
                     float* hb = h + (size_t)tt * HCD + r;
                     hb[0 * D] += v * g0; hb[1 * D] += v * g1; hb[2 * D] += v * g2; hb[3 * D] += v * g3;
                 } else if constexpr (MODE == 3) {
-                    y[(size_t)tt * logical_rows + r] = v * sigm(inj[tt]);
+                    ((long long*)y_raw)[(size_t)tt * logical_rows + r] = f32_to_moe_q64(v * sigm(inj[tt]));
                 }
             }
         }
@@ -916,8 +924,8 @@ extern "C" __global__ void __launch_bounds__(256, 2) mv_s8k_pf_f32_inj(const sig
 extern "C" __global__ void __launch_bounds__(256, 2) mv_s8k_pf_swiglu(const signed char* wq, const u8* wsc, const unsigned* x_h, float* y, int lr, int pr, int cols, int T) {
     mv_s8k_pf_impl<2, true>(wq, wsc, x_h, y, lr, pr, cols, T, nullptr, nullptr);
 }
-extern "C" __global__ void __launch_bounds__(256, 2) mv_s8k_pf_sg(const signed char* wq, const u8* wsc, const unsigned* x_h, float* y, const float* sg, int lr, int pr, int cols, int T) {
-    mv_s8k_pf_impl<3, true>(wq, wsc, x_h, y, lr, pr, cols, T, nullptr, sg);
+extern "C" __global__ void __launch_bounds__(256, 2) mv_s8k_pf_sg(const signed char* wq, const u8* wsc, const unsigned* x_h, long long* y_i64, const float* sg, int lr, int pr, int cols, int T) {
+    mv_s8k_pf_impl<3, true>(wq, wsc, x_h, y_i64, lr, pr, cols, T, nullptr, sg);
 }
 
 // lm_head Tensor Core Persistent Grid (288 ブロック, s_xh[NB][1024] 常駐 + 圧縮スケール + ld.global.cs + atomicMax 288 回!)
@@ -1133,34 +1141,31 @@ extern "C" __global__ void __launch_bounds__(128, 4) hc_down_inj_tc(const signed
     }
 }
 
-// Prefill バッチ Hyper-Connection: hc_down_inj_pf (FP16 xr_h + 2段 cp.async パイプライン + 0-way LDS.64 + grid.y=4 で inj 4行を blockIdx.y==0 に統合!)
-// grid = (ceil(T/64), 4, split_k), block = 256 (split_k = 1 @ T>=512, 2 @ T>=128, 4 @ T<128)
+// Prefill バッチ Hyper-Connection: hc_down_inj_pf (BM=64 x BN=128 x BK=64 + FP16 xr_h 2段 cp.async + 0-way LDS.64 + 128B コアレスド転置書出!)
+// grid = (ceil(T/128), ceil(logical_rows/64), split_k), block = 256 (split_k=4 で 36 SM 完全飽和 & 4.2MB L2 共有 & inj 専用 y=4 で straggler 0!)
 extern "C" __global__ void __launch_bounds__(256, 2) hc_down_inj_pf(const signed char* __restrict__ wq, const u8* __restrict__ wsc,
                                                                     const unsigned* __restrict__ xr_h, float* __restrict__ t1_part, float* __restrict__ inj_part,
                                                                     int logical_rows, int padded_rows, int T) {
-    __shared__ __align__(16) unsigned s_xh[2][64][34]; // stride 34 u32 -> 8B aligned & 0-way bank conflict on uint2 LDS.64!
+    __shared__ __align__(16) unsigned s_xh[2][128][34]; // 34,816 B (epilogue では float s_out[128][68] = 34,816 B として共用!)
     int tid = threadIdx.x, lane = tid & 31, wp = tid >> 5, g = lane >> 2, q = lane & 3;
     int wm = wp >> 1, wn = wp & 1;
     int split_k = gridDim.z, k_chunk = HCD / split_k;
-    int t0 = blockIdx.x * 64, r0 = blockIdx.y * 64, ks = blockIdx.z, k0 = ks * k_chunk;
-    int t_warp = t0 + wn * 32, r_warp = r0 + wm * 16;
+    int t0 = blockIdx.x * 128, r0 = blockIdx.y * 64, ks = blockIdx.z, k0 = ks * k_chunk;
+    int t_warp = t0 + wn * 64, r_warp = r0 + wm * 16;
     PDL();
-    int ld_r = tid >> 4, ld_c = tid & 15; // 16 rows x 16 uint2 (8B) per pass x 4 passes = 64 x 32 u32!
-    int rr0 = r_warp + g, rr1 = r_warp + g + 8;
+    int ld_r = tid >> 4, ld_c = tid & 15; // 16 rows x 16 uint2 (8B) per pass x 8 passes = 128 x 32 u32!
+    bool active_m = (r_warp < logical_rows);
+    int rr0 = min(r_warp + g, logical_rows - 1), rr1 = min(r_warp + g + 8, logical_rows - 1);
     const u8* wr0 = (const u8*)wq + (size_t)rr0 * HCD + k0 + 16 * q;
     const u8* wr1 = (const u8*)wq + (size_t)rr1 * HCD + k0 + 16 * q;
     constexpr int NSB = HCD / 256;
     const half_t* dp = (const half_t*)wsc;
     const unsigned* up = (const unsigned*)(dp + (size_t)NSB * padded_rows);
 
-    bool do_inj = (blockIdx.y == 0 && wm == 0 && inj_part != nullptr && logical_rows > 256);
-    int r_inj = min(256 + (g & 3), logical_rows - 1);
-    const u8* wr_inj = (const u8*)wq + (size_t)r_inj * HCD + k0 + 16 * q;
-
     auto issue_x = [&](int buf, int dk) {
         int kh = (k0 + dk) >> 1;
 #pragma unroll
-        for (int r = 0; r < 4; r++) {
+        for (int r = 0; r < 8; r++) {
             int lb = r * 16 + ld_r;
             int tb = t0 + lb;
             const unsigned* src = tb < T ? (xr_h + (size_t)tb * (HCD / 2) + kh + ld_c * 2) : xr_h;
@@ -1171,23 +1176,18 @@ extern "C" __global__ void __launch_bounds__(256, 2) hc_down_inj_pf(const signed
 
     issue_x(0, 0);
     int nsteps = k_chunk >> 6;
-    float c[4][4] = {};
-    float ci[4][2] = {};
-    float d0 = 0.f, d1 = 0.f, di = 0.f;
-    unsigned u4_0 = 0u, u4_1 = 0u, u4_i = 0u;
-
-    uint4 na0 = __ldg((const uint4*)wr0), na1 = __ldg((const uint4*)wr1);
-    uint4 nai = do_inj ? __ldg((const uint4*)wr_inj) : make_uint4(0u, 0u, 0u, 0u);
-    {
+    float c[8][4] = {};
+    float d0 = 0.f, d1 = 0.f;
+    unsigned u4_0 = 0u, u4_1 = 0u;
+    uint4 na0 = make_uint4(0u, 0u, 0u, 0u), na1 = make_uint4(0u, 0u, 0u, 0u);
+    if (active_m) {
         size_t soff0 = (size_t)(k0 >> 8) * padded_rows;
         d0 = h2f(__ldg(dp + soff0 + rr0)) * (1.f / 255.f);
         d1 = h2f(__ldg(dp + soff0 + rr1)) * (1.f / 255.f);
         u4_0 = __ldg(up + soff0 + rr0);
         u4_1 = __ldg(up + soff0 + rr1);
-        if (do_inj) {
-            di = h2f(__ldg(dp + soff0 + r_inj)) * (1.f / 255.f);
-            u4_i = __ldg(up + soff0 + r_inj);
-        }
+        na0 = __ldg((const uint4*)wr0);
+        na1 = __ldg((const uint4*)wr1);
     }
     cp_async_wait<0>();
     __syncthreads();
@@ -1195,61 +1195,46 @@ extern "C" __global__ void __launch_bounds__(256, 2) hc_down_inj_pf(const signed
     for (int step = 0; step < nsteps; step++) {
         int buf = step & 1;
         int gi = (k0 >> 6) + step, sub = gi & 3;
-        uint4 a0 = na0, a1 = na1, ai = nai;
+        uint4 a0 = na0, a1 = na1;
         float sc0 = d0 * (float)((u4_0 >> (sub * 8)) & 0xffu);
         float sc1 = d1 * (float)((u4_1 >> (sub * 8)) & 0xffu);
-        float sci = do_inj ? (di * (float)((u4_i >> (sub * 8)) & 0xffu)) : 0.f;
 
         if (step + 1 < nsteps) {
             int ndk = (step + 1) * 64;
             issue_x(buf ^ 1, ndk);
-            na0 = __ldg((const uint4*)(wr0 + ndk));
-            na1 = __ldg((const uint4*)(wr1 + ndk));
-            if (do_inj) nai = __ldg((const uint4*)(wr_inj + ndk));
-            if (((gi + 1) & 3) == 0) {
-                size_t soff = (size_t)((gi + 1) >> 2) * padded_rows;
-                d0 = h2f(__ldg(dp + soff + rr0)) * (1.f / 255.f);
-                d1 = h2f(__ldg(dp + soff + rr1)) * (1.f / 255.f);
-                u4_0 = __ldg(up + soff + rr0);
-                u4_1 = __ldg(up + soff + rr1);
-                if (do_inj) {
-                    di = h2f(__ldg(dp + soff + r_inj)) * (1.f / 255.f);
-                    u4_i = __ldg(up + soff + r_inj);
+            if (active_m) {
+                na0 = __ldg((const uint4*)(wr0 + ndk));
+                na1 = __ldg((const uint4*)(wr1 + ndk));
+                if (((gi + 1) & 3) == 0) {
+                    size_t soff = (size_t)((gi + 1) >> 2) * padded_rows;
+                    d0 = h2f(__ldg(dp + soff + rr0)) * (1.f / 255.f);
+                    d1 = h2f(__ldg(dp + soff + rr1)) * (1.f / 255.f);
+                    u4_0 = __ldg(up + soff + rr0);
+                    u4_1 = __ldg(up + soff + rr1);
                 }
             }
         }
 
-        if (t_warp < T) {
-            float t[4][4] = {};
-            float ti[4][4] = {};
+        if (active_m && t_warp < T) {
+            float t[8][4] = {};
 #pragma unroll
             for (int s = 0; s < 4; s++) {
                 unsigned u0 = (&a0.x)[s], u1 = (&a1.x)[s];
                 unsigned A[4] = {cvt8x2<true>(u0, 0), cvt8x2<true>(u1, 0), cvt8x2<true>(u0, 1), cvt8x2<true>(u1, 1)};
-                unsigned Ai[4];
-                if (do_inj) {
-                    unsigned ui = (&ai.x)[s];
-                    Ai[0] = cvt8x2<true>(ui, 0); Ai[1] = 0u; Ai[2] = cvt8x2<true>(ui, 1); Ai[3] = 0u;
-                }
                 int scol = 8 * q + 2 * s;
 #pragma unroll
-                for (int nt = 0; nt < 4; nt++) {
+                for (int nt = 0; nt < 8; nt++) {
                     if (t_warp + nt * 8 < T) {
-                        int lb = wn * 32 + nt * 8 + g;
+                        int lb = wn * 64 + nt * 8 + g;
                         uint2 bx = *(const uint2*)(&s_xh[buf][lb][scol]);
                         mma_f16(t[nt], A, bx.x, bx.y);
-                        if (do_inj) mma_f16(ti[nt], Ai, bx.x, bx.y);
                     }
                 }
             }
 #pragma unroll
-            for (int nt = 0; nt < 4; nt++) {
+            for (int nt = 0; nt < 8; nt++) {
                 c[nt][0] += t[nt][0] * sc0; c[nt][1] += t[nt][1] * sc0;
                 c[nt][2] += t[nt][2] * sc1; c[nt][3] += t[nt][3] * sc1;
-                if (do_inj) {
-                    ci[nt][0] += ti[nt][0] * sci;
-                    ci[nt][1] += ti[nt][1] * sci;
-                }
             }
         }
         if (step + 1 < nsteps) {
@@ -1257,25 +1242,49 @@ extern "C" __global__ void __launch_bounds__(256, 2) hc_down_inj_pf(const signed
             __syncthreads();
         }
     }
-    if (t_warp >= T) return;
+
+    // Epilogue: 0-way SMEM 転置で t1_part (128B) / inj_part を完全コアレスド書出!
+    __syncthreads();
+    float* s_out = (float*)s_xh;
+    int n_blk = min(128, T - t0);
+    if (r0 < 256) {
+        if (t_warp < T) {
+            int rl0 = wm * 16 + g;
 #pragma unroll
-    for (int nt = 0; nt < 4; nt++) {
-        if (t_warp + nt * 8 >= T) break;
+            for (int nt = 0; nt < 8; nt++) {
+                if (t_warp + nt * 8 >= T) break;
 #pragma unroll
-        for (int i = 0; i < 2; i++) {
-            int r = r_warp + g + 8 * i;
+                for (int i = 0; i < 2; i++) {
+                    int rl = rl0 + 8 * i;
 #pragma unroll
-            for (int j = 0; j < 2; j++) {
-                int tt = t_warp + nt * 8 + 2 * q + j;
-                if (tt < T) t1_part[((size_t)ks * T + tt) * 256 + r] = c[nt][2 * i + j];
+                    for (int j = 0; j < 2; j++) {
+                        int tl = wn * 64 + nt * 8 + 2 * q + j;
+                        if (tl < n_blk) s_out[tl * 68 + rl] = c[nt][2 * i + j];
+                    }
+                }
             }
         }
-        if (do_inj && g < 4) {
+        __syncthreads();
+        int rl = tid & 63, tl0 = tid >> 6;
+        for (int tl = tl0; tl < n_blk; tl += 4) {
+            t1_part[((size_t)ks * T + t0 + tl) * 256 + r0 + rl] = s_out[tl * 68 + rl];
+        }
+    } else if (inj_part) {
+        if (wm == 0 && t_warp < T && g < 4) {
 #pragma unroll
-            for (int j = 0; j < 2; j++) {
-                int tt = t_warp + nt * 8 + 2 * q + j;
-                if (tt < T) inj_part[((size_t)ks * T + tt) * HC + g] = ci[nt][j];
+            for (int nt = 0; nt < 8; nt++) {
+                if (t_warp + nt * 8 >= T) break;
+#pragma unroll
+                for (int j = 0; j < 2; j++) {
+                    int tl = wn * 64 + nt * 8 + 2 * q + j;
+                    if (tl < n_blk) s_out[tl * 8 + g] = c[nt][j];
+                }
             }
+        }
+        __syncthreads();
+        for (int i = tid; i < n_blk * HC; i += 256) {
+            int tl = i >> 2, ci = i & 3;
+            inj_part[((size_t)ks * T + t0 + tl) * HC + ci] = s_out[tl * 8 + ci];
         }
     }
 }
@@ -4200,19 +4209,45 @@ extern "C" __global__ void __launch_bounds__(256) router_topk_pf(const float* __
     }
 }
 
-// Prefill Expert Grouping + PF_MT=64 タスクリスト生成 (grid = 1, block = 256, 重いタスク優先の 3-tier 降順配置で末尾 wave 遅延を最小化!)
+// Prefill Expert Grouping + PF_MT=64 タスクリスト生成 (grid = 1, block = 256)
+// ゼロ atomic の 8-warp 連続スライス決定論的スキャッタ (各 expert 内で厳密昇順トークン順 -> L1/L2 局所性向上 & 100% 決定論!) + 3-tier 降順タスク優先度!
 extern "C" __global__ void __launch_bounds__(256) router_sort_pf(const int* __restrict__ ids,
                                                                  int* __restrict__ order, int* __restrict__ off,
                                                                  int* __restrict__ task_e, int* __restrict__ task_beg,
                                                                  int* __restrict__ task_cnt, int* __restrict__ ntasks, int T) {
     PDL();
-    __shared__ int cnt[NEXP], at[NEXP];
+    __shared__ unsigned short wcnt[8][NEXP]; // 4,096 B
+    __shared__ int cnt[NEXP], off_s[NEXP];   // 2,048 B
     int tid = threadIdx.x, wp = tid >> 5, lane = tid & 31;
-    cnt[tid] = 0;
+#pragma unroll
+    for (int w = 0; w < 8; w++) wcnt[w][tid] = 0;
     __syncthreads();
+
     int total = T * TOPK;
-    for (int i = tid; i < total; i += 256) atomicAdd(&cnt[ids[i]], 1);
+    int chunk = (total + 7) >> 3;
+    int w_beg = min(wp * chunk, total);
+    int w_end = min(w_beg + chunk, total);
+    for (int base = w_beg; base < w_end; base += 32) {
+        int i = base + lane;
+        int e = (i < w_end) ? ids[i] : -1;
+        unsigned m = __match_any_sync(0xffffffffu, e);
+        if (i < w_end && lane == (__ffs(m) - 1)) {
+            wcnt[wp][e] += (unsigned short)__popc(m);
+        }
+        __syncwarp();
+    }
     __syncthreads();
+
+    int pfx = 0;
+#pragma unroll
+    for (int w = 0; w < 8; w++) {
+        int c = (int)wcnt[w][tid];
+        wcnt[w][tid] = (unsigned short)pfx;
+        pfx += c;
+    }
+    cnt[tid] = pfx;
+    __syncthreads();
+
     if (wp == 0) {
         int e0 = lane * 8, cv[8], cs = 0, ct0 = 0, ct1 = 0, ct2 = 0;
 #pragma unroll
@@ -4245,7 +4280,7 @@ extern "C" __global__ void __launch_bounds__(256) router_sort_pf(const int* __re
 #pragma unroll
         for (int j = 0; j < 8; j++) {
             int c = cv[j];
-            off[e0 + j] = at[e0 + j] = bs;
+            off[e0 + j] = off_s[e0 + j] = bs;
             for (int d = 0; d < c; d += PF_MT) {
                 int tc = min(PF_MT, c - d);
                 int bt = (tc > 32) ? b0++ : (tc > 16 ? b1++ : b2++);
@@ -4258,7 +4293,28 @@ extern "C" __global__ void __launch_bounds__(256) router_sort_pf(const int* __re
         if (lane == 31) { off[NEXP] = ss; *ntasks = tot0 + tot1 + s2; }
     }
     __syncthreads();
-    for (int i = tid; i < total; i += 256) order[atomicAdd(&at[ids[i]], 1)] = i;
+
+    int base_e = off_s[tid];
+#pragma unroll
+    for (int w = 0; w < 8; w++) wcnt[w][tid] = (unsigned short)(base_e + (int)wcnt[w][tid]);
+    __syncthreads();
+
+    for (int base = w_beg; base < w_end; base += 32) {
+        int i = base + lane;
+        int e = (i < w_end) ? ids[i] : -1;
+        unsigned m = __match_any_sync(0xffffffffu, e);
+        int ldr = __ffs(m) - 1;
+        int wpos = 0;
+        if (i < w_end && lane == ldr) {
+            wpos = (int)wcnt[wp][e];
+            wcnt[wp][e] = (unsigned short)(wpos + __popc(m));
+        }
+        wpos = __shfl_sync(0xffffffffu, wpos, ldr);
+        if (i < w_end) {
+            int rank = __popc(m & ((1u << lane) - 1u));
+            order[wpos + rank] = i;
+        }
+    }
 }
 
 // Prefill バッチ TopK-8 + Expert Grouping 互換ラッパ (grid = 1, block = 256)
@@ -5044,18 +5100,6 @@ __device__ __forceinline__ void exp_dot_tc_multi_256(
                      | ((unsigned)ld_w_u8(u_plane + (size_t)(s_init * 4 + 3) * ROWS + row, l2) << 24);
         for (int sp = 0; sp < NSB; sp += 2) {
             uint4 c0 = nc0, c1 = nc1, c2 = nc2; unsigned u12 = nu12, up = nup; float d = nd;
-            if (sp + 2 < NSB) {
-                int ns = sp + 2 + half;
-                nc0 = ld_w_u4(p012 + (size_t)(ns * 3 + 0) * ROWS + row, l2);
-                nc1 = ld_w_u4(p012 + (size_t)(ns * 3 + 1) * ROWS + row, l2);
-                nc2 = ld_w_u4(p012 + (size_t)(ns * 3 + 2) * ROWS + row, l2);
-                nu12 = ld_w_u1(p3 + (size_t)ns * ROWS + row, l2);
-                nd = h2f(ld_w_u16(d_plane + (size_t)ns * ROWS + row, l2)) * (1.f / 255.f);
-                nup = (unsigned)ld_w_u8(u_plane + (size_t)(ns * 4 + 0) * ROWS + row, l2)
-                    | ((unsigned)ld_w_u8(u_plane + (size_t)(ns * 4 + 1) * ROWS + row, l2) << 8)
-                    | ((unsigned)ld_w_u8(u_plane + (size_t)(ns * 4 + 2) * ROWS + row, l2) << 16)
-                    | ((unsigned)ld_w_u8(u_plane + (size_t)(ns * 4 + 3) * ROWS + row, l2) << 24);
-            }
             int g0 = sp * 4, g1 = (sp + 1) * 4;
             unsigned qw[16];
             s15_unpack5(c0.x, lut, qw + 0); s15_unpack5(c0.y, lut, qw + 5); s15_unpack5(c0.z, lut, qw + 10);
@@ -5084,7 +5128,21 @@ __device__ __forceinline__ void exp_dot_tc_multi_256(
             uint2 e48 = lut[u12 & 0xffu], e49 = lut[(u12 >> 8) & 0xffu], e50 = lut[(u12 >> 16) & 0xffu], e51 = lut[u12 >> 24];
             qw[12] = e48.x; qw[13] = e48.y | (e49.x << 8);
             qw[14] = (e49.x >> 24) | (e49.y << 8) | (e50.x << 16); qw[15] = (e50.x >> 16) | (e50.y << 16) | (e51.x << 24);
-            group16_tc_multi_256<XQS, NG>(qw, s_w0, s_w1, s_wsc, s_xq, s_xss, xq, xss, s_tok, g0 + 3, g1 + 3, d * (float)(up >> 24), 0.f, cnt, acc);
+            float wsc3 = d * (float)(up >> 24);
+            // c0/c1/c2/u12 解放後に次 superblock をプリフェッチ -> レジスタ圧迫ゼロ (0B spill) & 第4グループと完全オーバーラップ!
+            if (sp + 2 < NSB) {
+                int ns = sp + 2 + half;
+                nc0 = ld_w_u4(p012 + (size_t)(ns * 3 + 0) * ROWS + row, l2);
+                nc1 = ld_w_u4(p012 + (size_t)(ns * 3 + 1) * ROWS + row, l2);
+                nc2 = ld_w_u4(p012 + (size_t)(ns * 3 + 2) * ROWS + row, l2);
+                nu12 = ld_w_u1(p3 + (size_t)ns * ROWS + row, l2);
+                nd = h2f(ld_w_u16(d_plane + (size_t)ns * ROWS + row, l2)) * (1.f / 255.f);
+                nup = (unsigned)ld_w_u8(u_plane + (size_t)(ns * 4 + 0) * ROWS + row, l2)
+                    | ((unsigned)ld_w_u8(u_plane + (size_t)(ns * 4 + 1) * ROWS + row, l2) << 8)
+                    | ((unsigned)ld_w_u8(u_plane + (size_t)(ns * 4 + 2) * ROWS + row, l2) << 16)
+                    | ((unsigned)ld_w_u8(u_plane + (size_t)(ns * 4 + 3) * ROWS + row, l2) << 24);
+            }
+            group16_tc_multi_256<XQS, NG>(qw, s_w0, s_w1, s_wsc, s_xq, s_xss, xq, xss, s_tok, g0 + 3, g1 + 3, wsc3, 0.f, cnt, acc);
         }
     } else if (code == 7) {
         const u8* u_plane = data + (size_t)ROWS * NSB * 64;
@@ -5272,20 +5330,25 @@ extern "C" __global__ void __launch_bounds__(256, 2) moe_gu_pf(const ExpMeta* __
     }
 }
 
-// Prefill バッチ MoE Down (256T/CTA, PF_MT=64, 協調 uint4 SMEM aq + wts!=nullptr 時は 100% コアレスド重み付き atomicAdd で 67MB yd を完全撤廃!)
+// Prefill バッチ MoE Down (256T/CTA, PF_MT=64, 協調 uint4 SMEM aq + 1-pass 32-tok 転置 + wts!=nullptr 時は 100% ビット決定論 i64 atomicAdd で 67MB yd を完全撤廃!)
 extern "C" __global__ void __launch_bounds__(256, 2) moe_dn_pf(const ExpMeta* __restrict__ meta, int layer,
                                                                const int* __restrict__ order,
                                                                const int* __restrict__ task_e, const int* __restrict__ task_beg,
                                                                const int* __restrict__ task_cnt, const int* __restrict__ ntasks,
                                                                const unsigned* __restrict__ aq, const float2* __restrict__ ass,
-                                                               float* __restrict__ y_out, const float* __restrict__ wts,
+                                                               void* __restrict__ y_out, const float* __restrict__ wts,
                                                                const uint2* __restrict__ s15_lut_g, const uint2* __restrict__ e8p_lut_g) {
     PDL();
     __shared__ uint2 lut[256];
-    __shared__ __align__(16) unsigned s_w0[2][4][32][8];
-    __shared__ __align__(16) unsigned s_w1[2][4][32][8];
+    __shared__ __align__(16) union {
+        struct {
+            unsigned w0[2][4][32][8];
+            unsigned w1[2][4][32][8];
+            unsigned xq[2][PF_MT][20];
+        } st;
+        float ep[32][132]; // 16,896 B <= 26,624 B -> 32 トークン一括 0-way 転置 (バリア半減!)
+    } sh;
     __shared__ float s_wsc[2][4][32];
-    __shared__ __align__(16) unsigned s_xq[2][PF_MT][20];
     __shared__ float2 s_xss[2][PF_MT];
     __shared__ int s_idx[PF_MT];
     __shared__ float s_wt[PF_MT];
@@ -5305,12 +5368,11 @@ extern "C" __global__ void __launch_bounds__(256, 2) moe_dn_pf(const ExpMeta* __
 
     int row = blockIdx.y * 128 + (tid & 127);
     float acc[8][4] = {};
-    exp_dot_tc_multi_256<D, FF>(m.dn_code, (const u8*)m.dn_data, row, lut, s_w0, s_w1, s_wsc, s_xq, s_xss, aq, ass, s_idx, cnt, acc);
+    exp_dot_tc_multi_256<D, FF>(m.dn_code, (const u8*)m.dn_data, row, lut, sh.st.w0, sh.st.w1, s_wsc, sh.st.xq, s_xss, aq, ass, s_idx, cnt, acc);
 
     // Split-K=2 リダクション (cnt <= 32)
-    float* s_red0 = (float*)s_w0; // 8,192 B (wm=0,1 用)
-    float* s_red1 = (float*)s_w1; // 8,192 B (wm=2,3 用)
-    float* s_ep = (float*)s_xq;   // 10,240 B >= 16 * 132 * 4 = 8,448 B (0-way bank conflict!)
+    float* s_red0 = (float*)sh.st.w0; // 8,192 B (wm=0,1 用)
+    float* s_red1 = (float*)sh.st.w1; // 8,192 B (wm=2,3 用)
     if (cnt <= 32) {
         if (wn == 1) {
             float* sr = (wm < 2) ? s_red0 : s_red1;
@@ -5344,62 +5406,63 @@ extern "C" __global__ void __launch_bounds__(256, 2) moe_dn_pf(const ExpMeta* __
         __syncthreads();
     }
 
-    // 100% コアレスド転置エピローグ: 16 トークン x 128 列 (stride 132 -> 0-way!) を s_ep に転置し、各ワープが 32 連続 float (128B) で書出 / atomicAdd!
+    // 100% コアレスド 1-pass 32-tok 転置エピローグ (stride 132 -> 0-way!) + 決定論的固定小数点 i64 atomicAdd!
     int col_base = blockIdx.y * 128;
     int npass = cnt > 32 ? 2 : 1;
     for (int pass = 0; pass < npass; pass++) {
         int t_off = pass * 32, n_loc = min(32, cnt - t_off);
-        for (int half_t = 0; half_t < 2; half_t++) {
-            int sub_off = half_t * 16;
-            if (sub_off >= n_loc) break;
-            int sub_n = min(16, n_loc - sub_off);
-            if (wn == pass) {
-                int r0 = wm * 32 + g;
+        if (wn == pass) {
+            int r0 = wm * 32 + g;
 #pragma unroll
-                for (int nt_l = 0; nt_l < 2; nt_l++) {
-                    int nt = half_t * 2 + nt_l;
-                    if (nt * 8 < n_loc) {
+            for (int nt = 0; nt < 4; nt++) {
+                if (nt * 8 < n_loc) {
 #pragma unroll
-                        for (int j = 0; j < 2; j++) {
-                            int tl = nt_l * 8 + 2 * q + j;
-                            if (tl < sub_n) {
-                                float wt = wts ? s_wt[t_off + sub_off + tl] : 1.f;
-                                float* dst = s_ep + tl * 132 + r0;
-                                dst[0]  = acc[nt * 2 + 0][0 + j] * wt;
-                                dst[8]  = acc[nt * 2 + 0][2 + j] * wt;
-                                dst[16] = acc[nt * 2 + 1][0 + j] * wt;
-                                dst[24] = acc[nt * 2 + 1][2 + j] * wt;
-                            }
+                    for (int j = 0; j < 2; j++) {
+                        int tl = nt * 8 + 2 * q + j;
+                        if (tl < n_loc) {
+                            float wt = wts ? s_wt[t_off + tl] : 1.f;
+                            float* dst = &sh.ep[tl][r0];
+                            dst[0]  = acc[nt * 2 + 0][0 + j] * wt;
+                            dst[8]  = acc[nt * 2 + 0][2 + j] * wt;
+                            dst[16] = acc[nt * 2 + 1][0 + j] * wt;
+                            dst[24] = acc[nt * 2 + 1][2 + j] * wt;
                         }
                     }
                 }
             }
-            __syncthreads();
-            int cl = tid & 127, tl0 = tid >> 7;
-            for (int tl = tl0; tl < sub_n; tl += 2) {
-                int asg = s_idx[t_off + sub_off + tl];
-                float v = s_ep[tl * 132 + cl];
-                if (wts) {
-                    int tok = asg / TOPK;
-                    atomicAdd(y_out + (size_t)tok * D + col_base + cl, v);
-                } else {
-                    y_out[(size_t)asg * D + col_base + cl] = v;
-                }
-            }
-            __syncthreads();
         }
+        __syncthreads();
+        int cl = tid & 127, tl0 = tid >> 7;
+        if (wts) {
+            unsigned long long* y_u64 = (unsigned long long*)y_out;
+            for (int tl = tl0; tl < n_loc; tl += 2) {
+                int tok = s_idx[t_off + tl] / TOPK;
+                long long q64 = f32_to_moe_q64(sh.ep[tl][cl]);
+                atomicAdd(y_u64 + (size_t)tok * D + col_base + cl, (unsigned long long)q64);
+            }
+        } else {
+            float* y_f = (float*)y_out;
+            for (int tl = tl0; tl < n_loc; tl += 2) {
+                int asg = s_idx[t_off + tl];
+                y_f[(size_t)asg * D + col_base + cl] = sh.ep[tl][cl];
+            }
+        }
+        if (pass + 1 < npass) __syncthreads();
     }
 }
 
-// Prefill 専用 MoE 最終注入 (b.t3 = sigm(sg)*sh + sum_k wts[k]*dn[k] 済みの 8.4MB バッファを float4 コアレスド読込 -> 67MB yd 読込を完全撤廃!)
-extern "C" __global__ void __launch_bounds__(256) moe_finish_inject_pf(const float* __restrict__ y_tot, const float* __restrict__ inj,
+// Prefill 専用 MoE 最終注入 (L2 常駐 16.8MB i64 バッファ b.t1 を longlong2 コアレスド読込 -> 100% ビット決定論 & 67MB yd 完全撤廃!)
+extern "C" __global__ void __launch_bounds__(256) moe_finish_inject_pf(const long long* __restrict__ y_tot, const float* __restrict__ inj,
                                                                        float* __restrict__ h, int n) {
     PDL();
     int i4 = blockIdx.x * blockDim.x + threadIdx.x;
     int total4 = n * (D / 4);
     if (i4 >= total4) return;
     int b = i4 / (D / 4), c4 = (i4 % (D / 4)) * 4;
-    float4 y = *(const float4*)(y_tot + (size_t)b * D + c4);
+    const longlong2* yp = (const longlong2*)(y_tot + (size_t)b * D + c4);
+    longlong2 q01 = yp[0], q23 = yp[1];
+    float4 y = make_float4((float)q01.x * MOE_Q64_INV, (float)q01.y * MOE_Q64_INV,
+                           (float)q23.x * MOE_Q64_INV, (float)q23.y * MOE_Q64_INV);
     const float* ib = inj + b * HC;
     float* hb = h + (size_t)b * HCD + c4;
 #pragma unroll
