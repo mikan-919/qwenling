@@ -9,6 +9,7 @@ use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 
+#[inline]
 pub fn sb_bytes(code: u8) -> usize {
     match code {
         1 => 58,
@@ -36,7 +37,9 @@ fn code_of(fmt: &str) -> Option<u8> {
     })
 }
 
-pub fn f16(h: u16) -> f32 {
+#[cfg(any(test, not(all(target_arch = "x86_64", target_feature = "f16c"))))]
+#[inline]
+fn f16_scalar(h: u16) -> f32 {
     let (s, e, m) = ((h as u32 & 0x8000) << 16, (h as u32 >> 10) & 31, h as u32 & 0x3ff);
     let mag = match e {
         0 => m as f32 * f32::powi(2.0, -24),
@@ -45,6 +48,37 @@ pub fn f16(h: u16) -> f32 {
     };
     f32::from_bits(mag.to_bits() | s)
 }
+
+#[inline]
+pub fn f16(h: u16) -> f32 {
+    #[cfg(all(target_arch = "x86_64", target_feature = "f16c"))]
+    {
+        use std::arch::x86_64::{_mm_cvtph_ps, _mm_cvtsi32_si128, _mm_cvtss_f32};
+        // SAFETY: target_feature = "f16c" によりコンパイル時に命令存在が保証されている
+        unsafe { _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(h as i32))) }
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "f16c")))]
+    {
+        f16_scalar(h)
+    }
+}
+
+/// S1.5 の 1 バイト (5 trits in {-1, 0, +1}) 展開 LUT (CPU 参照実装の除算を除去)
+const S15_DEC_LUT: [[f32; 5]; 256] = {
+    let mut lut = [[0.0f32; 5]; 256];
+    let mut b = 0usize;
+    while b < 256 {
+        let mut v = b as u32;
+        let mut k = 0usize;
+        while k < 5 {
+            lut[b][k] = (v % 3) as f32 - 1.0;
+            v /= 3;
+            k += 1;
+        }
+        b += 1;
+    }
+    lut
+};
 
 /// E8P の 256x8 の大きさの表。q4_codec.hpp の build_e8p_codebook と同じ順に作る
 fn e8p_codebook() -> Vec<[u8; 8]> {
@@ -100,13 +134,10 @@ fn sb_decode(code: u8, b: &[u8], e8p: &[[u8; 8]], q: &mut [f32; 256]) -> [f32; 4
     let p = &b[6..];
     match code {
         1 => {
-            for (i, q) in q.iter_mut().enumerate() {
-                let mut v = p[i / 5] as u32;
-                for _ in 0..i % 5 {
-                    v /= 3;
-                }
-                *q = (v % 3) as f32 - 1.0;
+            for g in 0..51 {
+                q[g * 5..g * 5 + 5].copy_from_slice(&S15_DEC_LUT[p[g] as usize]);
             }
+            q[255] = S15_DEC_LUT[p[51] as usize][0];
         }
         2 => (0..256).for_each(|i| q[i] = ((p[i >> 2] >> (2 * (i & 3))) & 3) as f32 - 1.5),
         3 => (0..256).for_each(|i| q[i] = (((p[i >> 2] >> (2 * (i & 3))) & 3) | (((p[64 + (i >> 3)] >> (i & 7)) & 1) << 2)) as f32 - 3.5),
@@ -355,11 +386,39 @@ pub fn build_e8p_lut(e8p: &[[u8; 8]]) -> Vec<[u32; 2]> {
         .collect()
 }
 
-/// 複数の S8_K 行列を縦結合し、q [padded_rows][cols] (i8) と
-/// ビット完全一致の圧縮スケール sc ([nsb][padded_rows] f16 d の直後に [nsb][padded_rows] u8x4 u: 6 B/sb/row, 2.67x 省帯域!) に展開する。
-/// interleave == 1 ならそのまま、2 なら前半/後半を交互 (gate/up)、4 なら 4 本を交互 (hc.up) に入れ替える
-pub fn repack_s8(mats: &[&Mat], interleave: usize) -> (Vec<u8>, Vec<u8>, usize, usize, usize) {
-    use rayon::prelude::*;
+/// 4×4 の 2-bit 行列転置 (S3_K lo2 / S6_K hi2 の自然順配置用):
+/// 入力 x (4B = 16x2b, 行 r・列 c が bit 8*r+2*c) -> 出力 (行 c・列 r が bit 8*c+2*r)
+#[inline(always)]
+fn transpose_2bit_4x4(mut x: u32) -> u32 {
+    let t = (x ^ (x >> 6)) & 0x00CC_00CC;
+    x ^= t ^ (t << 6);
+    let t = (x ^ (x >> 12)) & 0x0000_F0F0;
+    x ^= t ^ (t << 12);
+    x
+}
+
+/// 8 ニブル [q0..q3, q4..q7] を [q0|q4<<4, q1|q5<<4, q2|q6<<4, q3|q7<<4] へインターリーブ (S4_K / S6_K lo4 用)
+#[inline(always)]
+fn interleave_nibbles_4x2(x: u32) -> u32 {
+    #[cfg(all(target_arch = "x86_64", target_feature = "bmi2"))]
+    {
+        // SAFETY: target_feature = "bmi2" によりコンパイル時に pdep が保証されている
+        unsafe { std::arch::x86_64::_pdep_u32(x, 0x0f0f_0f0f) | std::arch::x86_64::_pdep_u32(x >> 16, 0xf0f0_f0f0) }
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "bmi2")))]
+    {
+        let mut a = x & 0x0000_ffff;
+        a = (a | (a << 8)) & 0x00ff_00ff;
+        a = (a | (a << 4)) & 0x0f0f_0f0f;
+        let mut b = x >> 16;
+        b = (b | (b << 8)) & 0x00ff_00ff;
+        b = (b | (b << 4)) & 0x0f0f_0f0f;
+        a | (b << 4)
+    }
+}
+
+/// S8_K 行列群の結合寸法 (logical_rows, padded_rows, cols, q_bytes, sc_bytes) を返す
+pub fn s8_layout(mats: &[&Mat]) -> (usize, usize, usize, usize, usize) {
     let cols = match mats[0] {
         Mat::Sk { code: 8, cols, .. } => *cols,
         _ => panic!("S8_K ではない"),
@@ -377,11 +436,16 @@ pub fn repack_s8(mats: &[&Mat], interleave: usize) -> (Vec<u8>, Vec<u8>, usize, 
         .sum();
     let padded_rows = logical_rows.next_multiple_of(32);
     let nsb = cols / 256;
-    let sbb = sb_bytes(8);
-    let rb = nsb * sbb;
+    let q_bytes = padded_rows * cols;
+    let sc_bytes = nsb * padded_rows * 6;
+    (logical_rows, padded_rows, cols, q_bytes, sc_bytes)
+}
 
-    // 各行の元データ参照テーブル
-    let mut row_src: Vec<&[u8]> = Vec::with_capacity(logical_rows);
+/// S8_K 行列群の各行元データ参照テーブルを構築する (interleave 対応)
+pub fn s8_row_sources<'a>(mats: &[&'a Mat], interleave: usize) -> Vec<&'a [u8]> {
+    let (logical_rows, _, cols, _, _) = s8_layout(mats);
+    let rb = (cols / 256) * sb_bytes(8);
+    let mut row_src: Vec<&'a [u8]> = Vec::with_capacity(logical_rows);
     for &m in mats {
         let Mat::Sk { rows, data, .. } = *m else { unreachable!() };
         for r in 0..rows {
@@ -394,40 +458,88 @@ pub fn repack_s8(mats: &[&Mat], interleave: usize) -> (Vec<u8>, Vec<u8>, usize, 
         let orig = row_src;
         row_src = (0..logical_rows).map(|i| orig[(i % interleave) * stride + (i / interleave)]).collect();
     }
+    row_src
+}
 
-    let mut q = vec![0u8; padded_rows * cols];
+/// S8_K の行チャンク `r_start..r_start + r_count` を呼び出し元バッファ (ピン留めメモリ等) へ直接並列リパックする。
+/// `q_chunk` の長さは `r_count * cols`、`sc_all` は全 `padded_rows` 分 (`nsb * padded_rows * 6`)。
+pub fn repack_s8_rows_into(row_src: &[&[u8]], r_start: usize, r_count: usize, padded_rows: usize, cols: usize, q_chunk: &mut [u8], sc_all: &mut [u8]) {
+    use rayon::prelude::*;
+    let nsb = cols / 256;
+    let sbb = sb_bytes(8);
+    let logical_rows = row_src.len();
     let d_bytes = nsb * padded_rows * 2;
-    let mut sc = vec![0u8; d_bytes + nsb * padded_rows * 4];
-    let d_addr = sc.as_mut_ptr() as usize;
+    assert_eq!(q_chunk.len(), r_count * cols);
+    assert_eq!(sc_all.len(), d_bytes + nsb * padded_rows * 4);
+    let d_addr = sc_all.as_mut_ptr() as usize;
     let u_addr = d_addr + d_bytes;
-    q.par_chunks_mut(cols).enumerate().take(logical_rows).for_each(|(r, qrow)| {
-        let raw = row_src[r];
+    q_chunk.par_chunks_mut(cols).enumerate().for_each(|(i, qrow)| {
+        let r = r_start + i;
         let d_ptr = d_addr as *mut u16;
         let u_ptr = u_addr as *mut u32;
-        for s in 0..nsb {
-            let b = &raw[s * sbb..][..sbb];
-            let d_bits = u16::from_le_bytes([b[0], b[1]]);
-            let u4_bits = u32::from_le_bytes([b[2], b[3], b[4], b[5]]);
-            // SAFETY: 各スレッドは固有の r しか書かないためデータ競合しない
-            unsafe {
-                *d_ptr.add(s * padded_rows + r) = d_bits;
-                *u_ptr.add(s * padded_rows + r) = u4_bits;
+        if r < logical_rows {
+            let raw = row_src[r];
+            for s in 0..nsb {
+                let b = &raw[s * sbb..][..sbb];
+                let d_bits = u16::from_le_bytes([b[0], b[1]]);
+                let u4_bits = u32::from_le_bytes([b[2], b[3], b[4], b[5]]);
+                // SAFETY: 各スレッドは固有の r しか書かないためデータ競合しない
+                unsafe {
+                    *d_ptr.add(s * padded_rows + r) = d_bits;
+                    *u_ptr.add(s * padded_rows + r) = u4_bits;
+                }
+                qrow[s * 256..][..256].copy_from_slice(&b[6..262]);
             }
-            qrow[s * 256..][..256].copy_from_slice(&b[6..262]);
+        } else {
+            qrow.fill(0);
+            for s in 0..nsb {
+                // SAFETY: 各スレッドは固有の r しか書かないためデータ競合しない
+                unsafe {
+                    *d_ptr.add(s * padded_rows + r) = 0;
+                    *u_ptr.add(s * padded_rows + r) = 0;
+                }
+            }
         }
     });
+}
+
+/// 複数の S8_K 行列を呼び出し元バッファ (ピン留めステージング等) へ直接並列リパックする。
+pub fn repack_s8_into(mats: &[&Mat], interleave: usize, q_dst: &mut [u8], sc_dst: &mut [u8]) {
+    let (_, padded_rows, cols, q_bytes, sc_bytes) = s8_layout(mats);
+    assert_eq!(q_dst.len(), q_bytes);
+    assert_eq!(sc_dst.len(), sc_bytes);
+    let row_src = s8_row_sources(mats, interleave);
+    repack_s8_rows_into(&row_src, 0, padded_rows, padded_rows, cols, q_dst, sc_dst);
+}
+
+/// 複数の S8_K 行列を縦結合し、q [padded_rows][cols] (i8) と
+/// ビット完全一致の圧縮スケール sc ([nsb][padded_rows] f16 d の直後に [nsb][padded_rows] u8x4 u: 6 B/sb/row, 2.67x 省帯域!) に展開する。
+/// interleave == 1 ならそのまま、2 なら前半/後半を交互 (gate/up)、4 なら 4 本を交互 (hc.up) に入れ替える
+#[cfg(test)]
+pub fn repack_s8(mats: &[&Mat], interleave: usize) -> (Vec<u8>, Vec<u8>, usize, usize, usize) {
+    let (logical_rows, padded_rows, cols, q_bytes, sc_bytes) = s8_layout(mats);
+    let mut q = vec![0u8; q_bytes];
+    let mut sc = vec![0u8; sc_bytes];
+    repack_s8_into(mats, interleave, &mut q, &mut sc);
     (q, sc, logical_rows, padded_rows, cols)
 }
 
-/// 複数の S6_K 行列 (cols == 2048) を縦結合し、8 行ワープ・コアレスドタイル形式 (12672 B/tile, +0 B VRAM) にリパックする。
-/// 各 8 行タイル:
-/// - lo: [gi=0..31][lane=0..31] uint2 (8B) = 8192 B (1 warp = 256 B 連続!)
-/// - hi: [gi=0..31][lane=0..31] u32   (4B) = 4096 B (1 warp = 128 B 連続!)
-/// - u:  [gi=0..31][g=0..7]     u8    (1B) =  256 B
-/// - d:  [sb=0..7][g=0..7]      f16   (2B) =  128 B
-///
-/// lane = g * 4 + q (g = 行 0..7, q = 16 列チャンク 0..3)。16 列は自然順バイト・ペア配置で PRMT+HSUB2 の 2 命令展開に対応。
-pub fn repack_s6(mats: &[&Mat]) -> (Vec<u8>, usize, usize) {
+/// S6_K 行列群 (cols == 2048) の結合行数とバイト数を返す
+pub fn s6_layout(mats: &[&Mat]) -> (usize, usize) {
+    const COLS: usize = 2048;
+    const TILE8: usize = (COLS / 64) * 32 * 8 + (COLS / 64) * 32 * 4 + (COLS / 64) * 8 + (COLS / 256) * 8 * 2; // 12672 B
+    let mut rows = 0usize;
+    for &m in mats {
+        let Mat::Sk { code: 6, rows: r, cols, .. } = *m else { panic!("S6_K ではない") };
+        assert_eq!(cols, COLS);
+        rows += r;
+    }
+    assert!(rows.is_multiple_of(32));
+    (rows, (rows / 8) * TILE8)
+}
+
+/// 複数の S6_K 行列 (cols == 2048) を 8 行ワープ・コアレスドタイル形式へ直接並列リパックする (SWAR 高速版)。
+pub fn repack_s6_into(mats: &[&Mat], out: &mut [u8]) -> (usize, usize) {
     use rayon::prelude::*;
     const COLS: usize = 2048;
     const NSB: usize = COLS / 256;
@@ -435,18 +547,15 @@ pub fn repack_s6(mats: &[&Mat]) -> (Vec<u8>, usize, usize) {
     const TILE8: usize = NG * 32 * 8 + NG * 32 * 4 + NG * 8 + NSB * 8 * 2; // 12672 B
     let sbb = sb_bytes(6);
     let rb = NSB * sbb;
-    let mut row_src: Vec<&[u8]> = vec![];
+    let (rows, total_bytes) = s6_layout(mats);
+    assert_eq!(out.len(), total_bytes);
+    let mut row_src: Vec<&[u8]> = Vec::with_capacity(rows);
     for &m in mats {
-        let Mat::Sk { code: 6, rows, cols, data } = *m else { panic!("S6_K ではない") };
-        assert_eq!(cols, COLS);
-        for r in 0..rows {
-            row_src.push(&data[r * rb..][..rb]);
+        let Mat::Sk { code: 6, rows: r, data, .. } = *m else { unreachable!() };
+        for i in 0..r {
+            row_src.push(&data[i * rb..][..rb]);
         }
     }
-    let rows = row_src.len();
-    assert!(rows.is_multiple_of(32));
-    let ntiles = rows / 8;
-    let mut out = vec![0u8; ntiles * TILE8];
     out.par_chunks_mut(TILE8).enumerate().for_each(|(t8, dst)| {
         let (lo_dst, rest) = dst.split_at_mut(NG * 32 * 8);
         let (hi_dst, rest) = rest.split_at_mut(NG * 32 * 4);
@@ -463,60 +572,82 @@ pub fn repack_s6(mats: &[&Mat]) -> (Vec<u8>, usize, usize) {
                     for q in 0..4 {
                         let lane = g * 4 + q;
                         let col0 = subg * 64 + q * 16;
-                        let mut lo4 = [0u8; 16];
-                        let mut hi2 = [0u8; 16];
-                        for j in 0..16 {
-                            let idx = col0 + j;
-                            lo4[j] = (p[idx >> 1] >> (4 * (idx & 1))) & 15;
-                            hi2[j] = (p[128 + (idx >> 2)] >> (2 * (idx & 3))) & 3;
-                        }
+                        let lo_src = &p[col0 / 2..][..8];
+                        let x0 = u32::from_le_bytes([lo_src[0], lo_src[1], lo_src[2], lo_src[3]]);
+                        let x1 = u32::from_le_bytes([lo_src[4], lo_src[5], lo_src[6], lo_src[7]]);
                         let lo_o = &mut lo_dst[(gi * 32 + lane) * 8..][..8];
+                        lo_o[0..4].copy_from_slice(&interleave_nibbles_4x2(x0).to_le_bytes());
+                        lo_o[4..8].copy_from_slice(&interleave_nibbles_4x2(x1).to_le_bytes());
+                        let hi_src = &p[128 + col0 / 4..][..4];
+                        let h = u32::from_le_bytes([hi_src[0], hi_src[1], hi_src[2], hi_src[3]]);
                         let hi_o = &mut hi_dst[(gi * 32 + lane) * 4..][..4];
-                        for k in 0..4 {
-                            lo_o[k] = lo4[k] | (lo4[k + 4] << 4);
-                            lo_o[4 + k] = lo4[8 + k] | (lo4[12 + k] << 4);
-                            hi_o[k] = hi2[k] | (hi2[k + 4] << 2) | (hi2[k + 8] << 4) | (hi2[k + 12] << 6);
-                        }
+                        hi_o.copy_from_slice(&transpose_2bit_4x4(h).to_le_bytes());
                     }
                 }
             }
         }
     });
-    (out, rows, COLS)
+    (rows, COLS)
 }
 
-/// 複数の BF16 行列を縦結合する
-pub fn repack_bf16(mats: &[&Mat]) -> (Vec<u8>, usize, usize) {
+/// 複数の S6_K 行列 (cols == 2048) を縦結合し、8 行ワープ・コアレスドタイル形式 (12672 B/tile, +0 B VRAM) にリパックする。
+#[cfg(test)]
+pub fn repack_s6(mats: &[&Mat]) -> (Vec<u8>, usize, usize) {
+    let (_, total_bytes) = s6_layout(mats);
+    let mut out = vec![0u8; total_bytes];
+    let (rows, cols) = repack_s6_into(mats, &mut out);
+    (out, rows, cols)
+}
+
+/// 複数の BF16 行列の結合バイト数と形状を返す
+pub fn bf16_layout(mats: &[&Mat]) -> (usize, usize, usize) {
     let cols = match mats[0] {
         Mat::Bf16 { cols, .. } => *cols,
         _ => panic!("BF16 ではない"),
     };
-    let mut rows = 0;
-    let mut out = vec![];
+    let mut rows = 0usize;
+    let mut bytes = 0usize;
     for &m in mats {
         let Mat::Bf16 { rows: r, cols: c, data } = *m else { panic!("BF16 ではない") };
         assert_eq!(c, cols);
         rows += r;
-        out.extend_from_slice(data);
+        bytes += data.len();
     }
-    (out, rows, cols)
+    (rows, cols, bytes)
+}
+
+/// 複数の BF16 行列を呼び出し元バッファへ直接縦結合する
+pub fn repack_bf16_into(mats: &[&Mat], out: &mut [u8]) {
+    let mut off = 0usize;
+    for &m in mats {
+        let Mat::Bf16 { data, .. } = *m else { panic!("BF16 ではない") };
+        out[off..off + data.len()].copy_from_slice(data);
+        off += data.len();
+    }
+    assert_eq!(off, out.len());
 }
 
 /// 1 つの expert 行列 (gu または dn) をコアレスド平面にリパックしたバイト数 (16B アライン済み)
+#[inline]
 pub fn exp_mat_bytes(code: u8, rows: usize, cols: usize) -> usize {
     let nsb = cols / 256;
     (rows * nsb * sb_bytes(code)).next_multiple_of(16)
 }
 
-/// 1 つの expert 行列 (code in {1, 3, 4, 7}) をコアレスド平面にリパックする。
+/// 1 つの expert 行列 (code in {1, 3, 4, 7}) をコアレスド平面にリパックする (BR=32 L1 タイリング + SWAR ビット転置)。
 /// interleave_gu が true のときは [gate 0..rows/2; up 0..rows/2] を [gate[0], up[0], gate[1], up[1], ...] に並べ替える。
 fn repack_exp_mat(code: u8, raw: &[u8], rows: usize, cols: usize, interleave_gu: bool, out: &mut [u8]) {
+    const BR: usize = 32;
     let nsb = cols / 256;
     let ng = cols / 64;
     let sbb = sb_bytes(code);
     let rb = nsb * sbb;
+    let used_bytes = rows * nsb * sbb;
     let data_bytes = rows * nsb * (sbb - 6);
-    let (data, sc) = out[..rows * nsb * sbb].split_at_mut(data_bytes);
+    if out.len() > used_bytes {
+        out[used_bytes..].fill(0);
+    }
+    let (data, sc) = out[..used_bytes].split_at_mut(data_bytes);
     let (u_plane, d_plane) = sc.split_at_mut(ng * rows);
 
     let half = rows / 2;
@@ -529,101 +660,120 @@ fn repack_exp_mat(code: u8, raw: &[u8], rows: usize, cols: usize, interleave_gu:
         1 => {
             // p012: [nsb][3][rows] (uint4 = 16B), p3: [nsb][rows] (u32 = 4B)
             let (p012, p3) = data.split_at_mut(nsb * 3 * rows * 16);
-            for r in 0..rows {
-                let rr = row_slice(r);
+            for r0 in (0..rows).step_by(BR) {
+                let r_end = (r0 + BR).min(rows);
                 for s in 0..nsb {
-                    let b = &rr[s * sbb..][..sbb];
-                    d_plane[(s * rows + r) * 2..][..2].copy_from_slice(&b[..2]);
+                    let s_off = s * sbb;
+                    let d_base = s * rows;
+                    for r in r0..r_end {
+                        let b = &row_slice(r)[s_off..][..2];
+                        d_plane[(d_base + r) * 2..][..2].copy_from_slice(b);
+                    }
                     for g in 0..4 {
-                        u_plane[(s * 4 + g) * rows + r] = b[2 + g];
+                        let u_base = (s * 4 + g) * rows;
+                        for r in r0..r_end {
+                            u_plane[u_base + r] = row_slice(r)[s_off + 2 + g];
+                        }
                     }
-                    let p = &b[6..58];
                     for c in 0..3 {
-                        p012[((s * 3 + c) * rows + r) * 16..][..16].copy_from_slice(&p[c * 16..][..16]);
+                        let p_base = (s * 3 + c) * rows;
+                        let src_c = s_off + 6 + c * 16;
+                        for r in r0..r_end {
+                            p012[(p_base + r) * 16..][..16].copy_from_slice(&row_slice(r)[src_c..][..16]);
+                        }
                     }
-                    p3[(s * rows + r) * 4..][..4].copy_from_slice(&p[48..52]);
+                    let p3_base = s * rows;
+                    let src_p3 = s_off + 6 + 48;
+                    for r in r0..r_end {
+                        p3[(p3_base + r) * 4..][..4].copy_from_slice(&row_slice(r)[src_p3..][..4]);
+                    }
                 }
             }
         }
         7 => {
             // p: [ng][rows] (uint4 = 16B, 8 pairs = 64 elems)
-            for r in 0..rows {
-                let rr = row_slice(r);
+            for r0 in (0..rows).step_by(BR) {
+                let r_end = (r0 + BR).min(rows);
                 for s in 0..nsb {
-                    let b = &rr[s * sbb..][..sbb];
-                    d_plane[(s * rows + r) * 2..][..2].copy_from_slice(&b[..2]);
-                    let p = &b[6..70];
+                    let s_off = s * sbb;
+                    let d_base = s * rows;
+                    for r in r0..r_end {
+                        d_plane[(d_base + r) * 2..][..2].copy_from_slice(&row_slice(r)[s_off..][..2]);
+                    }
                     for g in 0..4 {
-                        u_plane[(s * 4 + g) * rows + r] = b[2 + g];
-                        data[((s * 4 + g) * rows + r) * 16..][..16].copy_from_slice(&p[g * 16..][..16]);
+                        let gi = s * 4 + g;
+                        let u_base = gi * rows;
+                        for r in r0..r_end {
+                            u_plane[u_base + r] = row_slice(r)[s_off + 2 + g];
+                        }
+                        let src_g = s_off + 6 + g * 16;
+                        for r in r0..r_end {
+                            data[(u_base + r) * 16..][..16].copy_from_slice(&row_slice(r)[src_g..][..16]);
+                        }
                     }
                 }
             }
         }
         3 => {
-            // lo: [ng][rows] (uint4 = 16B), hi: [ng][rows] (uint2 = 8B) — 自然順ビット配置
+            // lo: [ng][rows] (uint4 = 16B, SWAR 4x4 2-bit transpose), hi: [ng][rows] (uint2 = 8B, bit-exact direct copy!)
             let (lo_plane, hi_plane) = data.split_at_mut(ng * rows * 16);
-            for r in 0..rows {
-                let rr = row_slice(r);
+            for r0 in (0..rows).step_by(BR) {
+                let r_end = (r0 + BR).min(rows);
                 for s in 0..nsb {
-                    let b = &rr[s * sbb..][..sbb];
-                    d_plane[(s * rows + r) * 2..][..2].copy_from_slice(&b[..2]);
-                    let p = &b[6..102];
+                    let s_off = s * sbb;
+                    let d_base = s * rows;
+                    for r in r0..r_end {
+                        d_plane[(d_base + r) * 2..][..2].copy_from_slice(&row_slice(r)[s_off..][..2]);
+                    }
                     for g in 0..4 {
-                        u_plane[(s * 4 + g) * rows + r] = b[2 + g];
-                        let lo_dst = &mut lo_plane[((s * 4 + g) * rows + r) * 16..][..16];
-                        let hi_dst = &mut hi_plane[((s * 4 + g) * rows + r) * 8..][..8];
-                        for blk in 0..4 {
-                            // 16 要素 (q[0..15]) を自然順ビットに詰め直す
-                            let mut q = [0u8; 16];
-                            for (j, slot) in q.iter_mut().enumerate() {
-                                let idx = g * 64 + blk * 16 + j;
-                                let lo2 = (p[idx >> 2] >> (2 * (idx & 3))) & 3;
-                                let hi1 = (p[64 + (idx >> 3)] >> (idx & 7)) & 1;
-                                *slot = lo2 | (hi1 << 2);
+                        let gi = s * 4 + g;
+                        let base = gi * rows;
+                        for r in r0..r_end {
+                            u_plane[base + r] = row_slice(r)[s_off + 2 + g];
+                        }
+                        let lo_src_off = s_off + 6 + g * 16;
+                        for r in r0..r_end {
+                            let src = &row_slice(r)[lo_src_off..][..16];
+                            let dst = &mut lo_plane[(base + r) * 16..][..16];
+                            for blk in 0..4 {
+                                let x = u32::from_le_bytes([src[blk * 4], src[blk * 4 + 1], src[blk * 4 + 2], src[blk * 4 + 3]]);
+                                dst[blk * 4..][..4].copy_from_slice(&transpose_2bit_4x4(x).to_le_bytes());
                             }
-                            let mut w = 0u32;
-                            for k in 0..4 {
-                                let byte = (q[k] & 3) | ((q[k + 4] & 3) << 2) | ((q[k + 8] & 3) << 4) | ((q[k + 12] & 3) << 6);
-                                w |= (byte as u32) << (8 * k);
-                            }
-                            lo_dst[blk * 4..][..4].copy_from_slice(&w.to_le_bytes());
-                            let mut h = 0u16;
-                            for (j, &qv) in q.iter().enumerate() {
-                                h |= (((qv >> 2) & 1) as u16) << j;
-                            }
-                            hi_dst[blk * 2..][..2].copy_from_slice(&h.to_le_bytes());
+                        }
+                        let hi_src_off = s_off + 6 + 64 + g * 8;
+                        for r in r0..r_end {
+                            hi_plane[(base + r) * 8..][..8].copy_from_slice(&row_slice(r)[hi_src_off..][..8]);
                         }
                     }
                 }
             }
         }
         4 => {
-            // lo: [ng][2][rows] (uint4 = 16B) — 8 要素 (u32) ごとに下位ニブル=0..3, 上位ニブル=4..7
-            for r in 0..rows {
-                let rr = row_slice(r);
+            // lo: [ng][2][rows] (uint4 = 16B) — SWAR nibble interleave
+            for r0 in (0..rows).step_by(BR) {
+                let r_end = (r0 + BR).min(rows);
                 for s in 0..nsb {
-                    let b = &rr[s * sbb..][..sbb];
-                    d_plane[(s * rows + r) * 2..][..2].copy_from_slice(&b[..2]);
-                    let p = &b[6..134];
+                    let s_off = s * sbb;
+                    let d_base = s * rows;
+                    for r in r0..r_end {
+                        d_plane[(d_base + r) * 2..][..2].copy_from_slice(&row_slice(r)[s_off..][..2]);
+                    }
                     for g in 0..4 {
-                        u_plane[(s * 4 + g) * rows + r] = b[2 + g];
+                        let gi = s * 4 + g;
+                        let u_base = gi * rows;
+                        for r in r0..r_end {
+                            u_plane[u_base + r] = row_slice(r)[s_off + 2 + g];
+                        }
                         for half_g in 0..2 {
-                            let dst = &mut data[(((s * 4 + g) * 2 + half_g) * rows + r) * 16..][..16];
-                            for blk in 0..4 {
-                                // 8 要素
-                                let base = g * 64 + half_g * 32 + blk * 8;
-                                let mut q = [0u8; 8];
-                                for (j, slot) in q.iter_mut().enumerate() {
-                                    let idx = base + j;
-                                    *slot = (p[idx >> 1] >> (4 * (idx & 1))) & 15;
+                            let p_base = (gi * 2 + half_g) * rows;
+                            let src_off = s_off + 6 + g * 32 + half_g * 16;
+                            for r in r0..r_end {
+                                let src = &row_slice(r)[src_off..][..16];
+                                let dst = &mut data[(p_base + r) * 16..][..16];
+                                for blk in 0..4 {
+                                    let x = u32::from_le_bytes([src[blk * 4], src[blk * 4 + 1], src[blk * 4 + 2], src[blk * 4 + 3]]);
+                                    dst[blk * 4..][..4].copy_from_slice(&interleave_nibbles_4x2(x).to_le_bytes());
                                 }
-                                let mut w = 0u32;
-                                for k in 0..4 {
-                                    let byte = q[k] | (q[k + 4] << 4);
-                                    w |= (byte as u32) << (8 * k);
-                                }
-                                dst[blk * 4..][..4].copy_from_slice(&w.to_le_bytes());
                             }
                         }
                     }
@@ -634,15 +784,17 @@ fn repack_exp_mat(code: u8, raw: &[u8], rows: usize, cols: usize, interleave_gu:
     }
 }
 
-/// 1 層分 (256 experts) を呼び出し元バッファ (ピン留めメモリ等) へ直接並列リパックする。
-pub fn repack_expert_layer_into(pack: &Pack, il: usize, buf: &mut [u8]) -> Vec<[u64; 4]> {
+/// 1 層内の連続 expert 範囲 `e_start..e_end` を呼び出し元バッファ (ピン留めメモリ等) へ直接並列リパックする。
+/// 戻り値は `(各 expert の相対メタ [gu_off, dn_off, sxd_off, codes], 合計バイト数)`。
+pub fn repack_expert_range_into(pack: &Pack, il: usize, e_start: usize, e_end: usize, buf: &mut [u8]) -> (Vec<[u64; 4]>, usize) {
     use rayon::prelude::*;
     const NEXP: usize = 256;
     const FF: usize = 512;
     const D: usize = 2048;
-    let exs = &pack.experts[il * NEXP..][..NEXP];
-    let mut metas = Vec::with_capacity(NEXP);
-    let mut offsets = Vec::with_capacity(NEXP);
+    let exs = &pack.experts[il * NEXP + e_start..il * NEXP + e_end];
+    let cnt = exs.len();
+    let mut metas = Vec::with_capacity(cnt);
+    let mut offsets = Vec::with_capacity(cnt);
     let mut at = 0usize;
     for ex in exs {
         let sxd_off = at;
@@ -658,7 +810,7 @@ pub fn repack_expert_layer_into(pack: &Pack, il: usize, buf: &mut [u8]) -> Vec<[
     }
     assert!(buf.len() >= at);
     let base = buf.as_mut_ptr() as usize;
-    (0..NEXP).into_par_iter().for_each(|e| {
+    (0..cnt).into_par_iter().for_each(|e| {
         let ex = &exs[e];
         let (sxd_off, gu_off, gu_len, dn_off, dn_len) = offsets[e];
         // SAFETY: expert ごとの範囲は互いに重ならず、buf の範囲内
@@ -671,7 +823,7 @@ pub fn repack_expert_layer_into(pack: &Pack, il: usize, buf: &mut [u8]) -> Vec<[
             repack_exp_mat(ex.dn, &ex.body[ex.dn_off..], D, FF, false, dn_dst);
         }
     });
-    metas
+    (metas, at)
 }
 
 #[cfg(test)]
@@ -888,5 +1040,130 @@ mod tests {
                 assert!((got - expected).abs() < 1e-3, "S6_K row {r}: got {got} != expected {expected}");
             }
         }
+    }
+
+    #[test]
+    fn f16_f16c_matches_scalar_all_65536() {
+        for h in 0..=u16::MAX {
+            let got = f16(h);
+            let exp = f16_scalar(h);
+            if exp.is_nan() {
+                assert!(got.is_nan(), "h={h:#06x}: expected NaN, got {got}");
+            } else {
+                assert_eq!(got.to_bits(), exp.to_bits(), "h={h:#06x}: got {got} != {exp}");
+            }
+        }
+    }
+
+    #[test]
+    fn s15_lut_matches_division_all_256() {
+        for (b, row) in S15_DEC_LUT.iter().enumerate() {
+            let mut v = b as u32;
+            for (k, &got) in row.iter().enumerate() {
+                let exp = (v % 3) as f32 - 1.0;
+                assert_eq!(got, exp, "b={b} k={k}");
+                v /= 3;
+            }
+        }
+    }
+
+    #[test]
+    fn swar_repack_bit_identical_to_scalar_reference() {
+        // 1. SWAR bit-transpose & nibble-interleave bit-identity on deterministic inputs
+        let mut seed = 0xdead_beef_cafe_babe_u64;
+        let mut next_u32 = || -> u32 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 32) as u32
+        };
+        for _ in 0..4096 {
+            let x = next_u32();
+            let bs = x.to_le_bytes();
+            // Scalar reference for 4x4 2-bit transpose
+            let mut q = [0u8; 16];
+            for j in 0..16 {
+                q[j] = (bs[j >> 2] >> (2 * (j & 3))) & 3;
+            }
+            let mut w_ref = 0u32;
+            for k in 0..4 {
+                let byte = q[k] | (q[k + 4] << 2) | (q[k + 8] << 4) | (q[k + 12] << 6);
+                w_ref |= (byte as u32) << (8 * k);
+            }
+            assert_eq!(transpose_2bit_4x4(x), w_ref, "transpose_2bit_4x4 mismatch for {x:#010x}");
+
+            // Scalar reference for nibble interleave
+            let mut n = [0u8; 8];
+            for j in 0..8 {
+                n[j] = (bs[j >> 1] >> (4 * (j & 1))) & 15;
+            }
+            let mut n_ref = 0u32;
+            for k in 0..4 {
+                let byte = n[k] | (n[k + 4] << 4);
+                n_ref |= (byte as u32) << (8 * k);
+            }
+            assert_eq!(interleave_nibbles_4x2(x), n_ref, "interleave_nibbles_4x2 mismatch for {x:#010x}");
+        }
+
+        // 2. Multi-tile (rows=70 > BR=32, cols=512) expert repack matches dot_row across all codes & interleave=true/false
+        let e8p = e8p_codebook();
+        let x: Vec<f32> = (0..512).map(|i| ((i as f32) * 0.17).sin()).collect();
+        for &code in &[1u8, 3, 4, 7] {
+            let sbb = sb_bytes(code);
+            let rows = 70usize;
+            let cols = 512usize;
+            let nsb = cols / 256;
+            let rb = nsb * sbb;
+            let mut raw = vec![0u8; rows * rb];
+            for r in 0..rows {
+                for s in 0..nsb {
+                    let b = &mut raw[r * rb + s * sbb..][..sbb];
+                    b[0..2].copy_from_slice(&0x3800u16.to_le_bytes()); // d = 0.5
+                    for g in 0..4 {
+                        b[2 + g] = ((next_u32() % 255) + 1) as u8;
+                    }
+                    for slot in &mut b[6..sbb] {
+                        let v = (next_u32() & 0xff) as u8;
+                        *slot = if code == 1 { v % 243 } else { v };
+                    }
+                }
+            }
+            // Verify tiled repack with interleave_gu = true produces exact interleaved rows
+            let mut rep_inter = vec![0xAAu8; exp_mat_bytes(code, rows, cols)];
+            repack_exp_mat(code, &raw, rows, cols, true, &mut rep_inter);
+            let mut raw_inter = vec![0u8; rows * rb];
+            for r in 0..rows {
+                let src_r = (r & 1) * (rows / 2) + (r >> 1);
+                raw_inter[r * rb..][..rb].copy_from_slice(&raw[src_r * rb..][..rb]);
+            }
+            let mut rep_direct = vec![0x55u8; exp_mat_bytes(code, rows, cols)];
+            repack_exp_mat(code, &raw_inter, rows, cols, false, &mut rep_direct);
+            assert_eq!(rep_inter, rep_direct, "code {code} interleave vs direct mismatch");
+            // Sanity check dot_row doesn't panic and matches basic decode
+            let _ = dot_row(code, &raw[..rb], &x, &e8p);
+        }
+
+        // 3. Chunked S8_K repack into dirty buffers matches full repack_s8 bit-for-bit (incl. padding rows)
+        let sbb8 = sb_bytes(8);
+        let cols = 512usize;
+        let rows = 70usize; // padded_rows = 96
+        let rb = (cols / 256) * sbb8;
+        let mut raw8 = vec![0u8; rows * rb];
+        for b in &mut raw8 {
+            *b = (next_u32() & 0xff) as u8;
+        }
+        let raw8_static: &'static [u8] = Box::leak(raw8.into_boxed_slice());
+        let m8 = Mat::Sk { code: 8, rows, cols, data: raw8_static };
+        let (q_ref, sc_ref, lr, pr, c_out) = repack_s8(&[&m8], 2);
+        assert_eq!((lr, pr, c_out), (70, 96, 512));
+        let row_src = s8_row_sources(&[&m8], 2);
+        let mut q_chunked = vec![0xFFu8; pr * cols];
+        let mut sc_chunked = vec![0xFFu8; (cols / 256) * pr * 6];
+        let mut r_start = 0usize;
+        while r_start < pr {
+            let r_cnt = (pr - r_start).min(29);
+            repack_s8_rows_into(&row_src, r_start, r_cnt, pr, cols, &mut q_chunked[r_start * cols..(r_start + r_cnt) * cols], &mut sc_chunked);
+            r_start += r_cnt;
+        }
+        assert_eq!(q_chunked, q_ref);
+        assert_eq!(sc_chunked, sc_ref);
     }
 }

@@ -177,146 +177,192 @@ impl Rng {
     }
 }
 
-/// 候補 `(token_id, logit)` 群から `SampleConfig` に従う正規化確率分布 `Vec<(token_id, prob)>` (確率降順) を構築する。
-pub fn build_probs_from_cands(cands: &[(u32, f32)], cfg: SampleConfig) -> Vec<(u32, f32)> {
+/// 候補 `(token_id, logit)` 群 (可変スクラッチ) から `SampleConfig` に従う正規化確率分布を `out` にゼロアロケーションで構築する。
+/// `top_k > 0` のときは `select_nth_unstable_by` で上位 k 個のみ抽出・ソートし、重複 ID が含まれた場合のみ全ソートへフォールバックする。
+pub fn build_probs_from_cands_into(cands: &mut Vec<(u32, f32)>, out: &mut Vec<(u32, f32)>, cfg: SampleConfig) {
     assert!(!cands.is_empty());
-    let mut items: Vec<(u32, f32)> = cands.iter().copied().filter(|&(_, v)| v.is_finite()).collect();
-    if items.is_empty() {
-        return vec![(cands[0].0, 1.0)];
+    let fallback_id = cands[0].0;
+    cands.retain(|&(_, v)| v.is_finite());
+    out.clear();
+    if cands.is_empty() {
+        out.push((fallback_id, 1.0));
+        return;
     }
-    // logit 降順、同点時は token_id 昇順
-    items.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    // 重複 ID があれば先頭 (最大 logit) のみ残す (必要な上位 limit 個に達したら早期打ち切り)
-    let limit = if cfg.is_greedy() {
-        1
-    } else if cfg.top_k > 0 {
-        cfg.top_k.min(items.len())
+    let cmp = |a: &(u32, f32), b: &(u32, f32)| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0));
+    if cfg.is_greedy() {
+        let best = *cands.iter().min_by(|a, b| cmp(a, b)).unwrap();
+        out.push((best.0, 1.0));
+        return;
+    }
+    let limit = if cfg.top_k > 0 { cfg.top_k.min(cands.len()) } else { cands.len() };
+    // 高速パス: top_k < cands.len() かつ上位 k 件に重複 ID がなければ全ソートを回避 (O(N + k log k))
+    let used_fast = if cfg.top_k > 0 && limit < cands.len() {
+        cands.select_nth_unstable_by(limit - 1, cmp);
+        cands[..limit].sort_unstable_by(cmp);
+        let has_dup = (1..limit).any(|i| cands[..i].iter().any(|&(id, _)| id == cands[i].0));
+        if !has_dup {
+            out.extend_from_slice(&cands[..limit]);
+            true
+        } else {
+            false
+        }
     } else {
-        items.len()
+        false
     };
-    let mut dedup: Vec<(u32, f32)> = Vec::with_capacity(limit);
-    for (id, v) in items {
-        if !dedup.iter().any(|&(eid, _)| eid == id) {
-            dedup.push((id, v));
-            if dedup.len() >= limit {
-                break;
+    if !used_fast {
+        cands.sort_unstable_by(cmp);
+        for &(id, v) in cands.iter() {
+            if !out.iter().any(|&(eid, _)| eid == id) {
+                out.push((id, v));
+                if out.len() >= limit {
+                    break;
+                }
             }
         }
     }
-    if cfg.is_greedy() {
-        return vec![(dedup[0].0, 1.0)];
-    }
+
     let inv_t = 1.0 / cfg.temperature;
-    let max_l = dedup[0].1;
+    let max_l = out[0].1;
     let mut sum = 0.0f64;
-    for (_, v) in &mut dedup {
-        let w = ((*v - max_l) * inv_t).exp();
+    for (_, v) in out.iter_mut() {
+        let scaled = (*v - max_l) * inv_t;
+        let w = if scaled < -104.0 { 0.0 } else { scaled.exp() };
         *v = w;
         sum += w as f64;
     }
     let inv_sum = if sum > 0.0 { (1.0 / sum) as f32 } else { 0.0 };
-    for (_, p) in &mut dedup {
+    for (_, p) in out.iter_mut() {
         *p *= inv_sum;
     }
     // min_p フィルタ (先頭 1 語は必ず保持)
     if cfg.min_p > 0.0 {
-        let thresh = dedup[0].1 * cfg.min_p;
-        let keep = dedup.iter().position(|&(_, p)| p < thresh).unwrap_or(dedup.len()).max(1);
-        dedup.truncate(keep);
+        let thresh = out[0].1 * cfg.min_p;
+        let keep = out.iter().position(|&(_, p)| p < thresh).unwrap_or(out.len()).max(1);
+        out.truncate(keep);
     }
     // top_p (nucleus) フィルタ (累積確率が初めて top_p 以上になるトークンまで保持)
     if cfg.top_p > 0.0 && cfg.top_p < 1.0 {
         let mut cum = 0.0f64;
-        let mut keep = dedup.len();
-        for (i, &(_, p)) in dedup.iter().enumerate() {
+        let mut keep = out.len();
+        for (i, &(_, p)) in out.iter().enumerate() {
             cum += p as f64;
             if cum >= cfg.top_p as f64 {
                 keep = i + 1;
                 break;
             }
         }
-        dedup.truncate(keep.max(1));
+        out.truncate(keep.max(1));
     }
     // 再正規化
-    let final_sum: f64 = dedup.iter().map(|&(_, p)| p as f64).sum();
+    let final_sum: f64 = out.iter().map(|&(_, p)| p as f64).sum();
     if final_sum > 0.0 {
         let inv = (1.0 / final_sum) as f32;
-        for (_, p) in &mut dedup {
+        for (_, p) in out.iter_mut() {
             *p *= inv;
         }
     } else {
-        dedup.truncate(1);
-        dedup[0].1 = 1.0;
+        out.truncate(1);
+        out[0].1 = 1.0;
     }
-    dedup
 }
 
-/// 全語彙 logits `&[f32]` から厳密に `SampleConfig` の確率分布 `Vec<(token_id, prob)>` を構築する。
-pub fn build_probs_full(logits: &[f32], cfg: SampleConfig) -> Vec<(u32, f32)> {
+/// 候補 `(token_id, logit)` 群から `SampleConfig` に従う正規化確率分布 `Vec<(token_id, prob)>` (確率降順) を構築する。
+#[cfg(test)]
+pub fn build_probs_from_cands(cands: &[(u32, f32)], cfg: SampleConfig) -> Vec<(u32, f32)> {
+    let mut scratch = cands.to_vec();
+    let mut out = Vec::with_capacity(if cfg.top_k > 0 { cfg.top_k.min(cands.len()) } else { cands.len() });
+    build_probs_from_cands_into(&mut scratch, &mut out, cfg);
+    out
+}
+
+/// 全語彙 logits `&[f32]` から厳密に `SampleConfig` の確率分布を `out` へ構築する (`scratch` を再利用)。
+pub fn build_probs_full_into(logits: &[f32], scratch: &mut Vec<(u32, f32)>, out: &mut Vec<(u32, f32)>, cfg: SampleConfig) {
     assert!(!logits.is_empty());
+    out.clear();
     if cfg.is_greedy() {
         let (best_i, _) = logits.iter().enumerate().max_by(|(ia, a), (ib, b)| a.total_cmp(b).then_with(|| ib.cmp(ia))).unwrap();
-        return vec![(best_i as u32, 1.0)];
+        out.push((best_i as u32, 1.0));
+        return;
     }
     // top_k > 0 なら全語彙から厳密上位 top_k 個を O(V) で抽出すれば十分
     if cfg.top_k > 0 && cfg.top_k < logits.len() {
-        let mut pairs: Vec<(u32, f32)> = logits.iter().enumerate().map(|(i, &v)| (i as u32, v)).collect();
-        pairs.select_nth_unstable_by(cfg.top_k - 1, |a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        pairs.truncate(cfg.top_k);
-        return build_probs_from_cands(&pairs, cfg);
+        scratch.clear();
+        scratch.reserve(logits.len().saturating_sub(scratch.capacity()));
+        scratch.extend(logits.iter().enumerate().map(|(i, &v)| (i as u32, v)));
+        build_probs_from_cands_into(scratch, out, cfg);
+        return;
     }
     // top_k == 0 (全語彙): まず全語彙で max と分配関数 Z を厳密計算する
     let inv_t = 1.0 / cfg.temperature;
     let max_l = logits.iter().copied().filter(|v| v.is_finite()).fold(f32::NEG_INFINITY, f32::max);
     if !max_l.is_finite() {
-        return vec![(0, 1.0)];
+        out.push((0, 1.0));
+        return;
     }
-    let mut probs: Vec<(u32, f32)> = Vec::with_capacity(logits.len());
     let mut sum = 0.0f64;
     for (i, &v) in logits.iter().enumerate() {
-        let w = if v.is_finite() { ((v - max_l) * inv_t).exp() } else { 0.0 };
-        sum += w as f64;
-        if w > 0.0 {
-            probs.push((i as u32, w));
+        if v.is_finite() {
+            let scaled = (v - max_l) * inv_t;
+            // IEEE-754 f32 では (-103.97208).exp() == 0.0 (非正規化数含め完全一致)
+            if scaled >= -104.0 {
+                let w = scaled.exp();
+                if w > 0.0 {
+                    sum += w as f64;
+                    out.push((i as u32, w));
+                }
+            }
         }
     }
-    if probs.is_empty() || sum <= 0.0 {
-        return vec![(0, 1.0)];
+    if out.is_empty() || sum <= 0.0 {
+        out.clear();
+        out.push((0, 1.0));
+        return;
     }
     let inv_sum = (1.0 / sum) as f32;
-    for (_, p) in &mut probs {
+    for (_, p) in out.iter_mut() {
         *p *= inv_sum;
     }
     // min_p による事前刈り込み (ソート対象を劇的に削減)
-    let max_p = probs.iter().map(|&(_, p)| p).fold(0.0f32, f32::max);
     if cfg.min_p > 0.0 {
+        let max_p = out.iter().map(|&(_, p)| p).fold(0.0f32, f32::max);
         let thresh = max_p * cfg.min_p;
-        probs.retain(|&(_, p)| p >= thresh);
+        out.retain(|&(_, p)| p >= thresh);
+        if out.is_empty() {
+            out.push((0, 1.0));
+            return;
+        }
     }
-    probs.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    out.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     if cfg.top_p > 0.0 && cfg.top_p < 1.0 {
         let mut cum = 0.0f64;
-        let mut keep = probs.len();
-        for (i, &(_, p)) in probs.iter().enumerate() {
+        let mut keep = out.len();
+        for (i, &(_, p)) in out.iter().enumerate() {
             cum += p as f64;
             if cum >= cfg.top_p as f64 {
                 keep = i + 1;
                 break;
             }
         }
-        probs.truncate(keep.max(1));
+        out.truncate(keep.max(1));
     }
-    let final_sum: f64 = probs.iter().map(|&(_, p)| p as f64).sum();
+    let final_sum: f64 = out.iter().map(|&(_, p)| p as f64).sum();
     if final_sum > 0.0 {
         let inv = (1.0 / final_sum) as f32;
-        for (_, p) in &mut probs {
+        for (_, p) in out.iter_mut() {
             *p *= inv;
         }
     } else {
-        probs.truncate(1);
-        probs[0].1 = 1.0;
+        out.truncate(1);
+        out[0].1 = 1.0;
     }
-    probs
+}
+
+/// 全語彙 logits `&[f32]` から厳密に `SampleConfig` の確率分布 `Vec<(token_id, prob)>` を構築する。
+pub fn build_probs_full(logits: &[f32], cfg: SampleConfig) -> Vec<(u32, f32)> {
+    let mut scratch = Vec::new();
+    let mut out = Vec::new();
+    build_probs_full_into(logits, &mut scratch, &mut out, cfg);
+    out
 }
 
 /// 正規化確率分布 `[(token_id, prob)]` から 1 トークンをサンプリングする。
@@ -346,21 +392,26 @@ fn prob_of(dist: &[(u32, f32)], tok: u32) -> f32 {
     dist.iter().find_map(|&(id, p)| (id == tok).then_some(p)).unwrap_or(0.0)
 }
 
-/// 厳密 Speculative Rejection Sampling (Leviathan et al. 2023 / Chen et al. 2023)。
-/// 草稿 7 語 `drafts` と草稿分布 `draft_dists[0..7]`、ターゲット分布 `target_dists[0..8]` から
-/// ターゲット単体サンプリングと数学的に完全一致する分布で `(accepted_tokens, keep)` を返す。
-/// - `keep` (1..=8): KV/GDN へ確定すべきトークン数 (`anchor` + 採択された草稿数)
-/// - `accepted_tokens` (長さ `keep`): 今回出力する新規トークン列
-pub fn verify_speculative(drafts: &[u32], draft_dists: &[Vec<(u32, f32)>], target_dists: &[Vec<(u32, f32)>], rng: &mut Rng) -> (Vec<u32>, usize) {
+/// 遅延評価・ゼロアロケーション版 Speculative Rejection Sampling。
+/// 各スロット j のターゲット分布 `p_buf` と草稿分布 `q_buf` を必要になった時点で初めて計算するため、
+/// 途中棄却時に後続スロット (`j+1..=gamma`) の分布計算・D2H 転送を完全にスキップする。
+pub fn verify_speculative_lazy(
+    drafts: &[u32],
+    mut fill_draft_dist: impl FnMut(usize, &mut Vec<(u32, f32)>),
+    mut fill_target_dist: impl FnMut(usize, &mut Vec<(u32, f32)>),
+    q_buf: &mut Vec<(u32, f32)>,
+    p_buf: &mut Vec<(u32, f32)>,
+    res_buf: &mut Vec<(u32, f32)>,
+    rng: &mut Rng,
+) -> (Vec<u32>, usize) {
     let gamma = drafts.len();
-    debug_assert_eq!(draft_dists.len(), gamma);
-    debug_assert_eq!(target_dists.len(), gamma + 1);
     let mut accepted = Vec::with_capacity(gamma + 1);
 
-    for j in 0..gamma {
-        let d = drafts[j];
-        let p_d = prob_of(&target_dists[j], d);
-        let q_d = prob_of(&draft_dists[j], d);
+    for (j, &d) in drafts.iter().enumerate() {
+        fill_target_dist(j, p_buf);
+        fill_draft_dist(j, q_buf);
+        let p_d = prob_of(p_buf, d);
+        let q_d = prob_of(q_buf, d);
         let accept = if p_d <= 0.0 {
             false
         } else if p_d >= q_d {
@@ -372,37 +423,36 @@ pub fn verify_speculative(drafts: &[u32], draft_dists: &[Vec<(u32, f32)>], targe
             accepted.push(d);
         } else {
             // 残差分布 p'(x) = norm(max(0, p(x) - q(x))) から 1 トークン再サンプリング
-            let mut res: Vec<(u32, f32)> = Vec::with_capacity(target_dists[j].len());
+            res_buf.clear();
             let mut sum = 0.0f64;
-            if target_dists[j].len() > 32 && draft_dists[j].len() > 8 {
-                let mut q_sorted = draft_dists[j].clone();
-                q_sorted.sort_unstable_by_key(|&(id, _)| id);
-                for &(id, p_x) in &target_dists[j] {
-                    let q_x = q_sorted.binary_search_by_key(&id, |&(qid, _)| qid).map(|idx| q_sorted[idx].1).unwrap_or(0.0);
+            if p_buf.len() > 32 && q_buf.len() > 8 {
+                q_buf.sort_unstable_by_key(|&(id, _)| id);
+                for &(id, p_x) in p_buf.iter() {
+                    let q_x = q_buf.binary_search_by_key(&id, |&(qid, _)| qid).map(|idx| q_buf[idx].1).unwrap_or(0.0);
                     let diff = p_x - q_x;
                     if diff > 0.0 {
-                        res.push((id, diff));
+                        res_buf.push((id, diff));
                         sum += diff as f64;
                     }
                 }
             } else {
-                for &(id, p_x) in &target_dists[j] {
-                    let q_x = prob_of(&draft_dists[j], id);
+                for &(id, p_x) in p_buf.iter() {
+                    let q_x = prob_of(q_buf, id);
                     let diff = p_x - q_x;
                     if diff > 0.0 {
-                        res.push((id, diff));
+                        res_buf.push((id, diff));
                         sum += diff as f64;
                     }
                 }
             }
             let next_tok = if sum > 1e-12 {
                 let inv = (1.0 / sum) as f32;
-                for (_, w) in &mut res {
+                for (_, w) in res_buf.iter_mut() {
                     *w *= inv;
                 }
-                sample_from_probs(&res, rng)
+                sample_from_probs(res_buf, rng)
             } else {
-                sample_from_probs(&target_dists[j], rng)
+                sample_from_probs(p_buf, rng)
             };
             accepted.push(next_tok);
             return (accepted, j + 1);
@@ -410,9 +460,37 @@ pub fn verify_speculative(drafts: &[u32], draft_dists: &[Vec<(u32, f32)>], targe
     }
 
     // 全草稿トークンが採択されたので、末尾のボーナス 1 トークンをターゲット分布からサンプリング
-    let bonus = sample_from_probs(&target_dists[gamma], rng);
+    fill_target_dist(gamma, p_buf);
+    let bonus = sample_from_probs(p_buf, rng);
     accepted.push(bonus);
     (accepted, gamma + 1)
+}
+
+/// 厳密 Speculative Rejection Sampling (Leviathan et al. 2023 / Chen et al. 2023)。
+/// 草稿 7 語 `drafts` と草稿分布 `draft_dists[0..7]`、ターゲット分布 `target_dists[0..8]` から
+/// ターゲット単体サンプリングと数学的に完全一致する分布で `(accepted_tokens, keep)` を返す。
+/// - `keep` (1..=8): KV/GDN へ確定すべきトークン数 (`anchor` + 採択された草稿数)
+/// - `accepted_tokens` (長さ `keep`): 今回出力する新規トークン列
+#[cfg(test)]
+pub fn verify_speculative(drafts: &[u32], draft_dists: &[Vec<(u32, f32)>], target_dists: &[Vec<(u32, f32)>], rng: &mut Rng) -> (Vec<u32>, usize) {
+    debug_assert_eq!(draft_dists.len(), drafts.len());
+    debug_assert_eq!(target_dists.len(), drafts.len() + 1);
+    let (mut q_buf, mut p_buf, mut res_buf) = (Vec::new(), Vec::new(), Vec::new());
+    verify_speculative_lazy(
+        drafts,
+        |j, dst| {
+            dst.clear();
+            dst.extend_from_slice(&draft_dists[j]);
+        },
+        |j, dst| {
+            dst.clear();
+            dst.extend_from_slice(&target_dists[j]);
+        },
+        &mut q_buf,
+        &mut p_buf,
+        &mut res_buf,
+        rng,
+    )
 }
 
 #[cfg(test)]
@@ -465,5 +543,70 @@ mod tests {
             let empirical = counts[i] as f64 / trials as f64;
             assert!((empirical - expected).abs() < 0.006, "token {i}: empirical={empirical:.4} vs expected={expected:.4}");
         }
+    }
+
+    #[test]
+    fn partial_select_cands_handles_duplicates_and_underflow_exact() {
+        assert_eq!((-104.0f32).exp(), 0.0f32);
+        // Unique top-k fast path vs full sort
+        let mut cands: Vec<(u32, f32)> = (0..576u32).map(|i| (i * 7 + 3, ((i as f32) * 0.37).sin() * 10.0)).collect();
+        let cfg = SampleConfig { temperature: 1.0, top_k: 20, top_p: 0.95, min_p: 0.0, seed: None };
+        let got = build_probs_from_cands(&cands, cfg);
+        assert!(got.len() <= 20 && !got.is_empty());
+        assert!((got.iter().map(|x| x.1).sum::<f32>() - 1.0).abs() < 1e-6);
+
+        // Adversarial duplicate ID in top-k must trigger fallback and still return 3 unique IDs
+        let dup_cands = [(10u32, 9.0f32), (10, 8.5), (20, 8.0), (30, 7.0), (40, 1.0), (50, -200.0)];
+        let got_dup = build_probs_from_cands(&dup_cands, SampleConfig { temperature: 1.0, top_k: 3, top_p: 1.0, min_p: 0.0, seed: None });
+        assert_eq!(got_dup.iter().map(|x| x.0).collect::<Vec<_>>(), vec![10, 20, 30]);
+
+        // Underflow skip in build_probs_full (top_k=0) is exact
+        cands.clear();
+        let logits = vec![10.0f32, 9.0, -500.0, -100.0, -94.0, f32::NEG_INFINITY];
+        let full = build_probs_full(&logits, SampleConfig { temperature: 1.0, top_k: 0, top_p: 1.0, min_p: 0.0, seed: None });
+        assert_eq!(full[0].0, 0);
+        assert_eq!(full[1].0, 1);
+        assert!(!full.iter().any(|&(id, _)| id == 2 || id == 5));
+    }
+
+    #[test]
+    fn lazy_speculative_skips_unneeded_slots_and_matches_eager() {
+        let p0 = vec![(0u32, 1.0f32)];
+        let p1 = vec![(1u32, 0.9f32), (2, 0.1)];
+        let q0 = vec![(0u32, 1.0f32)];
+        let q1 = vec![(3u32, 1.0f32)]; // guaranteed rejection at j=1 (p_d = 0)
+        let drafts = [0u32, 3, 4, 5, 6, 7, 8];
+        let target_dists = vec![p0, p1.clone(), p1.clone(), p1.clone(), p1.clone(), p1.clone(), p1.clone(), p1];
+        let draft_dists = vec![q0, q1.clone(), q1.clone(), q1.clone(), q1.clone(), q1.clone(), q1];
+
+        let mut rng_eager = Rng::new(Some(999));
+        let eager = verify_speculative(&drafts, &draft_dists, &target_dists, &mut rng_eager);
+
+        let mut rng_lazy = Rng::new(Some(999));
+        let mut target_evals = 0usize;
+        let mut draft_evals = 0usize;
+        let (mut qb, mut pb, mut rb) = (Vec::new(), Vec::new(), Vec::new());
+        let lazy = verify_speculative_lazy(
+            &drafts,
+            |j, dst| {
+                draft_evals += 1;
+                dst.clear();
+                dst.extend_from_slice(&draft_dists[j]);
+            },
+            |j, dst| {
+                target_evals += 1;
+                dst.clear();
+                dst.extend_from_slice(&target_dists[j]);
+            },
+            &mut qb,
+            &mut pb,
+            &mut rb,
+            &mut rng_lazy,
+        );
+        assert_eq!(lazy, eager);
+        assert_eq!(lazy.1, 2); // slot 0 accepted, slot 1 rejected -> keep = 2
+        assert_eq!(target_evals, 2); // slots 2..=7 NEVER evaluated!
+        assert_eq!(draft_evals, 2);
+        assert_eq!(rng_lazy.next_u64(), rng_eager.next_u64());
     }
 }

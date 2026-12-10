@@ -125,7 +125,49 @@ fn block(ty: u32) -> (usize, usize) {
     }
 }
 
+#[cfg(any(test, not(all(target_arch = "x86_64", target_feature = "avx2"))))]
 const IQ4NL: [f32; 16] = [-127., -104., -83., -65., -49., -35., -22., -10., 1., 13., 25., 38., 53., 69., 89., 113.];
+
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+const IQ4NL_I8: [i8; 16] = [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113];
+
+#[cfg(any(test, not(all(target_arch = "x86_64", target_feature = "avx2"))))]
+fn dequant_iq4nl_scalar(raw: &[u8], out: &mut [f32]) {
+    for (bi, o) in out.as_chunks_mut::<32>().0.iter_mut().enumerate() {
+        let d = crate::strata::f16(u16::from_le_bytes([raw[bi * 18], raw[bi * 18 + 1]]));
+        let q = &raw[bi * 18 + 2..][..16];
+        for j in 0..16 {
+            let (lo, hi) = ((q[j] & 15) as usize, (q[j] >> 4) as usize);
+            o[j] = d * IQ4NL[lo];
+            o[j + 16] = d * IQ4NL[hi];
+        }
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+fn dequant_iq4nl_avx2(raw: &[u8], out: &mut [f32]) {
+    use std::arch::x86_64::*;
+    // SAFETY: target_feature = "avx2" がコンパイル時に保証され、各チャンクは 18B 入力 / 32 f32 出力の境界内
+    unsafe {
+        let lut = _mm_loadu_si128(IQ4NL_I8.as_ptr().cast());
+        let mask = _mm_set1_epi8(0x0f);
+        for (bi, o) in out.as_chunks_mut::<32>().0.iter_mut().enumerate() {
+            let bp = raw.as_ptr().add(bi * 18);
+            let d = crate::strata::f16(u16::from_le_bytes([*bp, *bp.add(1)]));
+            let vd = _mm256_set1_ps(d);
+            let q = _mm_loadu_si128(bp.add(2).cast());
+            let lo_idx = _mm_and_si128(q, mask);
+            let hi_idx = _mm_and_si128(_mm_srli_epi16(q, 4), mask);
+            let lo_i8 = _mm_shuffle_epi8(lut, lo_idx);
+            let hi_i8 = _mm_shuffle_epi8(lut, hi_idx);
+            let op = o.as_mut_ptr();
+            _mm256_storeu_ps(op, _mm256_mul_ps(vd, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(lo_i8))));
+            _mm256_storeu_ps(op.add(8), _mm256_mul_ps(vd, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128::<8>(lo_i8)))));
+            _mm256_storeu_ps(op.add(16), _mm256_mul_ps(vd, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(hi_i8))));
+            _mm256_storeu_ps(op.add(24), _mm256_mul_ps(vd, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128::<8>(hi_i8)))));
+        }
+    }
+}
 
 fn dequant(ty: u32, raw: &[u8], out: &mut [f32]) {
     let h = |i: usize| crate::strata::f16(u16::from_le_bytes([raw[i], raw[i + 1]]));
@@ -133,15 +175,22 @@ fn dequant(ty: u32, raw: &[u8], out: &mut [f32]) {
         0 => out.iter_mut().zip(raw.as_chunks::<4>().0).for_each(|(o, c)| *o = f32::from_le_bytes(*c)),
         1 => out.iter_mut().zip(raw.as_chunks::<2>().0).for_each(|(o, c)| *o = crate::strata::f16(u16::from_le_bytes(*c))),
         30 => out.iter_mut().zip(raw.as_chunks::<2>().0).for_each(|(o, c)| *o = f32::from_bits((u16::from_le_bytes(*c) as u32) << 16)),
-        2 | 20 => {
+        2 => {
             for (bi, o) in out.as_chunks_mut::<32>().0.iter_mut().enumerate() {
                 let d = h(bi * 18);
                 let q = &raw[bi * 18 + 2..][..16];
                 for j in 0..16 {
-                    let (lo, hi) = ((q[j] & 15) as usize, (q[j] >> 4) as usize);
-                    (o[j], o[j + 16]) = if ty == 2 { (d * (lo as f32 - 8.0), d * (hi as f32 - 8.0)) } else { (d * IQ4NL[lo], d * IQ4NL[hi]) };
+                    let (lo, hi) = ((q[j] & 15) as i32 - 8, (q[j] >> 4) as i32 - 8);
+                    o[j] = d * lo as f32;
+                    o[j + 16] = d * hi as f32;
                 }
             }
+        }
+        20 => {
+            #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+            dequant_iq4nl_avx2(raw, out);
+            #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+            dequant_iq4nl_scalar(raw, out);
         }
         8 => {
             for (bi, o) in out.as_chunks_mut::<32>().0.iter_mut().enumerate() {
@@ -165,9 +214,11 @@ fn dequant(ty: u32, raw: &[u8], out: &mut [f32]) {
                 for c in 0..4 {
                     let (s1, m1) = sm(2 * c);
                     let (s2, m2) = sm(2 * c + 1);
+                    let (ds1, dm1) = (d * s1, dmin * m1);
+                    let (ds2, dm2) = (d * s2, dmin * m2);
                     for l in 0..32 {
-                        o[c * 64 + l] = d * s1 * (q[c * 32 + l] & 15) as f32 - dmin * m1;
-                        o[c * 64 + 32 + l] = d * s2 * (q[c * 32 + l] >> 4) as f32 - dmin * m2;
+                        o[c * 64 + l] = ds1 * (q[c * 32 + l] & 15) as f32 - dm1;
+                        o[c * 64 + 32 + l] = ds2 * (q[c * 32 + l] >> 4) as f32 - dm2;
                     }
                 }
             }
@@ -176,10 +227,17 @@ fn dequant(ty: u32, raw: &[u8], out: &mut [f32]) {
     }
 }
 
+struct PlePart {
+    data: &'static [u8],
+    start_row: usize,
+    end_row: usize,
+    ty: u32,
+    rb: usize,
+}
+
 /// n-gram 埋め込みの表。1つのテンソルか、行方向に分割した複数のテンソル (名前順) を1つの表として扱う
 pub struct PleTable {
-    parts: Vec<GTensor>, // 各 [rows, dim]
-    pub dim: usize,
+    parts: Vec<PlePart>,
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     pidfd: i32,
 }
@@ -187,13 +245,22 @@ pub struct PleTable {
 impl PleTable {
     pub fn open(path: &Path) -> std::io::Result<Self> {
         let g = Gguf::open(path)?;
-        let mut parts: Vec<(String, GTensor)> = g.tensors.into_iter().filter(|(_, t)| t.dims.len() == 2).collect();
-        if parts.is_empty() {
+        let mut raw_parts: Vec<(String, GTensor)> = g.tensors.into_iter().filter(|(_, t)| t.dims.len() == 2).collect();
+        if raw_parts.is_empty() {
             return Err(std::io::Error::other(format!("{}: n-gram の表が見つからない", path.display())));
         }
         // 分割名の末尾の数字順に並べる
-        parts.sort_by_key(|(n, _)| n.rsplit(|c: char| !c.is_ascii_digit()).find(|s| !s.is_empty()).and_then(|s| s.parse::<usize>().ok()).unwrap_or(0));
-        let dim = parts[0].1.dims[0];
+        raw_parts.sort_by_key(|(n, _)| n.rsplit(|c: char| !c.is_ascii_digit()).find(|s| !s.is_empty()).and_then(|s| s.parse::<usize>().ok()).unwrap_or(0));
+        let dim = raw_parts[0].1.dims[0];
+        let mut parts = Vec::with_capacity(raw_parts.len());
+        let mut start_row = 0usize;
+        for (_, t) in raw_parts {
+            let (be, bb) = block(t.ty);
+            let rb = dim / be * bb;
+            let end_row = start_row + t.dims[1];
+            parts.push(PlePart { data: t.data, start_row, end_row, ty: t.ty, rb });
+            start_row = end_row;
+        }
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         let pidfd = unsafe {
             unsafe extern "C" {
@@ -203,11 +270,20 @@ impl PleTable {
             syscall(434, std::process::id() as i64, 0i64) as i32
         };
         Ok(Self {
-            parts: parts.into_iter().map(|(_, t)| t).collect(),
-            dim,
+            parts,
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
             pidfd,
         })
+    }
+
+    #[inline(always)]
+    fn locate(&self, r: usize) -> Option<(&PlePart, usize)> {
+        for p in &self.parts {
+            if r < p.end_row {
+                return Some((p, r - p.start_row));
+            }
+        }
+        None
     }
 
     /// 複数行の PLE ページを 1 回の process_madvise(MADV_WILLNEED) システムコールで一括非同期先読みする。
@@ -227,24 +303,16 @@ impl PleTable {
             unsafe extern "C" {
                 fn syscall(num: i64, ...) -> i64;
             }
-            let mut iovs = [IoVec { base: std::ptr::null_mut(), len: 0 }; 1024];
+            let mut iovs = [const { std::mem::MaybeUninit::<IoVec>::uninit() }; 1024];
             for chunk in rows.chunks(1024) {
                 let mut n = 0usize;
                 for &r0 in chunk {
-                    let mut r = r0 as usize;
-                    for p in &self.parts {
-                        let prows = p.dims[1];
-                        if r < prows {
-                            let (be, bb) = block(p.ty);
-                            let rb = self.dim / be * bb;
-                            let ptr = p.data.as_ptr() as usize + r * rb;
-                            let p0 = ptr & !4095;
-                            let p1 = (ptr + rb + 4095) & !4095;
-                            iovs[n] = IoVec { base: p0 as *mut std::ffi::c_void, len: p1 - p0 };
-                            n += 1;
-                            break;
-                        }
-                        r -= prows;
+                    if let Some((p, local)) = self.locate(r0 as usize) {
+                        let ptr = p.data.as_ptr() as usize + local * p.rb;
+                        let p0 = ptr & !4095;
+                        let p1 = (ptr + p.rb + 4095) & !4095;
+                        iovs[n].write(IoVec { base: p0 as *mut std::ffi::c_void, len: p1 - p0 });
+                        n += 1;
                     }
                 }
                 if n > 0 {
@@ -260,36 +328,65 @@ impl PleTable {
     }
 
     #[inline]
-    pub fn prefetch_row(&self, mut r: usize) {
+    pub fn prefetch_row(&self, r: usize) {
         #[cfg(target_arch = "x86_64")]
-        for p in &self.parts {
-            let rows = p.dims[1];
-            if r < rows {
-                let (be, bb) = block(p.ty);
-                let rb = self.dim / be * bb;
-                let ptr = unsafe { p.data.as_ptr().add(r * rb) }.cast::<i8>();
-                unsafe {
-                    std::arch::x86_64::_mm_prefetch(ptr, std::arch::x86_64::_MM_HINT_T0);
-                    if rb > 64 {
-                        std::arch::x86_64::_mm_prefetch(ptr.add(64), std::arch::x86_64::_MM_HINT_T0);
-                    }
+        if let Some((p, local)) = self.locate(r) {
+            let ptr = unsafe { p.data.as_ptr().add(local * p.rb) }.cast::<i8>();
+            unsafe {
+                std::arch::x86_64::_mm_prefetch(ptr, std::arch::x86_64::_MM_HINT_T0);
+                if p.rb > 128 {
+                    std::arch::x86_64::_mm_prefetch(ptr.add(64), std::arch::x86_64::_MM_HINT_T0);
                 }
-                return;
+                if p.rb > 1 {
+                    std::arch::x86_64::_mm_prefetch(ptr.add(p.rb - 1), std::arch::x86_64::_MM_HINT_T0);
+                }
             }
-            r -= rows;
         }
     }
 
-    pub fn row(&self, mut r: usize, out: &mut [f32]) {
-        for p in &self.parts {
-            let rows = p.dims[1];
-            if r < rows {
-                let (be, bb) = block(p.ty);
-                let rb = self.dim / be * bb;
-                return dequant(p.ty, &p.data[r * rb..][..rb], out);
-            }
-            r -= rows;
+    #[inline]
+    pub fn row(&self, r: usize, out: &mut [f32]) {
+        if let Some((p, local)) = self.locate(r) {
+            let off = local * p.rb;
+            return dequant(p.ty, &p.data[off..off + p.rb], out);
         }
         panic!("PLE の行 {r} が表の外");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dequant_iq4nl_simd_matches_scalar_bit_exact() {
+        let mut seed = 0x1357_9bdf_2468_ace0_u64;
+        let mut next_u8 = || -> u8 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as u8
+        };
+        let n_blocks = 64usize;
+        let mut raw = vec![0u8; n_blocks * 18];
+        for bi in 0..n_blocks {
+            // Valid normal/subnormal f16 scales (avoid NaN)
+            let h: u16 = match bi {
+                0 => 0x0000,
+                1 => 0x3c00,
+                2 => 0xbc00,
+                3 => 0x0001,
+                _ => ((next_u8() as u16) | (((next_u8() & 0x7b) as u16) << 8)) & !0x7c00 | (((bi as u16 % 30) + 1) << 10),
+            };
+            raw[bi * 18..bi * 18 + 2].copy_from_slice(&h.to_le_bytes());
+            for j in 0..16 {
+                raw[bi * 18 + 2 + j] = next_u8();
+            }
+        }
+        let mut out_scalar = vec![0.0f32; n_blocks * 32];
+        let mut out_fast = vec![0.0f32; n_blocks * 32];
+        dequant_iq4nl_scalar(&raw, &mut out_scalar);
+        dequant(20, &raw, &mut out_fast);
+        for (i, (&a, &b)) in out_scalar.iter().zip(&out_fast).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "elem {i}: scalar={a} fast={b}");
+        }
     }
 }

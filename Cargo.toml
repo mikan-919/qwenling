@@ -16,3 +16,5 @@ tokenizers = { version = "0.23.2", default-features = false, features = ["fancy-
 
 [profile.release]
 debug = 1
+lto = "thin"
+codegen-units = 1

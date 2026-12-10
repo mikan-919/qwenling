@@ -115,6 +115,7 @@ pub struct Dfly {
 fn safetensors(path: &Path) -> HashMap<String, (Vec<usize>, &'static [u8])> {
     let file = std::fs::File::open(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
     let map: &'static memmap2::Mmap = Box::leak(Box::new(unsafe { memmap2::Mmap::map(&file) }.unwrap()));
+    map.advise(memmap2::Advice::Sequential).ok();
     let n = u64::from_le_bytes(map[..8].try_into().unwrap()) as usize;
     let head: serde_json::Value = serde_json::from_slice(&map[8..8 + n]).unwrap();
     let data = &map[8 + n..];
@@ -156,7 +157,14 @@ impl Gpu {
         } else {
             let mut off = 0usize;
             for &(_, d) in parts {
-                buf[off..off + d.len()].copy_from_slice(d);
+                if d.len() >= (2 << 20) {
+                    let dst_addr = buf.as_mut_ptr() as usize + off;
+                    d.par_chunks(1 << 20).enumerate().for_each(|(ci, ch)| unsafe {
+                        std::ptr::copy_nonoverlapping(ch.as_ptr(), (dst_addr + ci * (1 << 20)) as *mut u8, ch.len());
+                    });
+                } else {
+                    buf[off..off + d.len()].copy_from_slice(d);
+                }
                 off += d.len();
             }
         }
@@ -174,27 +182,26 @@ impl Gpu {
         }
     }
 
-    /// [rows, 4096] の BF16 行列群を、前半 2048 列 (h 側) と後半 2048 列 (e 側) の 2 枚の行列に分割して非同期で載せる
+    /// [rows, 4096] の BF16 行列群を、前半 2048 列 (h 側) と後半 2048 列 (e 側) の 2 枚の行列に並列分割して非同期で載せる
     fn upload_dmat_split_cols_async(&self, up: &mut super::Up, tmp_gpu: P, parts: &[(&[usize], &[u8])], use_q4: bool) -> (DMat, DMat) {
-        let rows: usize = parts
-            .iter()
-            .map(|(s, _)| {
-                assert_eq!(s[1], 2 * D);
-                s[0]
-            })
-            .sum();
+        let mut row_ptrs: Vec<usize> = Vec::with_capacity(CALL_ROWS);
         let half_b = D * 2;
         let full_b = 2 * half_b;
+        for &(s, d) in parts {
+            assert_eq!(s[1], 2 * D);
+            let base = d.as_ptr() as usize;
+            for r in 0..s[0] {
+                row_ptrs.push(base + r * full_b);
+            }
+        }
+        let rows = row_ptrs.len();
         let half_total = rows * half_b;
 
         let (slot_h, buf_h) = up.acquire_slot();
-        let mut r_idx = 0usize;
-        for &(s, d) in parts {
-            for r in 0..s[0] {
-                buf_h[r_idx * half_b..][..half_b].copy_from_slice(&d[r * full_b..][..half_b]);
-                r_idx += 1;
-            }
-        }
+        let dst_h = buf_h.as_mut_ptr() as usize;
+        row_ptrs.par_iter().enumerate().for_each(|(r_idx, &src_addr)| unsafe {
+            std::ptr::copy_nonoverlapping(src_addr as *const u8, (dst_h + r_idx * half_b) as *mut u8, half_b);
+        });
         up.submit_slot(slot_h, tmp_gpu, half_total);
         let mh = if use_q4 {
             let wh = up.alloc(rows * (D / 2));
@@ -209,13 +216,10 @@ impl Gpu {
         };
 
         let (slot_e, buf_e) = up.acquire_slot();
-        let mut r_idx = 0usize;
-        for &(s, d) in parts {
-            for r in 0..s[0] {
-                buf_e[r_idx * half_b..][..half_b].copy_from_slice(&d[r * full_b + half_b..][..half_b]);
-                r_idx += 1;
-            }
-        }
+        let dst_e = buf_e.as_mut_ptr() as usize;
+        row_ptrs.par_iter().enumerate().for_each(|(r_idx, &src_addr)| unsafe {
+            std::ptr::copy_nonoverlapping((src_addr + half_b) as *const u8, (dst_e + r_idx * half_b) as *mut u8, half_b);
+        });
         up.submit_slot(slot_e, tmp_gpu, half_total);
         let me = if use_q4 {
             let we = up.alloc(rows * (D / 2));
@@ -257,12 +261,141 @@ impl Gpu {
         // 既定は FP8 (草稿採択長 τ=3.28 維持・最高スループット。QWENLING_DFLY_Q4=1 で Q4_32 -140 MB モードへ切替可)
         let use_q4 = std::env::var_os("QWENLING_DFLY_Q4").is_some();
         const MAX_TMP: usize = 12288 * D * 2; // 50.3 MB (gu が最大)
-        let mut up = super::Up::new(self.stream.clone(), MAX_TMP);
+        // Gpu::new で確保済みの 56 MiB x 2 ピン留めステージングをそのまま再利用し、2 回目の cuMemHostAlloc を回避!
+        let mut up = self.up_stage.take().unwrap_or_else(|| super::Up::new(self.stream.clone(), super::UP_STAGE_CAP));
+        up.total = 0;
         let tmp_gpu = unsafe { result::malloc_sync(MAX_TMP) }.expect("DFly2 変換用一時 VRAM を確保できない");
         let get = |name: &str| -> (&[usize], &[u8]) {
             let (s, d) = &t[name];
             (s.as_slice(), *d)
         };
+        let a = "hidden_correction.attention.";
+        let lm_mode = match std::env::var("QWENLING_DFLY_LM").ok().as_deref() {
+            Some("dyn") => LmMode::Q1Dyn,
+            Some("1") => LmMode::Q1,
+            Some("2") => LmMode::Q2,
+            Some("exact") => LmMode::Exact,
+            _ if std::env::var_os("QWENLING_DFLY_EXACT_LM").is_some() => LmMode::Exact,
+            _ => LmMode::Q1, // 既定: フル 2048 次元 1-bit + マルチブロック全 288 候補 S8_K 厳密再採点 (τ=3.28 維持!)
+        };
+        let lm_dyn_k =
+            std::env::var("QWENLING_DFLY_LM_K").ok().and_then(|s| s.parse::<usize>().ok()).map(|k| k.next_multiple_of(32).clamp(128, D)).unwrap_or(640);
+
+        // DFly2 重みアリーナ & ゼロ初期化スクラッチアリーナの総サイズを事前集計 (1-2 回の cuMemAlloc へ集約!)
+        let mut w_sz = super::ArenaSizer::new();
+        let add_dmat = |sz: &mut super::ArenaSizer, rows: usize, cols: usize| {
+            if use_q4 {
+                sz.add(rows * (cols / 2));
+                sz.add(rows * (cols / 32) * 2);
+            } else {
+                sz.add(rows * cols);
+                sz.add(rows * 4);
+            }
+        };
+        let add_vec = |sz: &mut super::ArenaSizer, name: &str| {
+            sz.add(t[name].1.len() * 2); // BF16 -> f32
+        };
+        for i in 0..4 {
+            let p = format!("layers.{i}.");
+            add_vec(&mut w_sz, &format!("{p}input_layernorm.weight"));
+            add_vec(&mut w_sz, &format!("{p}self_attn.q_norm.weight"));
+            add_vec(&mut w_sz, &format!("{p}self_attn.k_norm.weight"));
+            add_vec(&mut w_sz, &format!("{p}post_attention_layernorm.weight"));
+            let qkv_r = t[&format!("{p}self_attn.q_proj.weight")].0[0]
+                + t[&format!("{p}self_attn.k_proj.weight")].0[0]
+                + t[&format!("{p}self_attn.v_proj.weight")].0[0];
+            add_dmat(&mut w_sz, qkv_r, D);
+            let o_s = &t[&format!("{p}self_attn.o_proj.weight")].0;
+            add_dmat(&mut w_sz, o_s[0], o_s[1]);
+            let gu_r = t[&format!("{p}mlp.gate_proj.weight")].0[0] + t[&format!("{p}mlp.up_proj.weight")].0[0];
+            add_dmat(&mut w_sz, gu_r, D);
+            let dn_s = &t[&format!("{p}mlp.down_proj.weight")].0;
+            add_dmat(&mut w_sz, dn_s[0], dn_s[1]);
+        }
+        match lm_mode {
+            LmMode::Q1Dyn => {
+                w_sz.add(D * NG32_PAD * 4);
+                w_sz.add(VOCAB * 4);
+            }
+            LmMode::Q1 if self.lm_mode == super::TargetLmMode::Q1 => {}
+            LmMode::Q2 if self.lm_mode == super::TargetLmMode::Q2 => {}
+            LmMode::Q1 => {
+                w_sz.add(VOCAB * (D / 32) * 4);
+                w_sz.add(VOCAB * 4);
+            }
+            LmMode::Q2 => {
+                w_sz.add(VOCAB * (D / 16) * 4);
+                w_sz.add(VOCAB * 4);
+            }
+            LmMode::Exact => {}
+        }
+        let eh_s = &t["mtp_fusion.eh_proj.weight"].0;
+        add_dmat(&mut w_sz, eh_s[0], eh_s[1]);
+        add_dmat(&mut w_sz, CALL_ROWS, D); // c_all_h
+        add_dmat(&mut w_sz, CALL_ROWS, D); // c_all_e
+        let cd_s = &t["hidden_correction.down_proj.weight"].0;
+        add_dmat(&mut w_sz, cd_s[0], cd_s[1]); // c_down
+        let co_s = &t[&format!("{a}o_proj.weight")].0;
+        add_dmat(&mut w_sz, co_s[0], co_s[1]); // c_o
+        for name in [
+            "mask_embedding",
+            "mtp_fusion.gate",
+            "mtp_fusion.enorm.weight",
+            "mtp_fusion.hnorm.weight",
+            "norm.weight",
+            "hidden_correction.hidden_norm.weight",
+            "hidden_correction.embed_norm.weight",
+            &format!("{a}q_norm.weight"),
+            &format!("{a}k_blk_norm.weight"),
+            &format!("{a}block_sink"),
+            &format!("{a}block_rel_bias"),
+            &format!("{a}block_gate_bias"),
+        ] {
+            add_vec(&mut w_sz, name);
+        }
+
+        let mut sc_sz = super::ArenaSizer::new();
+        for &n4 in &[
+            NB,
+            D,
+            2 * D,
+            D,
+            NB * D,
+            NB * D,
+            NB * 9216,
+            NB * 4096,
+            NB * 4096,
+            NB * FF,
+            NB * D,
+            D,
+            NB * CALL_ROWS,
+            CALL_ROWS,
+            CALL_ROWS,
+            2048,
+            D,
+            4096,
+            NB * 512,
+            NB * 512,
+            4096,
+            D,
+            D,
+            D,
+            D / 4,
+            1,
+            LM_CANDS_SAMPLE,
+            LM_CANDS_SAMPLE,
+            LM_CANDS_SAMPLE,
+            LM_CANDS_SAMPLE,
+        ] {
+            sc_sz.add_f4(n4);
+        }
+        sc_sz.add(D * 2); // lm_sel_dim
+        sc_sz.add(8); // best
+
+        up.set_arena(super::VramArena::new(w_sz.total()));
+        let mut sc = super::VramArena::new_zeroed(sc_sz.total(), &self.stream);
+        up.total += sc.cap;
+
         let vecs = |up: &mut super::Up, name: &str| {
             let v: Vec<f32> = t[name].1.as_chunks::<2>().0.iter().map(|c| f32::from_bits((u16::from_le_bytes(*c) as u32) << 16)).collect();
             up.f32s(&v)
@@ -298,17 +431,6 @@ impl Gpu {
                 }
             })
             .collect();
-        let a = "hidden_correction.attention.";
-        let lm_mode = match std::env::var("QWENLING_DFLY_LM").ok().as_deref() {
-            Some("dyn") => LmMode::Q1Dyn,
-            Some("1") => LmMode::Q1,
-            Some("2") => LmMode::Q2,
-            Some("exact") => LmMode::Exact,
-            _ if std::env::var_os("QWENLING_DFLY_EXACT_LM").is_some() => LmMode::Exact,
-            _ => LmMode::Q1, // 既定: フル 2048 次元 1-bit + マルチブロック全 288 候補 S8_K 厳密再採点 (τ=3.28 維持!)
-        };
-        let lm_dyn_k =
-            std::env::var("QWENLING_DFLY_LM_K").ok().and_then(|s| s.parse::<usize>().ok()).map(|k| k.next_multiple_of(32).clamp(128, D)).unwrap_or(640);
         let (lm_q, lm_sc) = match lm_mode {
             LmMode::Q1Dyn => {
                 let q1_t = up.alloc(D * NG32_PAD * 4);
@@ -332,6 +454,8 @@ impl Gpu {
             }
             LmMode::Exact => (0, 0),
         };
+        let eh = self.upload_dmat_async(&mut up, tmp_gpu, &[get("mtp_fusion.eh_proj.weight")], false, use_q4);
+        // L2 常駐補正ループの 3 行列 (c_all_e + c_down + c_o) を連続 VRAM に隣接配置する!
         let (c_all_h, c_all_e) = self.upload_dmat_split_cols_async(
             &mut up,
             tmp_gpu,
@@ -345,21 +469,24 @@ impl Gpu {
             ],
             use_q4,
         );
+        let c_down = self.upload_dmat_async(&mut up, tmp_gpu, &[get("hidden_correction.down_proj.weight")], false, use_q4);
+        let c_o = self.upload_dmat_async(&mut up, tmp_gpu, &[get(&format!("{a}o_proj.weight"))], false, use_q4);
+        // 小ベクトル群はすべて隣接するため 1 回のピン留めバッチ DMA へ自動結合される
         let d = Dfly {
             mask: vecs(&mut up, "mask_embedding"),
             fus_gate: vecs(&mut up, "mtp_fusion.gate"),
             enorm: vecs(&mut up, "mtp_fusion.enorm.weight"),
             hnorm: vecs(&mut up, "mtp_fusion.hnorm.weight"),
-            eh: self.upload_dmat_async(&mut up, tmp_gpu, &[get("mtp_fusion.eh_proj.weight")], false, use_q4),
+            eh,
             layers,
             norm: vecs(&mut up, "norm.weight"),
             c_hnorm: vecs(&mut up, "hidden_correction.hidden_norm.weight"),
             c_enorm: vecs(&mut up, "hidden_correction.embed_norm.weight"),
             c_all_h,
             c_all_e,
-            c_down: self.upload_dmat_async(&mut up, tmp_gpu, &[get("hidden_correction.down_proj.weight")], false, use_q4),
+            c_down,
             c_qnorm: vecs(&mut up, &format!("{a}q_norm.weight")),
-            c_o: self.upload_dmat_async(&mut up, tmp_gpu, &[get(&format!("{a}o_proj.weight"))], false, use_q4),
+            c_o,
             c_kbnorm: vecs(&mut up, &format!("{a}k_blk_norm.weight")),
             c_sink: vecs(&mut up, &format!("{a}block_sink")),
             c_relb: vecs(&mut up, &format!("{a}block_rel_bias")),
@@ -368,43 +495,44 @@ impl Gpu {
             lm_dyn_k,
             lm_q,
             lm_sc,
-            drafts: up.f4(NB),
-            e0: up.f4(D),
-            cat: up.f4(2 * D),
-            fo: up.f4(D),
-            x: up.f4(NB * D),
-            hn: up.f4(NB * D),
-            qkv_out: up.f4(NB * 9216),
-            qs: up.f4(NB * 4096),
-            ao: up.f4(NB * 4096),
-            act6: up.f4(NB * FF),
-            hf: up.f4(NB * D),
-            ep: up.f4(D),
-            call_h: up.f4(NB * CALL_ROWS),
-            call_e0: up.f4(CALL_ROWS),
-            call_out: up.f4(CALL_ROWS),
-            cg: up.f4(2048),
-            cd: up.f4(D),
-            cq: up.f4(4096),
-            kbc: up.f4(NB * 512),
-            vbc: up.f4(NB * 512),
-            co: up.f4(4096),
-            ca: up.f4(D),
-            h1: up.f4(D),
-            h1_rot: up.f4(D),
-            lm_sel_dim: up.alloc(D * 2),
-            lm_xq: up.f4(D / 4),
-            lm_qsum: up.f4(1),
-            cand_v: up.f4(LM_CANDS_SAMPLE),
-            cand_i: up.f4(LM_CANDS_SAMPLE),
-            cand_v_exact: up.f4(LM_CANDS_SAMPLE),
-            cand_i_exact: up.f4(LM_CANDS_SAMPLE),
-            best: up.zeros(8),
+            drafts: sc.f4(NB),
+            e0: sc.f4(D),
+            cat: sc.f4(2 * D),
+            fo: sc.f4(D),
+            x: sc.f4(NB * D),
+            hn: sc.f4(NB * D),
+            qkv_out: sc.f4(NB * 9216),
+            qs: sc.f4(NB * 4096),
+            ao: sc.f4(NB * 4096),
+            act6: sc.f4(NB * FF),
+            hf: sc.f4(NB * D),
+            ep: sc.f4(D),
+            call_h: sc.f4(NB * CALL_ROWS),
+            call_e0: sc.f4(CALL_ROWS),
+            call_out: sc.f4(CALL_ROWS),
+            cg: sc.f4(2048),
+            cd: sc.f4(D),
+            cq: sc.f4(4096),
+            kbc: sc.f4(NB * 512),
+            vbc: sc.f4(NB * 512),
+            co: sc.f4(4096),
+            ca: sc.f4(D),
+            h1: sc.f4(D),
+            h1_rot: sc.f4(D),
+            lm_sel_dim: sc.alloc(D * 2),
+            lm_xq: sc.f4(D / 4),
+            lm_qsum: sc.f4(1),
+            cand_v: sc.f4(LM_CANDS_SAMPLE),
+            cand_i: sc.f4(LM_CANDS_SAMPLE),
+            cand_v_exact: sc.f4(LM_CANDS_SAMPLE),
+            cand_i_exact: sc.f4(LM_CANDS_SAMPLE),
+            best: sc.alloc(8),
             draft_only_graph: None,
             commit_draft_graph: None,
             draft_only_sample_graph: None,
             commit_draft_sample_graph: None,
         };
+        up.clear_arena();
         self.stream.synchronize().unwrap();
         unsafe { result::free_sync(tmp_gpu) }.unwrap();
         self.vram += up.total;

@@ -236,7 +236,18 @@ impl Default for State {
 pub struct PleHash {
     mult: [u64; NGRAM],
     vocab: [u64; PLE_HEADS],
+    recip: [u64; PLE_HEADS],
     offset: [u64; PLE_HEADS],
+}
+
+#[inline(always)]
+fn fast_mod_u64(x: u64, d: u64, recip: u64) -> u64 {
+    let q = ((x as u128 * recip as u128) >> 64) as u64;
+    let mut r = x.wrapping_sub(q.wrapping_mul(d));
+    if r >= d {
+        r -= d;
+    }
+    r
 }
 
 impl PleHash {
@@ -253,7 +264,7 @@ impl PleHash {
         let half = (((1u64 << 63) - 1) / VOCAB as u64 / 2).max(1);
         let base = seed + 10007 * ple_index;
         let mult = std::array::from_fn(|i| 2 * (splitmix(base.wrapping_add(0x9E3779B97F4A7C15u64.wrapping_mul(i as u64 + 1))) % half) + 1);
-        let (mut vocab, mut offset, mut total, mut p) = ([0; PLE_HEADS], [0; PLE_HEADS], 0, vocab_base - 1);
+        let (mut vocab, mut recip, mut offset, mut total, mut p) = ([0; PLE_HEADS], [0; PLE_HEADS], [0; PLE_HEADS], 0, vocab_base - 1);
         for h in 0..PLE_HEADS {
             // 頭 h の大きさは base-1 の後の (ple_index*16 + h + 1) 番目の素数。ple_index は 0 なので順に次の素数を取ればよい
             assert_eq!(ple_index, 0);
@@ -262,13 +273,15 @@ impl PleHash {
                 p += 1;
             }
             vocab[h] = p;
+            recip[h] = ((1u128 << 64) / p as u128) as u64;
             offset[h] = total;
             total += p;
         }
-        Self { mult, vocab, offset }
+        Self { mult, vocab, recip, offset }
     }
 
     /// 現在のトークン tok と直前の ctx (古い順) から、16 個の表の行番号を求める。EOS を挟んだ文脈は EOS に置き換える
+    #[inline]
     pub fn rows(&self, ctx: &[u32; NGRAM - 1], tok: u32) -> [u64; PLE_HEADS] {
         let hist = [ctx[0], ctx[1], tok];
         let p = NGRAM - 1;
@@ -281,7 +294,7 @@ impl PleHash {
             }
             for hh in 0..8 {
                 let head = (g - 2) * 8 + hh;
-                out[head] = mixed % self.vocab[head] + self.offset[head];
+                out[head] = fast_mod_u64(mixed, self.vocab[head], self.recip[head]) + self.offset[head];
             }
         }
         out
@@ -485,7 +498,10 @@ impl Weights {
                 let row = &s[i * GDIM..][..GDIM];
                 mem.iter_mut().zip(row).for_each(|(m, r)| *m += r * k[i]);
             }
-            let delta: Vec<f32> = (0..GDIM).map(|j| (v[j] - mem[j]) * beta).collect();
+            let mut delta = [0f32; GDIM];
+            for j in 0..GDIM {
+                delta[j] = (v[j] - mem[j]) * beta;
+            }
             for i in 0..GDIM {
                 let row = &mut s[i * GDIM..][..GDIM];
                 row.iter_mut().zip(&delta).for_each(|(r, d)| *r += k[i] * d);
@@ -705,5 +721,43 @@ mod tests {
         assert!(sel.contains(&5));
         assert_eq!(sel[0], 1);
         assert_eq!(sel[IX_TOPK - 1], 512);
+    }
+
+    #[test]
+    fn ple_hash_fastmod_matches_exact_modulo() {
+        let h = PleHash::new(10_000_000, 1234, 0);
+        // Check edge values (0, 1, d-1, d, d+1, u64::MAX, near-multiples) across all 16 prime vocab sizes
+        for head in 0..PLE_HEADS {
+            let d = h.vocab[head];
+            let r = h.recip[head];
+            for &x in &[0u64, 1, d - 1, d, d + 1, 2 * d - 1, 2 * d, u64::MAX - d, u64::MAX - 1, u64::MAX] {
+                assert_eq!(fast_mod_u64(x, d, r), x % d, "head={head} d={d} x={x}");
+            }
+            let mut s = 0x1234_5678_9abc_def0_u64 ^ (head as u64);
+            for _ in 0..10_000 {
+                s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                assert_eq!(fast_mod_u64(s, d, r), s % d);
+            }
+        }
+        // Check PleHash::rows end-to-end against naive modulo
+        let mut ctx = [EOS, 42u32];
+        for tok in [0u32, 1, 999, EOS, 123456, 248319] {
+            let got = h.rows(&ctx, tok);
+            let hist = [ctx[0], ctx[1], tok];
+            let sh: [u64; NGRAM] = std::array::from_fn(|s| if (2 - s..2).any(|q| hist[q] == EOS) { EOS as u64 } else { hist[2 - s] as u64 });
+            let mut exp = [0u64; PLE_HEADS];
+            for g in 2..=NGRAM {
+                let mut mixed = sh[0].wrapping_mul(h.mult[0]);
+                for (&sv, &mv) in sh[1..g].iter().zip(&h.mult[1..g]) {
+                    mixed ^= sv.wrapping_mul(mv);
+                }
+                for hh in 0..8 {
+                    let head = (g - 2) * 8 + hh;
+                    exp[head] = mixed % h.vocab[head] + h.offset[head];
+                }
+            }
+            assert_eq!(got, exp);
+            ctx = [ctx[1], tok];
+        }
     }
 }

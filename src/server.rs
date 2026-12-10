@@ -9,11 +9,13 @@
 //! 連続ターンでプロンプト先頭が直前の KV/GDN 状態と一致する場合は自動的に増分 Prefill のみ実行し、
 //! 再計算を省く (不一致時のみ Gpu::reset() で即時リセット)。
 
+use crate::gpu::StateCheckpoint;
 use crate::sampling::{Rng, SampleConfig};
-use crate::{Engine, GenOpts, valid_effort};
+use crate::{Engine, GenOpts, IncrementalDecoder, valid_effort};
 use serde_json::{Value, json};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -22,6 +24,12 @@ const DEFAULT_MODEL_ID: &str = "qwen4-35b-a3b";
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
+/// ホスト RAM 上に保持する最大プレフィックス・チェックポイント数 (最大 3 x 63.1 MiB = 189 MiB、VRAM 0 B)
+const MAX_CHECKPOINTS: usize = 3;
+/// プロンプト末尾チェックポイントを作成する最小トークン数
+const MIN_PROMPT_CKPT_TOKS: usize = 64;
+/// 共有システムプロンプト境界で先行チェックポイントを作成する最小トークン数
+const MIN_SYS_CKPT_TOKS: usize = 512;
 
 struct HttpRequest {
     method: String,
@@ -37,14 +45,14 @@ enum ParseHttpErr {
 }
 
 fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, ParseHttpErr> {
-    let mut reader = BufReader::new(stream.try_clone().map_err(|_| ParseHttpErr::Closed)?);
-    let mut req_line = String::new();
-    let n = reader.read_line(&mut req_line).map_err(|_| ParseHttpErr::Closed)?;
+    let mut reader = BufReader::new(&mut *stream);
+    let mut line = String::with_capacity(256);
+    let n = reader.read_line(&mut line).map_err(|_| ParseHttpErr::Closed)?;
     if n == 0 {
         return Err(ParseHttpErr::Closed);
     }
     let mut header_bytes = n;
-    let mut parts = req_line.trim_end_matches(['\r', '\n']).split_whitespace();
+    let mut parts = line.trim_end_matches(['\r', '\n']).split_whitespace();
     let method = parts.next().ok_or(ParseHttpErr::BadRequest("空のリクエスト行"))?.to_ascii_uppercase();
     let raw_target = parts.next().ok_or(ParseHttpErr::BadRequest("パスがありません"))?;
     let path = raw_target.split('?').next().unwrap_or(raw_target).to_string();
@@ -54,7 +62,7 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, ParseHttpErr
     let mut expect_continue = false;
 
     loop {
-        let mut line = String::new();
+        line.clear();
         let m = reader.read_line(&mut line).map_err(|_| ParseHttpErr::Closed)?;
         if m == 0 {
             return Err(ParseHttpErr::BadRequest("ヘッダが途中で切れました"));
@@ -85,8 +93,8 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, ParseHttpErr
     }
 
     if expect_continue {
-        let _ = stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
-        let _ = stream.flush();
+        let _ = reader.get_mut().write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
+        let _ = reader.get_mut().flush();
     }
 
     let body = if chunked {
@@ -200,14 +208,20 @@ fn start_sse(stream: &mut TcpStream) -> io::Result<()> {
     stream.flush()
 }
 
-fn write_http_chunk(stream: &mut TcpStream, data: &[u8]) -> io::Result<()> {
-    write!(stream, "{:x}\r\n", data.len())?;
-    stream.write_all(data)?;
-    stream.write_all(b"\r\n")?;
-    stream.flush()
+fn write_http_chunk_into(buf: &mut Vec<u8>, stream: &mut impl Write, data: &[u8]) -> io::Result<()> {
+    buf.clear();
+    let _ = write!(buf, "{:x}\r\n", data.len());
+    buf.extend_from_slice(data);
+    buf.extend_from_slice(b"\r\n");
+    stream.write_all(buf)
 }
 
-fn send_sse_json(stream: &mut TcpStream, payload: &Value) -> io::Result<()> {
+fn write_http_chunk(stream: &mut impl Write, data: &[u8]) -> io::Result<()> {
+    let mut buf = Vec::with_capacity(data.len() + 16);
+    write_http_chunk_into(&mut buf, stream, data)
+}
+
+fn send_sse_json(stream: &mut impl Write, payload: &Value) -> io::Result<()> {
     let mut frame = Vec::with_capacity(256);
     frame.extend_from_slice(b"data: ");
     serde_json::to_writer(&mut frame, payload).map_err(io::Error::other)?;
@@ -215,9 +229,50 @@ fn send_sse_json(stream: &mut TcpStream, payload: &Value) -> io::Result<()> {
     write_http_chunk(stream, &frame)
 }
 
-fn finish_sse(stream: &mut TcpStream) -> io::Result<()> {
-    write_http_chunk(stream, b"data: [DONE]\n\n")?;
-    stream.write_all(b"0\r\n\r\n")?;
+/// トークンごとの `serde_json::Value` 構築と 3 回分割 `write` を排除するゼロアロケーション単一 write SSE ライタ。
+struct SseDeltaWriter {
+    prefix_content: String,
+    prefix_reasoning: String,
+    suffix: &'static [u8],
+    payload_buf: Vec<u8>,
+    chunk_buf: Vec<u8>,
+}
+
+impl SseDeltaWriter {
+    fn new(kind: EndpointKind, req_id: &str, created: u64, model_id: &str) -> Self {
+        let id_j = serde_json::to_string(req_id).unwrap();
+        let model_j = serde_json::to_string(model_id).unwrap();
+        let (prefix_content, prefix_reasoning, suffix): (String, String, &'static [u8]) = match kind {
+            EndpointKind::Chat => (
+                format!(
+                    "data: {{\"id\":{id_j},\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":{model_j},\"choices\":[{{\"index\":0,\"delta\":{{\"content\":"
+                ),
+                format!(
+                    "data: {{\"id\":{id_j},\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":{model_j},\"choices\":[{{\"index\":0,\"delta\":{{\"reasoning_content\":"
+                ),
+                b"},\"finish_reason\":null}]}\n\n",
+            ),
+            EndpointKind::Completion => (
+                format!("data: {{\"id\":{id_j},\"object\":\"text_completion\",\"created\":{created},\"model\":{model_j},\"choices\":[{{\"index\":0,\"text\":"),
+                String::new(),
+                b",\"finish_reason\":null}]}\n\n",
+            ),
+        };
+        Self { prefix_content, prefix_reasoning, suffix, payload_buf: Vec::with_capacity(384), chunk_buf: Vec::with_capacity(416) }
+    }
+
+    fn write_delta(&mut self, stream: &mut impl Write, is_reasoning: bool, piece: &str) -> io::Result<()> {
+        let prefix = if is_reasoning { &self.prefix_reasoning } else { &self.prefix_content };
+        self.payload_buf.clear();
+        self.payload_buf.extend_from_slice(prefix.as_bytes());
+        serde_json::to_writer(&mut self.payload_buf, piece).map_err(io::Error::other)?;
+        self.payload_buf.extend_from_slice(self.suffix);
+        write_http_chunk_into(&mut self.chunk_buf, stream, &self.payload_buf)
+    }
+}
+
+fn finish_sse(stream: &mut impl Write) -> io::Result<()> {
+    stream.write_all(b"e\r\ndata: [DONE]\n\n\r\n0\r\n\r\n")?;
     stream.flush()
 }
 
@@ -338,22 +393,30 @@ fn extract_text_content(val: Option<&Value>) -> Result<String, String> {
 }
 
 /// OpenAI messages 配列を Qwen4 のチャットテンプレート (chat_template.jinja 準拠) に変換する。
-fn render_chat_messages(messages: &[Value], effort: &str) -> Result<String, String> {
+/// 戻り値は `(レンダリング済み全文, 先頭 system/developer ブロック終端のバイト位置)`。
+fn render_chat_messages_with_sys_end(messages: &[Value], effort: &str) -> Result<(String, usize), String> {
     if messages.is_empty() {
         return Err("messages は 1 件以上必要です".into());
     }
     let mut s = format!("<|im_start|>system\nReasoning effort is set to {effort}.<|im_end|>\n");
+    let mut sys_end = s.len();
+    let mut in_leading_sys = true;
     for msg in messages {
         let role = msg.get("role").and_then(Value::as_str).ok_or_else(|| "各 message に role が必要です".to_string())?;
         let content = extract_text_content(msg.get("content"))?;
         match role {
             "system" | "developer" => {
                 s.push_str(&format!("<|im_start|>system\n{content}<|im_end|>\n"));
+                if in_leading_sys {
+                    sys_end = s.len();
+                }
             }
             "user" => {
+                in_leading_sys = false;
                 s.push_str(&format!("<|im_start|>user\n{content}<|im_end|>\n"));
             }
             "assistant" => {
+                in_leading_sys = false;
                 let mut reasoning = extract_text_content(msg.get("reasoning_content").or_else(|| msg.get("reasoning")))?;
                 let mut body = content;
                 if reasoning.is_empty()
@@ -366,6 +429,7 @@ fn render_chat_messages(messages: &[Value], effort: &str) -> Result<String, Stri
                 s.push_str(&format!("<|im_start|>assistant\n<think>{reasoning}</think>{body}<|im_end|>\n"));
             }
             "tool" => {
+                in_leading_sys = false;
                 s.push_str(&format!("<|im_start|>tool\n{content}\n<|im_end|>\n"));
             }
             other => return Err(format!("未対応の role: {other}")),
@@ -373,7 +437,12 @@ fn render_chat_messages(messages: &[Value], effort: &str) -> Result<String, Stri
     }
     let think_end = if effort == "off" { "</think>" } else { "" };
     s.push_str(&format!("<|im_start|>assistant\n<think>{think_end}"));
-    Ok(s)
+    Ok((s, sys_end))
+}
+
+#[cfg(test)]
+fn render_chat_messages(messages: &[Value], effort: &str) -> Result<String, String> {
+    render_chat_messages_with_sys_end(messages, effort).map(|(s, _)| s)
 }
 
 #[derive(Clone, Copy)]
@@ -386,6 +455,7 @@ struct InferenceRequest {
     kind: EndpointKind,
     model_id: String,
     prompt_text: String,
+    sys_prefix_bytes: usize,
     effort: String,
     max_tokens: usize,
     sample: SampleConfig,
@@ -396,6 +466,8 @@ struct InferenceRequest {
 
 struct Job {
     req: InferenceRequest,
+    prompt_ids: Vec<u32>,
+    sys_prefix_len: usize,
     stream: TcpStream,
 }
 
@@ -409,8 +481,8 @@ fn parse_chat_request(body: &[u8], default_effort: &str, default_max: usize, max
     let stream = v.get("stream").and_then(Value::as_bool).unwrap_or(false);
     let include_usage = v.get("stream_options").and_then(|o| o.get("include_usage")).and_then(Value::as_bool).unwrap_or(false);
     let stop_seqs = extract_stop_seqs(&v)?;
-    let prompt_text = render_chat_messages(messages, &effort)?;
-    Ok(InferenceRequest { kind: EndpointKind::Chat, model_id, prompt_text, effort, max_tokens, sample, stream, include_usage, stop_seqs })
+    let (prompt_text, sys_prefix_bytes) = render_chat_messages_with_sys_end(messages, &effort)?;
+    Ok(InferenceRequest { kind: EndpointKind::Chat, model_id, prompt_text, sys_prefix_bytes, effort, max_tokens, sample, stream, include_usage, stop_seqs })
 }
 
 fn parse_completion_request(body: &[u8], default_max: usize, max_ctx: usize, default_sample: SampleConfig) -> Result<InferenceRequest, String> {
@@ -429,7 +501,38 @@ fn parse_completion_request(body: &[u8], default_max: usize, max_ctx: usize, def
     let stream = v.get("stream").and_then(Value::as_bool).unwrap_or(false);
     let include_usage = v.get("stream_options").and_then(|o| o.get("include_usage")).and_then(Value::as_bool).unwrap_or(false);
     let stop_seqs = extract_stop_seqs(&v)?;
-    Ok(InferenceRequest { kind: EndpointKind::Completion, model_id, prompt_text, effort: "off".into(), max_tokens, sample, stream, include_usage, stop_seqs })
+    Ok(InferenceRequest {
+        kind: EndpointKind::Completion,
+        model_id,
+        prompt_text,
+        sys_prefix_bytes: 0,
+        effort: "off".into(),
+        max_tokens,
+        sample,
+        stream,
+        include_usage,
+        stop_seqs,
+    })
+}
+
+/// HTTP ワーカースレッド上でトークナイズ + 長さ検証 + system プレフィックス境界解決を行う (GPU スレッドをブロックしない!)
+fn tokenize_job(tok: &tokenizers::Tokenizer, req: InferenceRequest, max_ctx: usize, stream: TcpStream) -> Result<Job, (TcpStream, String)> {
+    let prompt_ids = tok.encode(req.prompt_text.as_str(), false).unwrap().get_ids().to_vec();
+    if prompt_ids.is_empty() {
+        return Err((stream, "プロンプトが空です".into()));
+    }
+    if prompt_ids.len() > max_ctx {
+        return Err((stream, format!("プロンプト長 ({}) が最大コンテキスト長 ({max_ctx}) を超えています", prompt_ids.len())));
+    }
+    // 先頭 system ブロックが十分長い場合のみ厳密なトークン境界を確認
+    let sys_prefix_len = if req.sys_prefix_bytes >= MIN_SYS_CKPT_TOKS * 2 && req.sys_prefix_bytes < req.prompt_text.len() {
+        let sys_ids = tok.encode(&req.prompt_text[..req.sys_prefix_bytes], false).unwrap();
+        let s = sys_ids.get_ids();
+        if s.len() >= MIN_SYS_CKPT_TOKS && prompt_ids.len() > s.len() && prompt_ids.starts_with(s) { s.len() } else { 0 }
+    } else {
+        0
+    };
+    Ok(Job { req, prompt_ids, sys_prefix_len, stream })
 }
 
 /// 文字列 s の末尾にある needle の最長接頭辞長 (bytes) を返す (分割された `</think>` の検出用)。
@@ -453,11 +556,8 @@ fn floor_char_boundary(s: &str, mut idx: usize) -> usize {
     idx
 }
 
-/// 生成トークン列を UTF-8 境界・`</think>` 分離・カスタム stop 文字列を守りながら処理する。
-struct TokenEmitter<'a, F> {
-    tok: &'a tokenizers::Tokenizer,
-    ids: Vec<u32>,
-    decoded_len: usize,
+struct EmitterState<'a> {
+    dec: IncrementalDecoder<'a>,
     in_think: bool,
     think_buf: String,
     think_sent: usize,
@@ -467,6 +567,11 @@ struct TokenEmitter<'a, F> {
     max_stop_len: usize,
     stopped_by_seq: bool,
     aborted: bool,
+}
+
+/// 生成トークン列を O(1) 増分デコード・UTF-8 境界・`</think>` 分離・カスタム stop 文字列を守りながらゼロコピー送出する。
+struct TokenEmitter<'a, F> {
+    st: EmitterState<'a>,
     on_delta: F,
 }
 
@@ -474,63 +579,59 @@ impl<'a, F: FnMut(bool, &str) -> bool> TokenEmitter<'a, F> {
     fn new(tok: &'a tokenizers::Tokenizer, in_think: bool, stop_seqs: &'a [String], on_delta: F) -> Self {
         let max_stop_len = stop_seqs.iter().map(String::len).max().unwrap_or(0);
         Self {
-            tok,
-            ids: Vec::new(),
-            decoded_len: 0,
-            in_think,
-            think_buf: String::new(),
-            think_sent: 0,
-            content_buf: String::new(),
-            content_sent: 0,
-            stop_seqs,
-            max_stop_len,
-            stopped_by_seq: false,
-            aborted: false,
+            st: EmitterState {
+                dec: IncrementalDecoder::new(tok),
+                in_think,
+                think_buf: String::new(),
+                think_sent: 0,
+                content_buf: String::new(),
+                content_sent: 0,
+                stop_seqs,
+                max_stop_len,
+                stopped_by_seq: false,
+                aborted: false,
+            },
             on_delta,
         }
     }
 
     fn push(&mut self, id: u32) -> bool {
-        self.ids.push(id);
-        let text = self.tok.decode(&self.ids, false).unwrap();
-        if text.ends_with('\u{FFFD}') {
+        let Some(delta) = self.st.dec.push(id) else {
             return true;
-        }
-        let delta = &text[self.decoded_len..];
-        self.decoded_len = text.len();
-        self.push_text(delta)
+        };
+        self.push_text(&delta)
     }
 
     fn push_text(&mut self, delta: &str) -> bool {
         if delta.is_empty() {
             return true;
         }
-        if self.in_think {
-            self.think_buf.push_str(delta);
+        if self.st.in_think {
+            self.st.think_buf.push_str(delta);
             const CLOSE: &str = "</think>";
-            let search_from = floor_char_boundary(&self.think_buf, self.think_sent.saturating_sub(CLOSE.len()));
-            if let Some(rel) = self.think_buf[search_from..].find(CLOSE) {
+            let search_from = floor_char_boundary(&self.st.think_buf, self.st.think_sent.saturating_sub(CLOSE.len()));
+            if let Some(rel) = self.st.think_buf[search_from..].find(CLOSE) {
                 let close_pos = search_from + rel;
-                if close_pos > self.think_sent {
-                    let tail = self.think_buf[self.think_sent..close_pos].to_string();
-                    self.think_sent = close_pos;
-                    if !(self.on_delta)(true, &tail) {
-                        self.aborted = true;
+                if close_pos > self.st.think_sent {
+                    let tail = &self.st.think_buf[self.st.think_sent..close_pos];
+                    self.st.think_sent = close_pos;
+                    if !(self.on_delta)(true, tail) {
+                        self.st.aborted = true;
                         return false;
                     }
                 }
-                self.in_think = false;
-                let after = self.think_buf[close_pos + CLOSE.len()..].to_string();
-                self.think_buf.truncate(close_pos);
+                self.st.in_think = false;
+                let after = self.st.think_buf[close_pos + CLOSE.len()..].to_string();
+                self.st.think_buf.truncate(close_pos);
                 return self.push_content(&after);
             }
-            let hold = partial_suffix_match(&self.think_buf, CLOSE);
-            let safe_end = floor_char_boundary(&self.think_buf, self.think_buf.len().saturating_sub(hold));
-            if safe_end > self.think_sent {
-                let piece = self.think_buf[self.think_sent..safe_end].to_string();
-                self.think_sent = safe_end;
-                if !(self.on_delta)(true, &piece) {
-                    self.aborted = true;
+            let hold = partial_suffix_match(&self.st.think_buf, CLOSE);
+            let safe_end = floor_char_boundary(&self.st.think_buf, self.st.think_buf.len().saturating_sub(hold));
+            if safe_end > self.st.think_sent {
+                let piece = &self.st.think_buf[self.st.think_sent..safe_end];
+                self.st.think_sent = safe_end;
+                if !(self.on_delta)(true, piece) {
+                    self.st.aborted = true;
                     return false;
                 }
             }
@@ -544,42 +645,42 @@ impl<'a, F: FnMut(bool, &str) -> bool> TokenEmitter<'a, F> {
         if delta.is_empty() {
             return true;
         }
-        self.content_buf.push_str(delta);
-        if self.stop_seqs.is_empty() {
-            let piece = self.content_buf[self.content_sent..].to_string();
-            self.content_sent = self.content_buf.len();
-            if !(self.on_delta)(false, &piece) {
-                self.aborted = true;
+        self.st.content_buf.push_str(delta);
+        if self.st.stop_seqs.is_empty() {
+            let piece = &self.st.content_buf[self.st.content_sent..];
+            self.st.content_sent = self.st.content_buf.len();
+            if !(self.on_delta)(false, piece) {
+                self.st.aborted = true;
                 return false;
             }
             return true;
         }
-        let search_from = floor_char_boundary(&self.content_buf, self.content_sent.saturating_sub(self.max_stop_len));
+        let search_from = floor_char_boundary(&self.st.content_buf, self.st.content_sent.saturating_sub(self.st.max_stop_len));
         let mut earliest: Option<usize> = None;
-        for seq in self.stop_seqs {
-            if let Some(rel) = self.content_buf[search_from..].find(seq.as_str()) {
+        for seq in self.st.stop_seqs {
+            if let Some(rel) = self.st.content_buf[search_from..].find(seq.as_str()) {
                 let pos = search_from + rel;
                 earliest = Some(earliest.map_or(pos, |e| e.min(pos)));
             }
         }
         if let Some(hit) = earliest {
-            if hit > self.content_sent {
-                let piece = self.content_buf[self.content_sent..hit].to_string();
-                self.content_sent = hit;
-                if !(self.on_delta)(false, &piece) {
-                    self.aborted = true;
+            if hit > self.st.content_sent {
+                let piece = &self.st.content_buf[self.st.content_sent..hit];
+                self.st.content_sent = hit;
+                if !(self.on_delta)(false, piece) {
+                    self.st.aborted = true;
                 }
             }
-            self.content_buf.truncate(hit);
-            self.stopped_by_seq = true;
+            self.st.content_buf.truncate(hit);
+            self.st.stopped_by_seq = true;
             return false;
         }
-        let safe_end = floor_char_boundary(&self.content_buf, self.content_buf.len().saturating_sub(self.max_stop_len - 1));
-        if safe_end > self.content_sent {
-            let piece = self.content_buf[self.content_sent..safe_end].to_string();
-            self.content_sent = safe_end;
-            if !(self.on_delta)(false, &piece) {
-                self.aborted = true;
+        let safe_end = floor_char_boundary(&self.st.content_buf, self.st.content_buf.len().saturating_sub(self.st.max_stop_len - 1));
+        if safe_end > self.st.content_sent {
+            let piece = &self.st.content_buf[self.st.content_sent..safe_end];
+            self.st.content_sent = safe_end;
+            if !(self.on_delta)(false, piece) {
+                self.st.aborted = true;
                 return false;
             }
         }
@@ -587,72 +688,123 @@ impl<'a, F: FnMut(bool, &str) -> bool> TokenEmitter<'a, F> {
     }
 
     fn finish(mut self) -> (String, String, bool, bool) {
-        if !self.aborted && !self.stopped_by_seq && !self.ids.is_empty() {
-            let text = self.tok.decode(&self.ids, false).unwrap();
-            if self.decoded_len < text.len() {
-                let tail = text[self.decoded_len..].to_string();
-                self.decoded_len = text.len();
-                let _ = self.push_text(&tail);
-            }
+        if !self.st.aborted
+            && !self.st.stopped_by_seq
+            && let Some(tail) = self.st.dec.finish()
+        {
+            let _ = self.push_text(&tail);
         }
-        if !self.aborted && !self.stopped_by_seq {
-            if self.in_think && self.think_sent < self.think_buf.len() {
-                let rest = self.think_buf[self.think_sent..].to_string();
-                self.think_sent = self.think_buf.len();
-                if !(self.on_delta)(true, &rest) {
-                    self.aborted = true;
+        if !self.st.aborted && !self.st.stopped_by_seq {
+            if self.st.in_think && self.st.think_sent < self.st.think_buf.len() {
+                let rest = &self.st.think_buf[self.st.think_sent..];
+                self.st.think_sent = self.st.think_buf.len();
+                if !(self.on_delta)(true, rest) {
+                    self.st.aborted = true;
                 }
-            } else if !self.in_think && self.content_sent < self.content_buf.len() {
-                let rest = self.content_buf[self.content_sent..].to_string();
-                self.content_sent = self.content_buf.len();
-                if !(self.on_delta)(false, &rest) {
-                    self.aborted = true;
+            } else if !self.st.in_think && self.st.content_sent < self.st.content_buf.len() {
+                let rest = &self.st.content_buf[self.st.content_sent..];
+                self.st.content_sent = self.st.content_buf.len();
+                if !(self.on_delta)(false, rest) {
+                    self.st.aborted = true;
                 }
             }
         }
-        (self.think_buf, self.content_buf, self.stopped_by_seq, self.aborted)
+        (self.st.think_buf, self.st.content_buf, self.st.stopped_by_seq, self.st.aborted)
     }
 }
 
-struct ServerState<'a> {
+/// プレフィックスキャッシュ選択結果 (ライブ末尾ヒット / ホストRAMチェックポイント復元 / フルリセット)
+#[derive(Debug, PartialEq, Eq)]
+enum PrefixAction {
+    LiveTail(usize),
+    RestoreCheckpoint { idx: usize, pos: usize },
+    FullReset,
+}
+
+fn select_prefix_action(prompt_ids: &[u32], cached_ids: &[u32], ckpt_ids: &[&[u32]]) -> PrefixAction {
+    if !cached_ids.is_empty() && prompt_ids.len() > cached_ids.len() && prompt_ids.starts_with(cached_ids) {
+        return PrefixAction::LiveTail(cached_ids.len());
+    }
+    let mut best: Option<(usize, usize)> = None;
+    for (idx, &cid) in ckpt_ids.iter().enumerate() {
+        if !cid.is_empty() && prompt_ids.len() > cid.len() && prompt_ids.starts_with(cid) && best.is_none_or(|(_, bp)| cid.len() > bp) {
+            best = Some((idx, cid.len()));
+        }
+    }
+    match best {
+        Some((idx, pos)) => PrefixAction::RestoreCheckpoint { idx, pos },
+        None => PrefixAction::FullReset,
+    }
+}
+
+struct ServerState {
     eng: Engine,
-    tok: &'a tokenizers::Tokenizer,
-    stops: &'a [u32; 2],
+    tok: Arc<tokenizers::Tokenizer>,
+    stops: [u32; 2],
     cached_ids: Vec<u32>,
+    /// 現在の KV キャッシュ (`cached_ids`) に単調包含されるプレフィックス・チェックポイント列 (VRAM 0 B)
+    checkpoints: Vec<StateCheckpoint>,
+    /// 解放済み 63.1 MiB ピン留めバッファの再利用プール (再 alloc/free を回避)
+    ckpt_pool: Vec<StateCheckpoint>,
     req_seq: AtomicU64,
 }
 
-impl<'a> ServerState<'a> {
-    fn handle_job(&mut self, job: Job) {
-        let Job { req, mut stream } = job;
-        let prompt_ids = self.tok.encode(req.prompt_text.as_str(), false).unwrap().get_ids().to_vec();
-        if prompt_ids.is_empty() {
-            send_error(&mut stream, 400, "Bad Request", "invalid_request_error", "プロンプトが空です");
-            return;
+impl ServerState {
+    fn recycle_checkpoints_after(&mut self, keep_len: usize) {
+        while self.checkpoints.len() > keep_len {
+            let c = self.checkpoints.pop().unwrap();
+            if self.ckpt_pool.len() < MAX_CHECKPOINTS {
+                self.ckpt_pool.push(c);
+            }
         }
-        let max_ctx = self.eng.max_ctx();
-        if prompt_ids.len() > max_ctx {
-            send_error(
-                &mut stream,
-                400,
-                "Bad Request",
-                "invalid_request_error",
-                &format!("プロンプト長 ({}) が最大コンテキスト長 ({max_ctx}) を超えています", prompt_ids.len()),
-            );
-            return;
-        }
+    }
 
-        // 先頭が直前の KV/GDN 状態と一致すれば増分 Prefill のみ実行し、そうでなければ即時リセット
-        let (cache_hit, feed_ids): (usize, &[u32]) =
-            if !self.cached_ids.is_empty() && prompt_ids.len() > self.cached_ids.len() && prompt_ids.starts_with(&self.cached_ids) {
-                (self.cached_ids.len(), &prompt_ids[self.cached_ids.len()..])
-            } else {
+    fn handle_job(&mut self, job: Job) {
+        let Job { req, prompt_ids, sys_prefix_len, mut stream } = job;
+        let max_ctx = self.eng.max_ctx();
+
+        // 1) ライブ KV 末尾ヒット / 63.1 MiB ホスト RAM チェックポイント復元 / フルリセットを判定
+        let action = {
+            let ckpt_refs: Vec<&[u32]> = self.checkpoints.iter().map(|c| c.ids.as_slice()).collect();
+            select_prefix_action(&prompt_ids, &self.cached_ids, &ckpt_refs)
+        };
+        let (mut cache_hit, mut cache_kind) = match action {
+            PrefixAction::LiveTail(hit) => (hit, "live"),
+            PrefixAction::RestoreCheckpoint { idx, pos } => {
+                if let Engine::Gpu(g) = &mut self.eng {
+                    g.restore_checkpoint(&self.checkpoints[idx]);
+                }
+                self.cached_ids.truncate(pos);
+                self.recycle_checkpoints_after(idx + 1);
+                (pos, "ckpt")
+            }
+            PrefixAction::FullReset => {
                 if !self.cached_ids.is_empty() || self.eng.pos() > 0 {
                     self.eng.reset();
                     self.cached_ids.clear();
                 }
-                (0, &prompt_ids)
-            };
+                self.recycle_checkpoints_after(0);
+                (0, "miss")
+            }
+        };
+
+        // 2) フルミスかつ大きな共有システムプロンプト (>=512 tok) がある場合、システム境界で先行チェックポイントを作成する
+        if cache_hit == 0 && sys_prefix_len >= MIN_SYS_CKPT_TOKS && sys_prefix_len + 32 <= prompt_ids.len() && matches!(self.eng, Engine::Gpu(_)) {
+            let sys_slice = &prompt_ids[..sys_prefix_len];
+            if let Engine::Gpu(g) = &mut self.eng {
+                g.prefill_prefix(sys_slice);
+            }
+            self.cached_ids.extend_from_slice(sys_slice);
+            let reuse = self.ckpt_pool.pop();
+            if let Engine::Gpu(g) = &self.eng {
+                let ckpt = g.save_checkpoint(self.cached_ids.clone(), reuse);
+                self.checkpoints.push(ckpt);
+            }
+            cache_hit = sys_prefix_len;
+            cache_kind = "miss+sys";
+        }
+        let feed_ids = &prompt_ids[cache_hit..];
+        debug_assert!(!feed_ids.is_empty());
 
         let seq = self.req_seq.fetch_add(1, Ordering::Relaxed) + 1;
         let created = unix_timestamp();
@@ -680,40 +832,55 @@ impl<'a> ServerState<'a> {
             }
         }
 
-        let model_id = req.model_id.clone();
-        let kind = req.kind;
         let streaming = req.stream;
-        let req_id_cb = req_id.clone();
-        let mut emitter = TokenEmitter::new(self.tok, in_think, &req.stop_seqs, |is_reasoning, piece| {
+        let mut sse_writer = streaming.then(|| SseDeltaWriter::new(req.kind, &req_id, created, &req.model_id));
+        let mut emitter = TokenEmitter::new(&self.tok, in_think, &req.stop_seqs, |is_reasoning, piece| {
             if !streaming || piece.is_empty() {
                 return true;
             }
-            let chunk = match kind {
-                EndpointKind::Chat => {
-                    let delta = if is_reasoning { json!({"reasoning_content": piece}) } else { json!({"content": piece}) };
-                    json!({
-                        "id": &req_id_cb,
-                        "object": "chat.completion.chunk",
-                        "created": created,
-                        "model": &model_id,
-                        "choices": [{"index": 0, "delta": delta, "finish_reason": Value::Null}]
-                    })
-                }
-                EndpointKind::Completion => json!({
-                    "id": &req_id_cb,
-                    "object": "text_completion",
-                    "created": created,
-                    "model": &model_id,
-                    "choices": [{"index": 0, "text": piece, "finish_reason": Value::Null}]
-                }),
-            };
-            send_sse_json(&mut stream, &chunk).is_ok()
+            sse_writer.as_mut().unwrap().write_delta(&mut stream, is_reasoning, piece).is_ok()
         });
 
+        // Prefill 直後 (生成トークン確定前) にプロンプト末尾チェックポイントを保存するためのスロットを事前確保
+        let want_prompt_ckpt =
+            matches!(self.eng, Engine::Gpu(_)) && prompt_ids.len() >= MIN_PROMPT_CKPT_TOKS && self.checkpoints.last().is_none_or(|c| c.pos < prompt_ids.len());
+        let mut pending_reuse = if want_prompt_ckpt {
+            self.ckpt_pool.pop().or_else(|| {
+                if self.checkpoints.len() >= MAX_CHECKPOINTS {
+                    let evict_idx = if self.checkpoints.len() > 1 { 1 } else { 0 };
+                    Some(self.checkpoints.remove(evict_idx))
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
+        };
+        let mut saved_ckpt: Option<StateCheckpoint> = None;
+
         let mut rng = Rng::new(req.sample.seed);
-        let res = self.eng.generate(feed_ids, GenOpts { stops: self.stops, max_new: req.max_tokens, sample: req.sample }, &mut rng, |tk| emitter.push(tk));
+        let overlap_single = req.stop_seqs.is_empty();
+        let res = self.eng.generate_with_hook(
+            feed_ids,
+            GenOpts { stops: &self.stops, max_new: req.max_tokens, sample: req.sample, overlap_single },
+            &mut rng,
+            |g| {
+                if want_prompt_ckpt {
+                    saved_ckpt = Some(g.save_checkpoint(prompt_ids.clone(), pending_reuse.take()));
+                }
+            },
+            |tk| emitter.push(tk),
+        );
         self.cached_ids.extend_from_slice(&res.committed);
         debug_assert_eq!(self.cached_ids.len(), self.eng.pos());
+        if let Some(c) = saved_ckpt {
+            debug_assert!(self.cached_ids.starts_with(&c.ids));
+            self.checkpoints.push(c);
+        } else if let Some(unused) = pending_reuse
+            && self.ckpt_pool.len() < MAX_CHECKPOINTS
+        {
+            self.ckpt_pool.push(unused);
+        }
 
         let (reasoning, content, stopped_by_seq, aborted) = emitter.finish();
         let finish_reason = if stopped_by_seq || res.hit_stop_tok {
@@ -806,7 +973,7 @@ impl<'a> ServerState<'a> {
             EndpointKind::Chat => "/v1/chat/completions",
             EndpointKind::Completion => "/v1/completions",
         };
-        let cache_str = if cache_hit > 0 { format!("hit({cache_hit})") } else { "miss".into() };
+        let cache_str = if cache_hit > 0 { format!("{cache_kind}({cache_hit})") } else { cache_kind.into() };
         eprintln!(
             "POST {path} stream={} sample={} cache={cache_str} prefill={} tok ({pf_tps:.0} tok/s) gen={} tok ({gen_tps:.1} tok/s{dfly}) finish={finish_reason} ctx={}/{max_ctx}",
             req.stream,
@@ -820,7 +987,7 @@ impl<'a> ServerState<'a> {
 
 pub(crate) fn run_server(
     eng: Engine,
-    tok: &tokenizers::Tokenizer,
+    tok: Arc<tokenizers::Tokenizer>,
     stops: &[u32; 2],
     bind: &str,
     default_effort: String,
@@ -844,13 +1011,15 @@ pub(crate) fn run_server(
 
     let (tx, rx) = mpsc::channel::<Job>();
     let started_at = unix_timestamp();
+    let tok_http = Arc::clone(&tok);
 
-    // 接続受付・HTTP 解析・軽量 GET は別スレッドで即応し、推論ジョブのみ CUDA スレッド (main) へ直列投入する
+    // 接続受付・HTTP 解析・トークナイズ・軽量 GET は別スレッドで並列実行し、推論ジョブのみ CUDA スレッド (main) へ直列投入する
     std::thread::spawn(move || {
         for conn in listener.incoming() {
             let Ok(mut stream) = conn else { continue };
             let tx = tx.clone();
             let effort = default_effort.clone();
+            let tok = Arc::clone(&tok_http);
             std::thread::spawn(move || {
                 let _ = stream.set_read_timeout(Some(READ_TIMEOUT));
                 let req = match read_http_request(&mut stream) {
@@ -910,14 +1079,24 @@ pub(crate) fn run_server(
                     ("POST", "/v1/chat/completions") => match parse_chat_request(&req.body, &effort, default_max_new, max_ctx, default_sample) {
                         Ok(parsed) => {
                             let _ = stream.set_read_timeout(None);
-                            let _ = tx.send(Job { req: parsed, stream });
+                            match tokenize_job(&tok, parsed, max_ctx, stream) {
+                                Ok(job) => {
+                                    let _ = tx.send(job);
+                                }
+                                Err((mut s, msg)) => send_error(&mut s, 400, "Bad Request", "invalid_request_error", &msg),
+                            }
                         }
                         Err(msg) => send_error(&mut stream, 400, "Bad Request", "invalid_request_error", &msg),
                     },
                     ("POST", "/v1/completions") => match parse_completion_request(&req.body, default_max_new, max_ctx, default_sample) {
                         Ok(parsed) => {
                             let _ = stream.set_read_timeout(None);
-                            let _ = tx.send(Job { req: parsed, stream });
+                            match tokenize_job(&tok, parsed, max_ctx, stream) {
+                                Ok(job) => {
+                                    let _ = tx.send(job);
+                                }
+                                Err((mut s, msg)) => send_error(&mut s, 400, "Bad Request", "invalid_request_error", &msg),
+                            }
                         }
                         Err(msg) => send_error(&mut stream, 400, "Bad Request", "invalid_request_error", &msg),
                     },
@@ -932,7 +1111,7 @@ pub(crate) fn run_server(
         }
     });
 
-    let mut state = ServerState { eng, tok, stops, cached_ids: Vec::new(), req_seq: AtomicU64::new(0) };
+    let mut state = ServerState { eng, tok, stops: *stops, cached_ids: Vec::new(), checkpoints: Vec::new(), ckpt_pool: Vec::new(), req_seq: AtomicU64::new(0) };
     for job in rx {
         state.handle_job(job);
     }
@@ -1103,5 +1282,68 @@ mod tests {
         assert!(resp.contains("data: {\"delta\":{\"content\":\"テスト\"}}\n\n"));
         assert!(resp.contains("data: [DONE]\n\n"));
         assert!(resp.ends_with("0\r\n\r\n"));
+    }
+
+    #[test]
+    fn sse_delta_writer_emits_single_write_valid_openai_json() {
+        struct CountWriter {
+            writes: usize,
+            buf: Vec<u8>,
+        }
+        impl Write for CountWriter {
+            fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+                self.writes += 1;
+                self.buf.extend_from_slice(data);
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut w = CountWriter { writes: 0, buf: Vec::new() };
+        let mut sw = SseDeltaWriter::new(EndpointKind::Chat, "chatcmpl-7", 1700000000, "qwen4-35b-a3b");
+        sw.write_delta(&mut w, true, "思考\"改行\nテスト").unwrap();
+        assert_eq!(w.writes, 1, "each SSE delta must be flushed in a single write_all syscall");
+        sw.write_delta(&mut w, false, "答え: 42").unwrap();
+        assert_eq!(w.writes, 2);
+        // Decode chunked transfer encoding back to SSE events and parse JSON
+        w.buf.extend_from_slice(b"0\r\n\r\n");
+        let mut cur = io::Cursor::new(&w.buf);
+        let decoded = String::from_utf8(read_chunked_body(&mut cur).unwrap()).unwrap();
+        let events: Vec<&str> = decoded.split("\n\n").filter(|s| !s.is_empty()).collect();
+        assert_eq!(events.len(), 2);
+        let v0: Value = serde_json::from_str(events[0].strip_prefix("data: ").unwrap()).unwrap();
+        assert_eq!(v0["id"], "chatcmpl-7");
+        assert_eq!(v0["choices"][0]["delta"]["reasoning_content"], "思考\"改行\nテスト");
+        assert!(v0["choices"][0]["finish_reason"].is_null());
+        let v1: Value = serde_json::from_str(events[1].strip_prefix("data: ").unwrap()).unwrap();
+        assert_eq!(v1["choices"][0]["delta"]["content"], "答え: 42");
+    }
+
+    #[test]
+    fn prefix_checkpoint_selection_and_invariants() {
+        let sys = [1u32, 2, 3, 4];
+        let turn1_prompt = [1u32, 2, 3, 4, 10, 11, 12]; // end of Turn 1 prompt (before reasoning)
+        let turn1_full = [1u32, 2, 3, 4, 10, 11, 12, 99, 98, 20, 21]; // includes reasoning [99,98] + reply [20,21]
+        let ckpts: [&[u32]; 2] = [&sys, &turn1_prompt];
+
+        // 1. Live tail hit when client preserves reasoning_content
+        let turn2_with_reason = [1u32, 2, 3, 4, 10, 11, 12, 99, 98, 20, 21, 30, 31];
+        assert_eq!(select_prefix_action(&turn2_with_reason, &turn1_full, &ckpts), PrefixAction::LiveTail(turn1_full.len()));
+
+        // 2. OpenAI client strips reasoning_content -> rewinds to deepest matching prompt checkpoint (turn1_prompt)!
+        let turn2_stripped = [1u32, 2, 3, 4, 10, 11, 12, 20, 21, 30, 31];
+        assert_eq!(select_prefix_action(&turn2_stripped, &turn1_full, &ckpts), PrefixAction::RestoreCheckpoint { idx: 1, pos: turn1_prompt.len() });
+
+        // 3. New user query sharing same system prompt -> rewinds to system checkpoint (idx 0)!
+        let new_query_same_sys = [1u32, 2, 3, 4, 50, 51, 52];
+        assert_eq!(select_prefix_action(&new_query_same_sys, &turn1_full, &ckpts), PrefixAction::RestoreCheckpoint { idx: 0, pos: sys.len() });
+
+        // 4. Exact prompt retry (prompt == turn1_prompt) cannot hit turn1_prompt (needs >=1 feed token) -> falls back to sys checkpoint
+        assert_eq!(select_prefix_action(&turn1_prompt, &turn1_full, &ckpts), PrefixAction::RestoreCheckpoint { idx: 0, pos: sys.len() });
+
+        // 5. Completely unrelated prompt -> FullReset
+        let unrelated = [9u32, 8, 7, 6];
+        assert_eq!(select_prefix_action(&unrelated, &turn1_full, &ckpts), PrefixAction::FullReset);
     }
 }

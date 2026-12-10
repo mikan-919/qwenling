@@ -403,6 +403,54 @@ enum BodyLm {
     AllLogits,
 }
 
+/// ページ固定ホストメモリ (Drop で自動解放)。63.1 MiB 状態チェックポイントや 1 行 logits D2H に使う。
+struct PinnedHostBuf {
+    ptr: *mut u8,
+    len: usize,
+}
+
+// SAFETY: PinnedHostBuf は所有権が一意であり、DMA 同期完了後にのみホストから参照される
+unsafe impl Send for PinnedHostBuf {}
+
+impl PinnedHostBuf {
+    fn alloc(len: usize) -> Self {
+        let sz = len.max(16);
+        let ptr = unsafe { result::malloc_host(sz, 0) }.unwrap_or_else(|e| panic!("ピン留めホストメモリ ({sz} B) を確保できない: {e}")).cast::<u8>();
+        Self { ptr, len }
+    }
+
+    fn as_f32_slice(&self, n: usize) -> &[f32] {
+        debug_assert!(n * 4 <= self.len);
+        unsafe { std::slice::from_raw_parts(self.ptr.cast::<f32>(), n) }
+    }
+}
+
+impl Drop for PinnedHostBuf {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            unsafe {
+                let _ = result::free_host(self.ptr.cast());
+            }
+        }
+    }
+}
+
+/// 連続配置された全回帰状態 (PLE hist + 30x GDN hist/s + 10x Attn ix_tail = 63.1 MiB) のホスト RAM チェックポイント (VRAM 0 B!)。
+/// KV キャッシュと QSA ix_pooled は pos に対して追記専用なので、先頭プレフィックスが一致する限り pos 巻き戻しのみで完全復元できる。
+pub struct StateCheckpoint {
+    pub ids: Vec<u32>,
+    pub pos: usize,
+    ple_ctx: [u32; 2],
+    last_keep: usize,
+    data: PinnedHostBuf,
+}
+
+/// `start_step_single` -> `finish_step_single` 間で受け渡す不透明ハンドル
+#[derive(Clone, Copy)]
+pub struct PendingSingleStep {
+    kind: LmOutKind,
+}
+
 pub struct Gpu {
     w: &'static Weights,
     stream: Arc<CudaStream>,
@@ -423,7 +471,6 @@ pub struct Gpu {
     hio_host: usize,
     ple_buf: Box<[f32]>,
     ple_rows: Box<[u64]>,
-    logits_host: Vec<f32>,
     pub pos: usize,
     pub max_ctx: usize,
     pub(super) max_blocks: usize,
@@ -456,6 +503,18 @@ pub struct Gpu {
     launch_ns: Cell<u64>,
     wait_ns: Cell<u64>,
     stamp_dtoh_ns: Cell<u64>,
+    // Host-runtime / loader optimizations (arena state, Up reuse, PLE anchor overlap, 1-shot graph skip, zero-alloc sampling)
+    state_base: P,
+    state_bytes: usize,
+    up_stage: Option<Up>,
+    ple_anchor_tok: Option<u32>,
+    draft_only_calls: [u32; 2],
+    commit_only_calls: u32,
+    cands_scratch: Vec<(u32, f32)>,
+    probs_scratch: Vec<(u32, f32)>,
+    q_scratch: Vec<(u32, f32)>,
+    res_scratch: Vec<(u32, f32)>,
+    logits_pinned: Option<PinnedHostBuf>,
 }
 
 fn as_bytes<T>(v: &[T]) -> &[u8] {
@@ -463,7 +522,44 @@ fn as_bytes<T>(v: &[T]) -> &[u8] {
     unsafe { std::slice::from_raw_parts(v.as_ptr().cast(), std::mem::size_of_val(v)) }
 }
 
-/// gpu.cu の 128-bit コンテンツハッシュで PTX をディスクキャッシュし、2 回目以降の起動で NVRTC (~4.5 秒) をスキップする
+/// PTX 文字列を現在の CUDA コンテキスト向けに SASS CUBIN へリンクする (失敗時は None で PTX フォールバック)
+fn link_ptx_to_cubin(ptx_src: &str) -> Option<Vec<u8>> {
+    let c_ptx = std::ffi::CString::new(ptx_src).ok()?;
+    let mut state: sys::CUlinkState = std::ptr::null_mut();
+    unsafe {
+        if sys::cuLinkCreate_v2(0, std::ptr::null_mut(), std::ptr::null_mut(), &mut state).result().is_err() {
+            return None;
+        }
+        let name = c"gpu.ptx";
+        let add_res = sys::cuLinkAddData_v2(
+            state,
+            sys::CUjitInputType::CU_JIT_INPUT_PTX,
+            c_ptx.as_ptr() as *mut c_void,
+            c_ptx.as_bytes_with_nul().len(),
+            name.as_ptr(),
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+        .result();
+        if add_res.is_err() {
+            let _ = sys::cuLinkDestroy(state);
+            return None;
+        }
+        let mut cubin_ptr: *mut c_void = std::ptr::null_mut();
+        let mut cubin_sz: usize = 0;
+        let out = if sys::cuLinkComplete(state, &mut cubin_ptr, &mut cubin_sz).result().is_ok() && !cubin_ptr.is_null() && cubin_sz > 0 {
+            Some(std::slice::from_raw_parts(cubin_ptr.cast::<u8>(), cubin_sz).to_vec())
+        } else {
+            None
+        };
+        let _ = sys::cuLinkDestroy(state);
+        out
+    }
+}
+
+/// gpu.cu の 128-bit ハッシュ + ドライバ版で SASS CUBIN (および PTX) をディスクキャッシュし、
+/// 2 回目以降の起動で NVRTC (~4.5 秒) と PTX パース / ComputeCache JIT をスキップする。
 fn load_or_compile_ptx(src: &str, arch: &'static str) -> Ptx {
     if std::env::var_os("QWENLING_NO_PTX_CACHE").is_none() {
         let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
@@ -474,24 +570,44 @@ fn load_or_compile_ptx(src: &str, arch: &'static str) -> Ptx {
             h2 = h2.wrapping_mul(0x9e37_79b9_7f4a_7c15).wrapping_add(b as u64 + 1);
             h2 ^= h2 >> 29;
         }
+        let mut drv_ver: i32 = 0;
+        let _ = unsafe { sys::cuDriverGetVersion(&mut drv_ver) };
         let dir = std::env::var_os("XDG_CACHE_HOME")
             .map(std::path::PathBuf::from)
             .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".cache")))
             .unwrap_or_else(std::env::temp_dir)
             .join("qwenling");
-        let path = dir.join(format!("gpu_{arch}_{h1:016x}_{h2:016x}.ptx"));
-        if let Ok(cached) = std::fs::read_to_string(&path) {
-            return Ptx::from_src(cached);
+        let cubin_path = dir.join(format!("gpu_{arch}_d{drv_ver}_{h1:016x}_{h2:016x}.cubin"));
+        if let Ok(cubin) = std::fs::read(&cubin_path)
+            && !cubin.is_empty()
+        {
+            return Ptx::from_binary(cubin);
         }
-        let ptx = compile_ptx_with_opts(src, CompileOptions { arch: Some(arch), ..Default::default() })
-            .unwrap_or_else(|e| panic!("CUDA カーネルのコンパイルに失敗: {e}"));
-        if std::fs::create_dir_all(&dir).is_ok() {
-            let tmp = dir.join(format!("gpu_{arch}_{h1:016x}_{h2:016x}.{}.tmp", std::process::id()));
-            if std::fs::write(&tmp, ptx.to_src()).is_ok() {
-                let _ = std::fs::rename(&tmp, &path);
+        let ptx_path = dir.join(format!("gpu_{arch}_{h1:016x}_{h2:016x}.ptx"));
+        let ptx_src = if let Ok(cached) = std::fs::read_to_string(&ptx_path) {
+            cached
+        } else {
+            let ptx = compile_ptx_with_opts(src, CompileOptions { arch: Some(arch), ..Default::default() })
+                .unwrap_or_else(|e| panic!("CUDA カーネルのコンパイルに失敗: {e}"));
+            let s = ptx.to_src();
+            if std::fs::create_dir_all(&dir).is_ok() {
+                let tmp = dir.join(format!("gpu_{arch}_{h1:016x}_{h2:016x}.{}.tmp", std::process::id()));
+                if std::fs::write(&tmp, &s).is_ok() {
+                    let _ = std::fs::rename(&tmp, &ptx_path);
+                }
             }
+            s
+        };
+        if let Some(cubin) = link_ptx_to_cubin(&ptx_src) {
+            if std::fs::create_dir_all(&dir).is_ok() {
+                let tmp = dir.join(format!("gpu_{arch}_d{drv_ver}_{h1:016x}_{h2:016x}.{}.tmp", std::process::id()));
+                if std::fs::write(&tmp, &cubin).is_ok() {
+                    let _ = std::fs::rename(&tmp, &cubin_path);
+                }
+            }
+            return Ptx::from_binary(cubin);
         }
-        return ptx;
+        return Ptx::from_src(ptx_src);
     }
     compile_ptx_with_opts(src, CompileOptions { arch: Some(arch), ..Default::default() }).unwrap_or_else(|e| panic!("CUDA カーネルのコンパイルに失敗: {e}"))
 }
@@ -510,7 +626,89 @@ fn mapped(bytes: usize, zero: bool) -> (P, usize) {
     }
 }
 
-/// ピン留めホストメモリによるダブルバッファ非同期 HtoD パイプライン
+/// ピン留めステージングの 1 スロット上限 (56 MiB x 2 = 112 MiB; 32 experts 最大 52.7 MB & DFly2 gu 50.3 MB を収容し Gpu+DFly2 で共用)
+pub(super) const UP_STAGE_CAP: usize = 56 << 20;
+
+/// 256 B アライン済み・順序非依存の VRAM アリーナサイズ計算器
+pub(super) struct ArenaSizer {
+    off: usize,
+}
+
+impl ArenaSizer {
+    pub(super) fn new() -> Self {
+        Self { off: 0 }
+    }
+    #[inline]
+    pub(super) fn add(&mut self, n: usize) {
+        self.off += n.max(16).next_multiple_of(256);
+    }
+    #[inline]
+    pub(super) fn add_f4(&mut self, n: usize) {
+        self.add(n * 4);
+    }
+    fn add_s8(&mut self, mats: &[&Mat]) {
+        let (_, _, _, qb, scb) = strata::s8_layout(mats);
+        self.add(qb);
+        self.add(scb);
+    }
+    fn add_s6(&mut self, mats: &[&Mat]) {
+        let (_, b) = strata::s6_layout(mats);
+        self.add(b);
+    }
+    fn add_bf16(&mut self, mats: &[&Mat]) {
+        let (_, _, b) = strata::bf16_layout(mats);
+        self.add(b);
+    }
+    fn add_hyper(&mut self, h: &model::Hyper) {
+        match &h.inject {
+            Some(inj) => self.add_s8(&[&h.down, inj]),
+            None => self.add_s8(&[&h.down]),
+        }
+        self.add(h.norm.len() * 4);
+        self.add_s8(&[&h.up]);
+    }
+    pub(super) fn total(&self) -> usize {
+        self.off.max(16)
+    }
+}
+
+/// 1 回の `cuMemAlloc` で確保した連続 VRAM アリーナ (256 B アライン高速サブアロケータ)
+#[derive(Clone, Copy)]
+pub(super) struct VramArena {
+    pub(super) base: P,
+    off: usize,
+    pub(super) cap: usize,
+}
+
+impl VramArena {
+    pub(super) fn new(cap: usize) -> Self {
+        let sz = cap.max(16);
+        let base = unsafe { result::malloc_sync(sz) }.unwrap_or_else(|e| panic!("VRAM アリーナ ({sz} B) を確保できない: {e}"));
+        Self { base, off: 0, cap: sz }
+    }
+
+    pub(super) fn new_zeroed(cap: usize, stream: &CudaStream) -> Self {
+        let a = Self::new(cap);
+        unsafe { result::memset_d8_async(a.base, 0, a.cap, stream.cu_stream()) }.unwrap();
+        a
+    }
+
+    #[inline]
+    pub(super) fn alloc(&mut self, n: usize) -> P {
+        let step = n.max(16).next_multiple_of(256);
+        assert!(self.off + step <= self.cap, "VRAM arena overflow: {} + {step} > {}", self.off, self.cap);
+        let p = self.base + self.off as u64;
+        self.off += step;
+        p
+    }
+
+    #[inline]
+    pub(super) fn f4(&mut self, n: usize) -> P {
+        self.alloc(n * 4)
+    }
+}
+
+/// ピン留めホストメモリによるダブルバッファ + 連続バッチング非同期 HtoD パイプライン
 pub(super) struct Up {
     pub(super) stream: Arc<CudaStream>,
     pub(super) total: usize,
@@ -519,6 +717,10 @@ pub(super) struct Up {
     used: [bool; 2],
     cap: usize,
     cur: usize,
+    arena: Option<VramArena>,
+    batch_slot: Option<usize>,
+    batch_vram: P,
+    batch_len: usize,
 }
 
 impl Up {
@@ -533,10 +735,31 @@ impl Up {
                 }
             }
         }
-        Self { stream, total: 0, slots, evs, used: [false; 2], cap: stage_cap, cur: 0 }
+        Self { stream, total: 0, slots, evs, used: [false; 2], cap: stage_cap, cur: 0, arena: None, batch_slot: None, batch_vram: 0, batch_len: 0 }
+    }
+
+    pub(super) fn set_arena(&mut self, arena: VramArena) {
+        self.flush_batch();
+        self.total += arena.cap;
+        self.arena = Some(arena);
+    }
+
+    pub(super) fn clear_arena(&mut self) {
+        self.flush_batch();
+        self.arena = None;
+    }
+
+    pub(super) fn flush_batch(&mut self) {
+        if let Some(s) = self.batch_slot.take() {
+            let vram = self.batch_vram;
+            let len = self.batch_len;
+            self.batch_len = 0;
+            self.submit_slot(s, vram, len);
+        }
     }
 
     pub(super) fn acquire_slot(&mut self) -> (usize, &mut [u8]) {
+        self.flush_batch();
         assert!(self.cap > 0);
         let s = self.cur;
         self.cur ^= 1;
@@ -559,7 +782,36 @@ impl Up {
         self.used[s] = true;
     }
 
+    /// 連続 VRAM アリーナへの書き込みを現在開いているピン留めスロットへ連結し、満杯時のみ 1 回 HtoD 発行する
+    pub(super) fn stage_into(&mut self, dst: P, len: usize, fill: impl FnOnce(&mut [u8])) {
+        assert!(self.cap >= len && len > 0);
+        if let Some(s) = self.batch_slot {
+            let end = self.batch_vram + self.batch_len as u64;
+            if dst >= end {
+                let gap = (dst - end) as usize;
+                if gap <= 256 && self.batch_len + gap + len <= self.cap {
+                    let base = unsafe { std::slice::from_raw_parts_mut(self.slots[s], self.cap) };
+                    if gap > 0 {
+                        base[self.batch_len..self.batch_len + gap].fill(0);
+                    }
+                    let start = self.batch_len + gap;
+                    fill(&mut base[start..start + len]);
+                    self.batch_len = start + len;
+                    return;
+                }
+            }
+        }
+        let (s, buf) = self.acquire_slot();
+        fill(&mut buf[..len]);
+        self.batch_slot = Some(s);
+        self.batch_vram = dst;
+        self.batch_len = len;
+    }
+
     pub(super) fn alloc(&mut self, n: usize) -> P {
+        if let Some(a) = &mut self.arena {
+            return a.alloc(n);
+        }
         let p = unsafe { result::malloc_sync(n.max(16)) }.unwrap_or_else(|e| panic!("VRAM を {n} バイト確保できない: {e}"));
         self.total += n;
         p
@@ -574,11 +826,27 @@ impl Up {
     }
     pub(super) fn bytes(&mut self, src: &[u8]) -> P {
         let p = self.alloc(src.len());
+        if src.is_empty() {
+            return p;
+        }
         if self.cap == 0 {
             for (i, c) in src.chunks(256 << 20).enumerate() {
                 unsafe { result::memcpy_htod_async(p + (i * (256 << 20)) as u64, c, self.stream.cu_stream()) }.unwrap();
             }
             self.stream.synchronize().unwrap();
+            return p;
+        }
+        if src.len() <= self.cap {
+            self.stage_into(p, src.len(), |buf| {
+                if src.len() >= (8 << 20) {
+                    let dst_addr = buf.as_mut_ptr() as usize;
+                    src.par_chunks(2 << 20).enumerate().for_each(|(ci, ch)| unsafe {
+                        std::ptr::copy_nonoverlapping(ch.as_ptr(), (dst_addr + ci * (2 << 20)) as *mut u8, ch.len());
+                    });
+                } else {
+                    buf.copy_from_slice(src);
+                }
+            });
             return p;
         }
         let mut off = 0usize;
@@ -603,16 +871,57 @@ impl Up {
         self.bytes(as_bytes(v))
     }
     fn s8(&mut self, mats: &[&Mat], interleave: usize) -> MatS8 {
-        let (q, sc, logical_rows, padded_rows, cols) = strata::repack_s8(mats, interleave);
-        MatS8 { q: self.bytes(&q), eff: self.bytes(&sc), logical_rows, padded_rows, cols }
+        let (logical_rows, padded_rows, cols, q_bytes, sc_bytes) = strata::s8_layout(mats);
+        let q = self.alloc(q_bytes);
+        let eff = self.alloc(sc_bytes);
+        let eff_off = eff.checked_sub(q).map(|d| d as usize);
+        if self.cap > 0
+            && let Some(eoff) = eff_off
+            && eoff >= q_bytes
+            && eoff - q_bytes <= 256
+            && eoff + sc_bytes <= self.cap
+        {
+            // 通常 S8 行列: 中間ヒープ Vec なしで直接ピン留めスロットへリパックし、連続バッチへ連結!
+            self.stage_into(q, eoff + sc_bytes, |buf| {
+                let (qb, rest) = buf.split_at_mut(q_bytes);
+                let gap = eoff - q_bytes;
+                if gap > 0 {
+                    rest[..gap].fill(0);
+                }
+                let scb = &mut rest[gap..gap + sc_bytes];
+                strata::repack_s8_into(mats, interleave, qb, scb);
+            });
+            return MatS8 { q, eff, logical_rows, padded_rows, cols };
+        }
+        // 大規模 S8 行列 (lm_head 508.6 MB): 56 MiB 行チャンク単位で直接ピン留めへ並列リパック & 非同期 HtoD オーバーラップ!
+        let row_src = strata::s8_row_sources(mats, interleave);
+        let mut sc_buf = vec![0u8; sc_bytes];
+        let chunk_rows = (self.cap / cols).max(1);
+        let mut r_start = 0usize;
+        while r_start < padded_rows {
+            let r_cnt = (padded_rows - r_start).min(chunk_rows);
+            let bytes = r_cnt * cols;
+            let (slot, buf) = self.acquire_slot();
+            strata::repack_s8_rows_into(&row_src, r_start, r_cnt, padded_rows, cols, &mut buf[..bytes], &mut sc_buf);
+            self.submit_slot(slot, q + (r_start * cols) as u64, bytes);
+            r_start += r_cnt;
+        }
+        self.stage_into(eff, sc_bytes, |dst| dst.copy_from_slice(&sc_buf));
+        MatS8 { q, eff, logical_rows, padded_rows, cols }
     }
     fn s6(&mut self, mats: &[&Mat]) -> MatS6 {
-        let (data, rows, _) = strata::repack_s6(mats);
-        MatS6 { p: self.bytes(&data), rows }
+        let (rows, bytes) = strata::s6_layout(mats);
+        let p = self.alloc(bytes);
+        self.stage_into(p, bytes, |dst| {
+            strata::repack_s6_into(mats, dst);
+        });
+        MatS6 { p, rows }
     }
     fn bf16(&mut self, mats: &[&Mat]) -> P {
-        let (data, _, _) = strata::repack_bf16(mats);
-        self.bytes(&data)
+        let (_, _, bytes) = strata::bf16_layout(mats);
+        let p = self.alloc(bytes);
+        self.stage_into(p, bytes, |dst| strata::repack_bf16_into(mats, dst));
+        p
     }
     fn hyper(&mut self, h: &model::Hyper) -> GHyper {
         let (down_inj, has_inj) = match &h.inject {
@@ -626,6 +935,7 @@ impl Up {
 impl Drop for Up {
     fn drop(&mut self) {
         if self.cap > 0 {
+            self.flush_batch();
             unsafe {
                 for i in 0..2 {
                     if self.used[i] {
@@ -648,7 +958,15 @@ impl Gpu {
         ctx.bind_to_thread().unwrap();
         let stream = ctx.new_stream().unwrap();
         let ptx = load_or_compile_ptx(include_str!("gpu.cu"), "sm_120");
-        let module = ctx.load_module(ptx).unwrap();
+        let module = match ctx.load_module(ptx) {
+            Ok(m) => m,
+            Err(_) => {
+                // キャッシュ済み CUBIN のロードに失敗した場合は PTX から安全にフォールバック再コンパイルする
+                let fallback = compile_ptx_with_opts(include_str!("gpu.cu"), CompileOptions { arch: Some("sm_120"), ..Default::default() })
+                    .unwrap_or_else(|e| panic!("CUDA カーネルのコンパイルに失敗: {e}"));
+                ctx.load_module(fallback).unwrap()
+            }
+        };
         let f: HashMap<&'static str, CudaFunction> = KERNELS.iter().map(|&n| (n, module.load_function(n).unwrap())).collect();
         unsafe {
             sys::cuFuncSetAttribute(f["gdn_pf_wy"].cu_function(), sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, 50176)
@@ -667,37 +985,166 @@ impl Gpu {
         });
 
         let p = &w.pack;
-        // Experts 40 層を層ごとにピン留めダブルバッファへ直接並列リパック & 非同期 HtoD パイプライン転送!
-        let mut layer_sizes = Vec::with_capacity(model::N_LAYER);
-        let mut total_exp_bytes = 0usize;
-        let mut max_layer_sz = 0usize;
-        for il in 0..model::N_LAYER {
-            let mut sz = 0usize;
-            for ex in &p.experts[il * 256..][..256] {
-                sz += (2 * 512usize).next_multiple_of(16);
-                sz += strata::exp_mat_bytes(ex.gu, 1024, D);
-                sz += strata::exp_mat_bytes(ex.dn, D, 512);
-            }
-            layer_sizes.push(sz);
-            max_layer_sz = max_layer_sz.max(sz);
-            total_exp_bytes += sz;
-        }
-        let mut up = Up::new(stream.clone(), max_layer_sz.max(64 << 20));
-        let s15_lut = up.bytes(as_bytes(&strata::build_s15_lut()));
-        let e8p_lut = up.bytes(as_bytes(&strata::build_e8p_lut(&p.e8p)));
+        let lm_mode = match std::env::var("QWENLING_LM").ok().as_deref() {
+            Some("1") | Some("q1") => TargetLmMode::Q1,
+            Some("2") | Some("q2") => TargetLmMode::Q2,
+            Some("exact") => TargetLmMode::Exact,
+            _ if std::env::var_os("QWENLING_EXACT_LM").is_some() => TargetLmMode::Exact,
+            _ => TargetLmMode::Q2,
+        };
+        let need_logits_buf = std::env::var_os("QWENLING_TF").is_some();
+        let stamp_enabled = std::env::var_os("QWENLING_STAMP").is_some();
+        let stamp_pf_enabled = std::env::var_os("QWENLING_STAMP_PF").is_some();
 
+        // 1) 重みアリーナ / 連続回帰状態アリーナ (63.1 MiB) / スクラッチアリーナの正確な総バイト数を事前集計
+        let mut total_exp_bytes = 0usize;
+        for il in 0..model::N_LAYER {
+            for ex in &p.experts[il * 256..][..256] {
+                total_exp_bytes += (2 * 512usize).next_multiple_of(16);
+                total_exp_bytes += strata::exp_mat_bytes(ex.gu, 1024, D);
+                total_exp_bytes += strata::exp_mat_bytes(ex.dn, D, 512);
+            }
+        }
+        let s15_lut_host = strata::build_s15_lut();
+        let e8p_lut_host = strata::build_e8p_lut(&p.e8p);
+
+        let mut w_sz = ArenaSizer::new();
+        let mut st_sz = ArenaSizer::new();
+        let mut sc_sz = ArenaSizer::new();
+        w_sz.add(std::mem::size_of_val(s15_lut_host.as_slice()));
+        w_sz.add(std::mem::size_of_val(e8p_lut_host.as_slice()));
+        w_sz.add(total_exp_bytes);
+        w_sz.add(model::N_LAYER * 256 * std::mem::size_of::<[u64; 4]>());
+        for l in &w.layers {
+            match &l.mixer {
+                Mixer::Gdn { qkv, z, a, b, out, a_neg, dt_bias, conv, norm } => {
+                    w_sz.add_s6(&[qkv, z]);
+                    w_sz.add_bf16(&[a, b]);
+                    w_sz.add_s8(&[out]);
+                    w_sz.add(a_neg.len() * 4);
+                    w_sz.add(dt_bias.len() * 4);
+                    w_sz.add(conv.len() * 4);
+                    w_sz.add(norm.len() * 4);
+                    st_sz.add_f4(8192 * 3);
+                    st_sz.add_f4(GDN_STATE);
+                    sc_sz.add_f4(NB * 8192);
+                    sc_sz.add_f4(NB * 32);
+                    sc_sz.add_f4(NB * 32);
+                }
+                Mixer::Attn { q, k, v, o, q_norm, k_norm, ix_qk, ix_q_norm, ix_k_norm } => {
+                    w_sz.add_s8(&[q, k, v, ix_qk]);
+                    w_sz.add_s8(&[o]);
+                    w_sz.add(q_norm.len() * 4);
+                    w_sz.add(k_norm.len() * 4);
+                    w_sz.add(ix_q_norm.len() * 4);
+                    w_sz.add(ix_k_norm.len() * 4);
+                    st_sz.add_f4(3 * IX_HD);
+                    sc_sz.add_f4(NB * IX_HD);
+                    sc_sz.add(NB * IX_TOPK * 4);
+                }
+            }
+            if let Some(q) = &l.ple {
+                w_sz.add_s8(&[&q.key]);
+                w_sz.add_s8(&[&q.value]);
+                w_sz.add(q.conv.len() * 4);
+                w_sz.add(q.norm_key.len() * 4);
+                w_sz.add(q.norm_query.len() * 4);
+                w_sz.add(q.norm_conv.len() * 4);
+                st_sz.add_f4(9 * HCD);
+                sc_sz.add_f4(NB * HCD);
+            }
+            let Mat::Bf16 { data: r_data, .. } = l.router else { panic!("BF16 router のみ対応") };
+            w_sz.add_hyper(&l.attn_hc);
+            w_sz.add_hyper(&l.mlp_hc);
+            w_sz.add(r_data.len() + l.shared_gate.len() * 2);
+            w_sz.add_s8(&[&l.sh_gate, &l.sh_up]);
+            w_sz.add_s8(&[&l.sh_down]);
+        }
+        w_sz.add_hyper(&w.out_hc);
+        w_sz.add_s8(&[&w.lm_head]);
+        match lm_mode {
+            TargetLmMode::Q1 => {
+                w_sz.add(VOCAB * (D / 32) * 4);
+                w_sz.add(VOCAB * 4);
+            }
+            TargetLmMode::Q2 => {
+                w_sz.add(VOCAB * (D / 16) * 4);
+                w_sz.add(VOCAB * 4);
+            }
+            TargetLmMode::Exact => {}
+        }
+        // Bufs + stamp_buf
+        sc_sz.add_f4(PF * (QKV_IX_STRIDE + 4096 + HCD)); // union_pool
+        for &n4 in &[
+            PF * HCD,                // h
+            PF * HCD,                // xr
+            PF * HCD,                // t1
+            PF * HCD,                // t2
+            PF * D,                  // t3
+            PF * D,                  // xin
+            PF * HC,                 // inj
+            4 * PF * HC,             // inj_part
+            PF * (D / 4),            // xq
+            PF * (D / 64) * 2,       // xss
+            PF * 8 * (512 / 64) * 2, // ass
+            PF * 8,                  // ids
+            PF * 8,                  // wts
+            PF,                      // sg
+            PF * 8,                  // order
+            257,                     // off
+            NB * 8,                  // act_list
+            1,                       // act_cnt
+            MAX_PF_TASKS,            // task_e
+            MAX_PF_TASKS,            // task_beg
+            MAX_PF_TASKS,            // task_cnt
+            1,                       // ntasks
+            1,                       // done
+            4 * NB * 257,            // part
+            NB * (D / 4),            // lm_xq
+            NB,                      // lm_qsum
+            NB * LM_CANDS_SAMPLE,    // cand_v
+            NB * LM_CANDS_SAMPLE,    // cand_i
+            NB,                      // am
+        ] {
+            sc_sz.add_f4(n4);
+        }
+        sc_sz.add(40 * 16 * 4); // gdn_done
+        sc_sz.add(NB * 8); // best
+        if need_logits_buf {
+            sc_sz.add_f4(NB * VOCAB);
+        }
+        if stamp_enabled || stamp_pf_enabled {
+            sc_sz.add(MAX_STAMPS * 8);
+        }
+
+        // 2) 3 つの連続 VRAM アリーナを一括確保 (1,200 回の cuMemAlloc / 150 回の memset を 3 回へ集約!)
+        let mut up = Up::new(stream.clone(), UP_STAGE_CAP);
+        up.set_arena(VramArena::new(w_sz.total()));
+        let mut state_arena = VramArena::new_zeroed(st_sz.total(), &stream);
+        let state_base = state_arena.base;
+        let state_bytes = state_arena.cap;
+        let mut scratch_arena = VramArena::new_zeroed(sc_sz.total(), &stream);
+        up.total += state_arena.cap + scratch_arena.cap;
+
+        let s15_lut = up.bytes(as_bytes(&s15_lut_host));
+        let e8p_lut = up.bytes(as_bytes(&e8p_lut_host));
+
+        // Experts 40 層を 32-expert (~27 MB) チャンクで 56 MiB ピン留めダブルバッファへ直接並列リパック & 非同期 HtoD 転送!
+        const EXP_CHUNK: usize = 32;
         let exp_base = up.alloc(total_exp_bytes);
         let mut all_metas: Vec<[u64; 4]> = Vec::with_capacity(model::N_LAYER * 256);
         let mut cur_off = 0u64;
-        for (il, &sz) in layer_sizes.iter().enumerate() {
-            let (slot, buf) = up.acquire_slot();
-            let metas = strata::repack_expert_layer_into(p, il, &mut buf[..sz]);
-            up.submit_slot(slot, exp_base + cur_off, sz);
-            let layer_ptr = exp_base + cur_off;
-            for m in metas {
-                all_metas.push([layer_ptr + m[0], layer_ptr + m[1], layer_ptr + m[2], m[3]]);
+        for il in 0..model::N_LAYER {
+            for e_start in (0..256).step_by(EXP_CHUNK) {
+                let (slot, buf) = up.acquire_slot();
+                let (metas, sz) = strata::repack_expert_range_into(p, il, e_start, e_start + EXP_CHUNK, buf);
+                up.submit_slot(slot, exp_base + cur_off, sz);
+                let chunk_ptr = exp_base + cur_off;
+                for m in metas {
+                    all_metas.push([chunk_ptr + m[0], chunk_ptr + m[1], chunk_ptr + m[2], m[3]]);
+                }
+                cur_off += sz as u64;
             }
-            cur_off += sz as u64;
         }
         let exp_meta = up.bytes(as_bytes(&all_metas));
 
@@ -714,11 +1161,11 @@ impl Gpu {
                         dt_bias: up.f32s(dt_bias),
                         conv: up.f32s(conv),
                         norm: up.f32s(norm),
-                        hist: up.f4(8192 * 3),
-                        s: up.f4(GDN_STATE),
-                        raw: up.f4(NB * 8192),
-                        ga: up.f4(NB * 32),
-                        gb: up.f4(NB * 32),
+                        hist: state_arena.f4(8192 * 3),
+                        s: state_arena.f4(GDN_STATE),
+                        raw: scratch_arena.f4(NB * 8192),
+                        ga: scratch_arena.f4(NB * 32),
+                        gb: scratch_arena.f4(NB * 32),
                     },
                     Mixer::Attn { q, k, v, o, q_norm, k_norm, ix_qk, ix_q_norm, ix_k_norm } => GMixer::Attn {
                         qkv_ix: up.s8(&[q, k, v, ix_qk], 1),
@@ -732,9 +1179,9 @@ impl Gpu {
                         ks: 0,
                         vs: 0,
                         ix_pooled: 0,
-                        ix_tail: up.f4(3 * IX_HD),
-                        ix_raw: up.f4(NB * IX_HD),
-                        last_sel: up.zeros(NB * IX_TOPK * 4),
+                        ix_tail: state_arena.f4(3 * IX_HD),
+                        ix_raw: scratch_arena.f4(NB * IX_HD),
+                        last_sel: scratch_arena.alloc(NB * IX_TOPK * 4),
                     },
                 };
                 let ple = l.ple.as_ref().map(|q| GPle {
@@ -744,20 +1191,25 @@ impl Gpu {
                     norm_key: up.f32s(&q.norm_key),
                     norm_query: up.f32s(&q.norm_query),
                     norm_conv: up.f32s(&q.norm_conv),
-                    hist: up.f4(9 * HCD),
-                    gvn: up.f4(NB * HCD),
+                    hist: state_arena.f4(9 * HCD),
+                    gvn: scratch_arena.f4(NB * HCD),
                 });
-                // router [256, 2048] + shared_expert_gate [1, 2048] を BF16 結合
-                let sg_u16: Vec<u16> = l.shared_gate.iter().map(|v| (v.to_bits() >> 16) as u16).collect();
+                // router [256, 2048] + shared_expert_gate [1, 2048] を BF16 結合 (直接ピン留めスロットへ書込!)
                 let Mat::Bf16 { data: r_data, .. } = l.router else { panic!("BF16 router のみ対応") };
-                let mut r_sg = Vec::with_capacity(r_data.len() + sg_u16.len() * 2);
-                r_sg.extend_from_slice(r_data);
-                r_sg.extend_from_slice(as_bytes(&sg_u16));
+                let r_sg_bytes = r_data.len() + l.shared_gate.len() * 2;
+                let router_sg = up.alloc(r_sg_bytes);
+                up.stage_into(router_sg, r_sg_bytes, |dst| {
+                    dst[..r_data.len()].copy_from_slice(r_data);
+                    let tail = &mut dst[r_data.len()..];
+                    for (slot, &v) in tail.as_chunks_mut::<2>().0.iter_mut().zip(&l.shared_gate) {
+                        *slot = ((v.to_bits() >> 16) as u16).to_le_bytes();
+                    }
+                });
                 GLayer {
                     attn_hc: up.hyper(&l.attn_hc),
                     mlp_hc: up.hyper(&l.mlp_hc),
                     mixer,
-                    router_sg: up.bytes(&r_sg),
+                    router_sg,
                     sh_gu: up.s8(&[&l.sh_gate, &l.sh_up], 2),
                     sh_dn: up.s8(&[&l.sh_down], 1),
                     ple,
@@ -766,21 +1218,15 @@ impl Gpu {
             .collect();
         let out_hc = up.hyper(&w.out_hc);
         let lm_head = up.s8(&[&w.lm_head], 1);
-        let lm_mode = match std::env::var("QWENLING_LM").ok().as_deref() {
-            Some("1") | Some("q1") => TargetLmMode::Q1,
-            Some("2") | Some("q2") => TargetLmMode::Q2,
-            Some("exact") => TargetLmMode::Exact,
-            _ if std::env::var_os("QWENLING_EXACT_LM").is_some() => TargetLmMode::Exact,
-            _ => TargetLmMode::Q2,
-        };
         let (lm_q, lm_sc) = match lm_mode {
             TargetLmMode::Q1 => (up.alloc(VOCAB * (D / 32) * 4), up.alloc(VOCAB * 4)),
             TargetLmMode::Q2 => (up.alloc(VOCAB * (D / 16) * 4), up.alloc(VOCAB * 4)),
             TargetLmMode::Exact => (0, 0),
         };
-        let need_logits_buf = std::env::var_os("QWENLING_TF").is_some();
+        up.clear_arena();
+
         // big/z/hn (Attn & GDN 専用) と yd/act/aq (MoE 専用) は生存期間が完全に排他なので単一プールでエイリアス共有する!
-        let union_pool = up.f4(PF * (QKV_IX_STRIDE + 4096 + HCD));
+        let union_pool = scratch_arena.f4(PF * (QKV_IX_STRIDE + 4096 + HCD));
         let big = union_pool;
         let z = big + (PF * QKV_IX_STRIDE * 4) as u64;
         let hn = z + (PF * 4096 * 4) as u64;
@@ -788,67 +1234,90 @@ impl Gpu {
         let act = yd + (PF * 8 * D * 4) as u64;
         let aq = act + (PF * 8 * 512 * 4) as u64;
         let b = Bufs {
-            h: up.f4(PF * HCD),
+            h: scratch_arena.f4(PF * HCD),
             hn,
-            xr: up.f4(PF * HCD),
-            t1: up.f4(PF * HCD),
-            t2: up.f4(PF * HCD),
-            t3: up.f4(PF * D),
-            xin: up.f4(PF * D),
-            inj: up.f4(PF * HC),
-            inj_part: up.f4(4 * PF * HC),
+            xr: scratch_arena.f4(PF * HCD),
+            t1: scratch_arena.f4(PF * HCD),
+            t2: scratch_arena.f4(PF * HCD),
+            t3: scratch_arena.f4(PF * D),
+            xin: scratch_arena.f4(PF * D),
+            inj: scratch_arena.f4(PF * HC),
+            inj_part: scratch_arena.f4(4 * PF * HC),
             big,
             z,
-            xq: up.f4(PF * (D / 4)),
-            xss: up.f4(PF * (D / 64) * 2),
+            xq: scratch_arena.f4(PF * (D / 4)),
+            xss: scratch_arena.f4(PF * (D / 64) * 2),
             act,
             aq,
-            ass: up.f4(PF * 8 * (512 / 64) * 2),
+            ass: scratch_arena.f4(PF * 8 * (512 / 64) * 2),
             yd,
-            ids: up.f4(PF * 8),
-            wts: up.f4(PF * 8),
-            sg: up.f4(PF),
-            order: up.f4(PF * 8),
-            off: up.f4(257),
-            act_list: up.f4(NB * 8),
-            act_cnt: up.f4(1),
-            task_e: up.f4(MAX_PF_TASKS),
-            task_beg: up.f4(MAX_PF_TASKS),
-            task_cnt: up.f4(MAX_PF_TASKS),
-            ntasks: up.f4(1),
-            done: up.f4(1),
-            gdn_done: up.zeros(40 * 16 * 4),
-            part: up.f4(4 * NB * 257),
-            best: up.zeros(NB * 8),
-            lm_xq: up.f4(NB * (D / 4)),
-            lm_qsum: up.f4(NB),
-            cand_v: up.f4(NB * LM_CANDS_SAMPLE),
-            cand_i: up.f4(NB * LM_CANDS_SAMPLE),
-            logits: if need_logits_buf { up.f4(NB * VOCAB) } else { 0 },
-            am: up.f4(NB),
+            ids: scratch_arena.f4(PF * 8),
+            wts: scratch_arena.f4(PF * 8),
+            sg: scratch_arena.f4(PF),
+            order: scratch_arena.f4(PF * 8),
+            off: scratch_arena.f4(257),
+            act_list: scratch_arena.f4(NB * 8),
+            act_cnt: scratch_arena.f4(1),
+            task_e: scratch_arena.f4(MAX_PF_TASKS),
+            task_beg: scratch_arena.f4(MAX_PF_TASKS),
+            task_cnt: scratch_arena.f4(MAX_PF_TASKS),
+            ntasks: scratch_arena.f4(1),
+            done: scratch_arena.f4(1),
+            gdn_done: scratch_arena.alloc(40 * 16 * 4),
+            part: scratch_arena.f4(4 * NB * 257),
+            best: scratch_arena.alloc(NB * 8),
+            lm_xq: scratch_arena.f4(NB * (D / 4)),
+            lm_qsum: scratch_arena.f4(NB),
+            cand_v: scratch_arena.f4(NB * LM_CANDS_SAMPLE),
+            cand_i: scratch_arena.f4(NB * LM_CANDS_SAMPLE),
+            logits: if need_logits_buf { scratch_arena.f4(NB * VOCAB) } else { 0 },
+            am: scratch_arena.f4(NB),
         };
-        let stamp_enabled = std::env::var_os("QWENLING_STAMP").is_some();
-        let stamp_pf_enabled = std::env::var_os("QWENLING_STAMP_PF").is_some();
-        let stamp_buf = if stamp_enabled || stamp_pf_enabled { up.zeros(MAX_STAMPS * 8) } else { 0 };
+        let stamp_buf = if stamp_enabled || stamp_pf_enabled { scratch_arena.alloc(MAX_STAMPS * 8) } else { 0 };
 
         // 本体重み・作業バッファ確保後の空き VRAM に基づき、QSA Indexer 圧縮キーと KV キャッシュを配置する
         let n_full = layers.iter().filter(|l| matches!(l.mixer, GMixer::Attn { .. })).count();
         let ix_pooled_one = max_blocks * IX_HD * 2; // BF16
         let ix_pooled_total = n_full * ix_pooled_one;
-        let dfly_reserve = if std::env::var_os("QWENLING_DFLY").is_some() {
-            if std::env::var_os("QWENLING_DFLY_Q4").is_some() { 320usize << 20 } else { 480usize << 20 }
-        } else {
-            0
-        };
+        let has_dfly_env = std::env::var_os("QWENLING_DFLY").is_some();
+        let dfly_reserve = if has_dfly_env { if std::env::var_os("QWENLING_DFLY_Q4").is_some() { 320usize << 20 } else { 480usize << 20 } } else { 0 };
         let mut free_vram = 0usize;
         let mut _total_vram = 0usize;
         let _ = unsafe { sys::cuMemGetInfo_v2(&mut free_vram, &mut _total_vram) };
         let safety_margin = 384usize << 20;
         let kv_mode = resolve_kv_mode(max_ctx, free_vram, ix_pooled_total + dfly_reserve + safety_margin);
         let ix_on_host = kv_mode.is_host() && ix_pooled_total + dfly_reserve + safety_margin > free_vram;
+        // KV / ix_pooled の VRAM 配置分を 1 つの連続アリーナへ集約
+        let mut kv_sz = ArenaSizer::new();
+        for _ in 0..n_full {
+            if !ix_on_host {
+                kv_sz.add(ix_pooled_one);
+            }
+            if !kv_mode.is_host() {
+                if kv_mode.is_q8() {
+                    let data_b = max_ctx * 512;
+                    let sc_b = max_ctx * 8 * 2;
+                    kv_sz.add(data_b);
+                    kv_sz.add(data_b);
+                    kv_sz.add(sc_b);
+                    kv_sz.add(sc_b);
+                } else {
+                    let data_b = max_ctx * 512 * 2;
+                    kv_sz.add(data_b);
+                    kv_sz.add(data_b);
+                }
+            }
+        }
+        let mut kv_arena = if kv_sz.off > 0 {
+            let a = VramArena::new_zeroed(kv_sz.total(), &stream);
+            up.total += a.cap;
+            Some(a)
+        } else {
+            None
+        };
         for l in &mut layers {
             if let GMixer::Attn { kc, vc, ks, vs, ix_pooled, .. } = &mut l.mixer {
-                *ix_pooled = if ix_on_host { mapped(ix_pooled_one, true).0 } else { up.zeros(ix_pooled_one) };
+                *ix_pooled = if ix_on_host { mapped(ix_pooled_one, true).0 } else { kv_arena.as_mut().unwrap().alloc(ix_pooled_one) };
                 if kv_mode.is_q8() {
                     let data_b = max_ctx * 512;
                     let sc_b = max_ctx * 8 * 2;
@@ -858,10 +1327,11 @@ impl Gpu {
                         *ks = mapped(sc_b, true).0;
                         *vs = mapped(sc_b, true).0;
                     } else {
-                        *kc = up.zeros(data_b);
-                        *vc = up.zeros(data_b);
-                        *ks = up.zeros(sc_b);
-                        *vs = up.zeros(sc_b);
+                        let ka = kv_arena.as_mut().unwrap();
+                        *kc = ka.alloc(data_b);
+                        *vc = ka.alloc(data_b);
+                        *ks = ka.alloc(sc_b);
+                        *vs = ka.alloc(sc_b);
                     }
                 } else {
                     let data_b = max_ctx * 512 * 2;
@@ -869,15 +1339,22 @@ impl Gpu {
                         *kc = mapped(data_b, true).0;
                         *vc = mapped(data_b, true).0;
                     } else {
-                        *kc = up.zeros(data_b);
-                        *vc = up.zeros(data_b);
+                        let ka = kv_arena.as_mut().unwrap();
+                        *kc = ka.alloc(data_b);
+                        *vc = ka.alloc(data_b);
                     }
                 }
             }
         }
 
         let vram = up.total;
-        drop(up);
+        // DFly2 が続く場合は 112 MiB ピン留めステージングを再利用し、不要なら即時解放してホスト RAM を節約する
+        let up_stage = if has_dfly_env {
+            Some(up)
+        } else {
+            drop(up);
+            None
+        };
         let (hio_dev, hio_host) = mapped(HIO_SIZE, true);
         let prof = std::env::var_os("QWENLING_PROF").map(|_| Default::default());
         let gpu = Self {
@@ -899,7 +1376,6 @@ impl Gpu {
             hio_host,
             ple_buf: vec![0f32; PF * D].into_boxed_slice(),
             ple_rows: vec![0u64; PF * 16].into_boxed_slice(),
-            logits_host: Vec::new(),
             pos: 0,
             max_ctx,
             max_blocks,
@@ -930,6 +1406,17 @@ impl Gpu {
             launch_ns: Cell::new(0),
             wait_ns: Cell::new(0),
             stamp_dtoh_ns: Cell::new(0),
+            state_base,
+            state_bytes,
+            up_stage,
+            ple_anchor_tok: None,
+            draft_only_calls: [0, 0],
+            commit_only_calls: 0,
+            cands_scratch: Vec::with_capacity(LM_CANDS_SAMPLE),
+            probs_scratch: Vec::with_capacity(64),
+            q_scratch: Vec::with_capacity(64),
+            res_scratch: Vec::with_capacity(64),
+            logits_pinned: None,
         };
         match lm_mode {
             TargetLmMode::Q1 => {
@@ -1010,46 +1497,38 @@ impl Gpu {
         }
     }
 
-    /// PLE n-gram 埋め込みを L1/L2 キャッシュ常駐の self.ple_buf[..n*D] へデコードする。
-    /// n >= 32 (Prefill チャンク) では rayon で並列化し、Decode (n <= 8) ではスレッド起動コストを避けて直列実行する。
-    fn decode_ple_into_buf(&mut self, toks: &[u32], mut ctx: [u32; 2], do_advise: bool) {
+    /// 事前ハッシュ済み行番号 `rows` (長さ `n * 16`) から PLE 埋め込みを `dst` (長さ `n * D`) へ直接デコードする。
+    /// `n >= 32` (Prefill チャンク) では rayon で並列化し、Decode (`n <= 8`) ではスレッド起動コストを避けて直列実行する。
+    fn decode_ple_rows_into(&self, rows: &[u64], dst: &mut [f32], n: usize) {
         let t = (self.stamp_enabled || self.stamp_pf_enabled).then(std::time::Instant::now);
-        let n = toks.len();
         let total = n * 16;
-        for (b, &tok) in toks.iter().enumerate() {
-            let rows = self.w.ple_hash.rows(&ctx, tok);
-            ctx = [ctx[1], tok];
-            self.ple_rows[b * 16..][..16].copy_from_slice(&rows);
-        }
+        debug_assert_eq!(rows.len(), total);
+        debug_assert_eq!(dst.len(), n * D);
         let tbl = &self.w.ple_table;
-        if do_advise {
-            tbl.advise_rows(&self.ple_rows[..total]);
-        }
         let hd = D / 16;
         if n >= 32 {
-            let rows = &self.ple_rows[..total];
-            self.ple_buf[..n * D].par_chunks_exact_mut(D).enumerate().for_each(|(b, tok_dst)| {
+            dst.par_chunks_exact_mut(D).enumerate().for_each(|(b, tok_dst)| {
                 let r = &rows[b * 16..][..16];
                 for &row in &r[..4] {
                     tbl.prefetch_row(row as usize);
                 }
-                for (i, dst) in tok_dst.chunks_exact_mut(hd).enumerate() {
+                for (i, d) in tok_dst.chunks_exact_mut(hd).enumerate() {
                     if i + 4 < 16 {
                         tbl.prefetch_row(r[i + 4] as usize);
                     }
-                    tbl.row(r[i] as usize, dst);
+                    tbl.row(r[i] as usize, d);
                 }
             });
         } else {
             let pre = total.min(8);
-            for &r in &self.ple_rows[..pre] {
+            for &r in &rows[..pre] {
                 tbl.prefetch_row(r as usize);
             }
-            for (idx, dst) in self.ple_buf[..n * D].chunks_exact_mut(hd).enumerate() {
+            for (idx, d) in dst.chunks_exact_mut(hd).enumerate() {
                 if idx + 8 < total {
-                    tbl.prefetch_row(self.ple_rows[idx + 8] as usize);
+                    tbl.prefetch_row(rows[idx + 8] as usize);
                 }
-                tbl.row(self.ple_rows[idx] as usize, dst);
+                tbl.row(rows[idx] as usize, d);
             }
         }
         if let Some(t) = t {
@@ -1057,20 +1536,85 @@ impl Gpu {
         }
     }
 
-    fn copy_toks_and_ple(&self, toks: &[u32], pos: usize) {
+    fn write_toks_header(&self, toks: &[u32], pos: usize) {
         let p = self.hio_ptr::<i32>(HIO_TOKS);
         for (i, &t) in toks.iter().enumerate() {
             unsafe { *p.add(i) = t as i32 };
         }
         unsafe { *self.hio_ptr::<i32>(HIO_POS) = pos as i32 };
-        unsafe {
-            std::ptr::copy_nonoverlapping(self.ple_buf.as_ptr(), self.hio_ptr::<f32>(HIO_PLE), toks.len() * D);
+    }
+
+    fn copy_ple_buf_to_hio(&self, n: usize) {
+        let total = n * D;
+        if n >= 128 {
+            let dst_addr = self.hio_host + HIO_PLE;
+            self.ple_buf[..total].par_chunks(64 * D).enumerate().for_each(|(ci, ch)| unsafe {
+                std::ptr::copy_nonoverlapping(ch.as_ptr(), (dst_addr + ci * 64 * D * 4) as *mut f32, ch.len());
+            });
+        } else {
+            unsafe {
+                std::ptr::copy_nonoverlapping(self.ple_buf.as_ptr(), self.hio_ptr::<f32>(HIO_PLE), total);
+            }
         }
     }
 
+    /// GPU がアイドルなタイミングでトークン列と PLE 埋め込みを `HIO_PLE` へ直接デコード書き出しする (二重コピーなし!)
     fn write_toks(&mut self, toks: &[u32], pos: usize) {
-        self.decode_ple_into_buf(toks, self.ple_ctx, true);
-        self.copy_toks_and_ple(toks, pos);
+        self.ple_anchor_tok = None;
+        let t = (self.stamp_enabled || self.stamp_pf_enabled).then(std::time::Instant::now);
+        let n = toks.len();
+        let total = n * 16;
+        let mut ctx = self.ple_ctx;
+        for (b, &tok) in toks.iter().enumerate() {
+            let rows = self.w.ple_hash.rows(&ctx, tok);
+            ctx = [ctx[1], tok];
+            self.ple_rows[b * 16..][..16].copy_from_slice(&rows);
+        }
+        self.w.ple_table.advise_rows(&self.ple_rows[..total]);
+        if let Some(t) = t {
+            self.ple_ns.set(self.ple_ns.get() + t.elapsed().as_nanos() as u64);
+        }
+        let hio_ple = unsafe { std::slice::from_raw_parts_mut(self.hio_ptr::<f32>(HIO_PLE), n * D) };
+        self.decode_ple_rows_into(&self.ple_rows[..total], hio_ple, n);
+        self.write_toks_header(toks, pos);
+    }
+
+    /// GPU が draft / commit+draft を実行している裏で、次ラウンド先頭 anchor (slot 0) の PLE を `HIO_PLE[0..D]` へ先行デコードする
+    fn predecode_anchor_ple(&mut self, anchor: u32) {
+        let t = (self.stamp_enabled || self.stamp_pf_enabled).then(std::time::Instant::now);
+        let anchor_rows = self.w.ple_hash.rows(&self.ple_ctx, anchor);
+        self.w.ple_table.advise_rows(&anchor_rows);
+        if let Some(t) = t {
+            self.ple_ns.set(self.ple_ns.get() + t.elapsed().as_nanos() as u64);
+        }
+        let hio_ple0 = unsafe { std::slice::from_raw_parts_mut(self.hio_ptr::<f32>(HIO_PLE), D) };
+        self.decode_ple_rows_into(&anchor_rows, hio_ple0, 1);
+        self.ple_anchor_tok = Some(anchor);
+    }
+
+    /// DFly2 検証用: slot 0 (`anchor`) がすでに `HIO_PLE[0..D]` に先行デコード済みなら slot 1..NB のみ advise & デコードする
+    fn write_toks_verify(&mut self, toks: &[u32; NB], pos: usize) {
+        if self.ple_anchor_tok == Some(toks[0]) {
+            self.ple_anchor_tok = None;
+            let t = (self.stamp_enabled || self.stamp_pf_enabled).then(std::time::Instant::now);
+            let mut ctx = [self.ple_ctx[1], toks[0]];
+            let tail_n = NB - 1;
+            let total = tail_n * 16;
+            for (b, &tok) in toks[1..].iter().enumerate() {
+                let rows = self.w.ple_hash.rows(&ctx, tok);
+                ctx = [ctx[1], tok];
+                self.ple_rows[b * 16..][..16].copy_from_slice(&rows);
+            }
+            self.w.ple_table.advise_rows(&self.ple_rows[..total]);
+            if let Some(t) = t {
+                self.ple_ns.set(self.ple_ns.get() + t.elapsed().as_nanos() as u64);
+            }
+            let hio_ple_tail = unsafe { std::slice::from_raw_parts_mut(self.hio_ptr::<f32>(HIO_PLE).add(D), tail_n * D) };
+            self.decode_ple_rows_into(&self.ple_rows[..total], hio_ple_tail, tail_n);
+            self.write_toks_header(toks, pos);
+        } else {
+            self.write_toks(toks, pos);
+        }
     }
 
     fn replay(&self, g: &mut Option<(CudaGraph, Vec<&'static str>)>, track_stamp: bool, f: impl FnOnce(&Self)) {
@@ -1314,26 +1858,49 @@ impl Gpu {
         fence(Ordering::Release);
     }
 
-    fn read_cands_dist(&self, row: usize, cfg: SampleConfig) -> Vec<(u32, f32)> {
+    fn read_cands_dist_into(hio_host: usize, row: usize, cfg: SampleConfig, cands: &mut Vec<(u32, f32)>, out: &mut Vec<(u32, f32)>) {
         let base = row * LM_CANDS_SAMPLE;
-        let pi = self.hio_ptr::<i32>(HIO_CAND_I);
-        let pv = self.hio_ptr::<f32>(HIO_CAND_V);
-        let mut cands = Vec::with_capacity(LM_CANDS_SAMPLE);
+        let pi = (hio_host + HIO_CAND_I) as *const i32;
+        let pv = (hio_host + HIO_CAND_V) as *const f32;
+        cands.clear();
         for i in 0..LM_CANDS_SAMPLE {
             let id = unsafe { *pi.add(base + i) } as u32;
             let v = unsafe { *pv.add(base + i) };
             cands.push((id, v));
         }
-        sampling::build_probs_from_cands(&cands, cfg)
+        sampling::build_probs_from_cands_into(cands, out, cfg);
     }
 
-    fn read_exact_dists(&mut self, n: usize, cfg: SampleConfig) -> Vec<Vec<(u32, f32)>> {
-        let total = n * VOCAB;
-        if self.logits_host.len() < total {
-            self.logits_host.resize(total, 0.0);
+    fn read_exact_dist_row_into(
+        logits_dev: P,
+        row: usize,
+        cfg: SampleConfig,
+        logits_pinned: &mut Option<PinnedHostBuf>,
+        scratch: &mut Vec<(u32, f32)>,
+        out: &mut Vec<(u32, f32)>,
+        stream: &CudaStream,
+    ) {
+        let buf = logits_pinned.get_or_insert_with(|| PinnedHostBuf::alloc(VOCAB * 4));
+        let src = logits_dev + (row * VOCAB * 4) as u64;
+        unsafe {
+            sys::cuMemcpyDtoHAsync_v2(buf.ptr.cast(), src, VOCAB * 4, stream.cu_stream()).result().unwrap();
         }
-        unsafe { result::memcpy_dtoh_sync(&mut self.logits_host[..total], self.b.logits) }.unwrap();
-        (0..n).map(|row| sampling::build_probs_full(&self.logits_host[row * VOCAB..(row + 1) * VOCAB], cfg)).collect()
+        stream.synchronize().unwrap();
+        sampling::build_probs_full_into(buf.as_f32_slice(VOCAB), scratch, out, cfg);
+    }
+
+    fn sample_single_output(&mut self, kind: LmOutKind, cfg: SampleConfig, rng: &mut Rng) -> u32 {
+        match kind {
+            LmOutKind::Greedy => unsafe { *self.hio_ptr::<i32>(HIO_AM) as u32 },
+            LmOutKind::SampleCands => {
+                Self::read_cands_dist_into(self.hio_host, 0, cfg, &mut self.cands_scratch, &mut self.probs_scratch);
+                sampling::sample_from_probs(&self.probs_scratch, rng)
+            }
+            LmOutKind::SampleExact => {
+                Self::read_exact_dist_row_into(self.b.logits, 0, cfg, &mut self.logits_pinned, &mut self.cands_scratch, &mut self.probs_scratch, &self.stream);
+                sampling::sample_from_probs(&self.probs_scratch, rng)
+            }
+        }
     }
 
     /// Target model lm_head 出力 (Greedy argmax / SampleCands 576候補厳密再採点 / SampleExact 全語彙厳密 logits)
@@ -1566,23 +2133,9 @@ impl Gpu {
         self.dfly.is_some()
     }
 
-    /// 対話履歴の状態 (pos, PLE履歴, GDN状態/conv履歴, QSA Indexer 末尾) を瞬時にリセットする (重み・CUDA Graph は保持!)
+    /// 対話履歴の状態 (pos, PLE履歴, GDN状態/conv履歴, QSA Indexer 末尾) を 1 回の連続 memset で瞬時にリセットする (重み・CUDA Graph は保持!)
     pub fn reset(&mut self) {
-        let s = self.stream.cu_stream();
-        for l in &self.layers {
-            if let Some(p) = &l.ple {
-                unsafe { result::memset_d8_async(p.hist, 0, 9 * HCD * 4, s) }.unwrap();
-            }
-            match &l.mixer {
-                GMixer::Gdn { hist, s: gs, .. } => unsafe {
-                    result::memset_d8_async(*hist, 0, 8192 * 3 * 4, s).unwrap();
-                    result::memset_d8_async(*gs, 0, GDN_STATE * 4, s).unwrap();
-                },
-                GMixer::Attn { ix_tail, .. } => unsafe {
-                    result::memset_d8_async(*ix_tail, 0, 3 * IX_HD * 4, s).unwrap();
-                },
-            }
-        }
+        unsafe { result::memset_d8_async(self.state_base, 0, self.state_bytes, self.stream.cu_stream()) }.unwrap();
         self.stream.synchronize().unwrap();
         self.pos = 0;
         self.ple_ctx = [model::EOS; 2];
@@ -1592,45 +2145,77 @@ impl Gpu {
         self.commit_draft_ns = 0;
         self.draft_has_stamp = false;
         self.draft_is_sample = false;
+        self.ple_anchor_tok = None;
     }
 
-    /// プロンプト全体を PF=1024 チャンクのバッチ Prefill で処理し、最初の生成トークンを返す。
-    /// 途中チャンクの out_hc/lm_head はスキップし、次チャンクの CPU PLE デコードを GPU 実行の裏でオーバーラップする。
-    pub fn prefill_prompt(&mut self, ids: &[u32], cfg: SampleConfig, rng: &mut Rng) -> u32 {
+    /// 連続配置された全回帰状態 (63.1 MiB) を 1 回の D2H DMA でピン留めホスト RAM へスナップショット保存する (VRAM 0 B)
+    pub fn save_checkpoint(&self, ids: Vec<u32>, reuse: Option<StateCheckpoint>) -> StateCheckpoint {
+        debug_assert_eq!(ids.len(), self.pos);
+        let data = match reuse {
+            Some(c) if c.data.len >= self.state_bytes => c.data,
+            _ => PinnedHostBuf::alloc(self.state_bytes),
+        };
+        unsafe {
+            sys::cuMemcpyDtoHAsync_v2(data.ptr.cast(), self.state_base, self.state_bytes, self.stream.cu_stream()).result().unwrap();
+        }
+        self.stream.synchronize().unwrap();
+        StateCheckpoint { ids, pos: self.pos, ple_ctx: self.ple_ctx, last_keep: self.last_keep, data }
+    }
+
+    /// ピン留めホスト RAM 上のチェックポイントから全回帰状態 (63.1 MiB) を 1 回の H2D DMA で復元し、pos を巻き戻す
+    pub fn restore_checkpoint(&mut self, ckpt: &StateCheckpoint) {
+        debug_assert_eq!(ckpt.ids.len(), ckpt.pos);
+        unsafe {
+            sys::cuMemcpyHtoDAsync_v2(self.state_base, ckpt.data.ptr.cast(), self.state_bytes, self.stream.cu_stream()).result().unwrap();
+        }
+        self.stream.synchronize().unwrap();
+        self.pos = ckpt.pos;
+        self.ple_ctx = ckpt.ple_ctx;
+        self.last_keep = ckpt.last_keep;
+        self.draft_has_stamp = false;
+        self.draft_is_sample = false;
+        self.ple_anchor_tok = None;
+    }
+
+    /// 途中プレフィックス (チェックポイント作成用) を lm_head なしで高速 Prefill する
+    pub fn prefill_prefix(&mut self, ids: &[u32]) {
+        if ids.is_empty() {
+            return;
+        }
+        self.prefill_chunks(ids, None);
+    }
+
+    fn prefill_chunks(&mut self, ids: &[u32], last_lm: Option<LmOutKind>) {
         assert!(!ids.is_empty());
         assert!(self.pos + ids.len() <= self.max_ctx, "コンテキスト上限 ({}) を超えます", self.max_ctx);
-        let kind = self.lm_out_kind(cfg);
-        if kind == LmOutKind::SampleExact {
-            self.ensure_logits_buf();
-        }
+        self.ple_anchor_tok = None;
         let chunk_sz = std::env::var("QWENLING_PF_CHUNK").ok().and_then(|s| s.parse::<usize>().ok()).unwrap_or(PF).clamp(1, PF);
-        // プロンプト全トークンの PLE ページを 1 回の process_madvise で一括非同期先読みし、各チャンク開始時の ple_ctx を計算
+        // プロンプト全トークンの PLE 行番号を 1 回だけハッシュ計算し、1 回の process_madvise で一括先読みする (二重ハッシュを除去!)
         let chunks: Vec<&[u32]> = ids.chunks(chunk_sz).collect();
-        let mut chunk_ctxs = Vec::with_capacity(chunks.len());
+        let mut all_rows = Vec::with_capacity(ids.len() * 16);
         let mut ctx = self.ple_ctx;
-        {
-            let mut all = Vec::with_capacity(ids.len() * 16);
-            for &c in &chunks {
-                chunk_ctxs.push(ctx);
-                for &tok in c {
-                    let rows = self.w.ple_hash.rows(&ctx, tok);
-                    ctx = [ctx[1], tok];
-                    all.extend_from_slice(&rows);
-                }
-            }
-            self.w.ple_table.advise_rows(&all);
+        for &tok in ids {
+            let rows = self.w.ple_hash.rows(&ctx, tok);
+            ctx = [ctx[1], tok];
+            all_rows.extend_from_slice(&rows);
         }
+        self.w.ple_table.advise_rows(&all_rows);
         let end_ctx = ctx;
 
-        // チャンク 0 の PLE を CPU で並列デコード (チャンク 1 以降は前チャンク GPU 実行の裏で隠蔽する!)
-        self.decode_ple_into_buf(chunks[0], chunk_ctxs[0], false);
+        // チャンク 0 は GPU アイドル中なので HIO_PLE へ直接並列デコード (8 MB の二重コピーを完全除去!)
+        {
+            let n0 = chunks[0].len();
+            let hio_ple0 = unsafe { std::slice::from_raw_parts_mut(self.hio_ptr::<f32>(HIO_PLE), n0 * D) };
+            self.decode_ple_rows_into(&all_rows[..n0 * 16], hio_ple0, n0);
+        }
 
         let last_idx = chunks.len() - 1;
         // PF=1024 のフル途中チャンクが同モード (密 / QSA) で 2 回以上出現する場合に CUDA Graph をキャプチャ再利用
         let (mut full_dense_cnt, mut full_qsa_cnt, mut sim_pos) = (0usize, 0usize, self.pos);
         for (i, &c) in chunks.iter().enumerate() {
             let n = c.len();
-            if i != last_idx && n == PF {
+            let emit_lm = i == last_idx && last_lm.is_some();
+            if !emit_lm && n == PF {
                 if (sim_pos + n) / IX_BLK > IX_TOPK {
                     full_qsa_cnt += 1;
                 } else {
@@ -1640,15 +2225,20 @@ impl Gpu {
             sim_pos += n;
         }
 
+        let mut tok_off = 0usize;
         for (ci, &c) in chunks.iter().enumerate() {
             let n = c.len();
             let is_last = ci == last_idx;
+            let emit_kind = if is_last { last_lm } else { None };
             let use_qsa = (self.pos + n) / IX_BLK > IX_TOPK;
-            self.copy_toks_and_ple(c, self.pos);
+            if ci > 0 {
+                self.copy_ple_buf_to_hio(n);
+            }
+            self.write_toks_header(c, self.pos);
             self.clear_flag();
 
             let do_stamp = self.stamp_pf_enabled;
-            let can_graph = !is_last
+            let can_graph = emit_kind.is_none()
                 && n == PF
                 && !do_stamp
                 && (if use_qsa { full_qsa_cnt >= 2 || self.prefill_qsa_graph.is_some() } else { full_dense_cnt >= 2 || self.prefill_full_graph.is_some() });
@@ -1677,11 +2267,18 @@ impl Gpu {
                     self.launch("stamp", 1usize, 32, 0, &[self.stamp_buf, 0u64]);
                 }
                 if n > NB {
-                    self.body_prefill(n, is_last.then_some(kind), use_qsa);
+                    self.body_prefill(n, emit_kind, use_qsa);
                 } else {
-                    self.body(n, true, if is_last { BodyLm::Last(kind) } else { BodyLm::Skip });
+                    self.body(
+                        n,
+                        true,
+                        match emit_kind {
+                            Some(k) => BodyLm::Last(k),
+                            None => BodyLm::Skip,
+                        },
+                    );
                 }
-                if is_last && kind == LmOutKind::Greedy {
+                if emit_kind == Some(LmOutKind::Greedy) {
                     k!(self, "signal_done", 1usize, 32, 0; self.b.am, self.hio_dev + HIO_AM as u64, 1i32, self.hio_dev + HIO_FLAG as u64, 1u32);
                 } else {
                     k!(self, "signal_done", 1usize, 32, 0; 0u64, 0u64, 0i32, self.hio_dev + HIO_FLAG as u64, 1u32);
@@ -1700,33 +2297,38 @@ impl Gpu {
             };
 
             // GPU がチャンク ci を処理している裏で、次チャンク ci+1 の PLE を self.ple_buf に先読みデコード!
+            let next_off = tok_off + n;
             if ci + 1 < chunks.len() {
-                self.decode_ple_into_buf(chunks[ci + 1], chunk_ctxs[ci + 1], false);
+                let n_next = chunks[ci + 1].len();
+                let mut ple_buf = std::mem::replace(&mut self.ple_buf, Box::new([]));
+                self.decode_ple_rows_into(&all_rows[next_off * 16..(next_off + n_next) * 16], &mut ple_buf[..n_next * D], n_next);
+                self.ple_buf = ple_buf;
             }
             self.wait_flag();
             if do_stamp {
                 self.collect_stamps(&names);
             }
             self.pos += n;
+            tok_off = next_off;
         }
         self.ple_ctx = end_ctx;
         // 末尾チャンクは常に最終トークン 1 行だけを out_hc -> b.xin[0..D] & last_sel[0] に書き出している (DFly2 select_row 用)
         self.last_keep = 1;
-        match kind {
-            LmOutKind::Greedy => unsafe { *self.hio_ptr::<i32>(HIO_AM) as u32 },
-            LmOutKind::SampleCands => {
-                let probs = self.read_cands_dist(0, cfg);
-                sampling::sample_from_probs(&probs, rng)
-            }
-            LmOutKind::SampleExact => {
-                let probs = self.read_exact_dists(1, cfg);
-                sampling::sample_from_probs(&probs[0], rng)
-            }
-        }
     }
 
-    /// DFly2 なし用: 1 トークンを in-place で進めて次のトークンを返す (1 Graph Launch + 1 spin-wait)
-    pub fn step_single(&mut self, tok: u32, cfg: SampleConfig, rng: &mut Rng) -> u32 {
+    /// プロンプト全体を PF=1024 チャンクのバッチ Prefill で処理し、最初の生成トークンを返す。
+    /// 途中チャンクの out_hc/lm_head はスキップし、次チャンクの CPU PLE デコードを GPU 実行の裏でオーバーラップする。
+    pub fn prefill_prompt(&mut self, ids: &[u32], cfg: SampleConfig, rng: &mut Rng) -> u32 {
+        let kind = self.lm_out_kind(cfg);
+        if kind == LmOutKind::SampleExact {
+            self.ensure_logits_buf();
+        }
+        self.prefill_chunks(ids, Some(kind));
+        self.sample_single_output(kind, cfg, rng)
+    }
+
+    /// DFly2 なし用 (非同期開始): 1 トークンの CUDA Graph を起動し、GPU 実行中に呼び出し側でトークン出力を重ねられるようにする
+    pub fn start_step_single(&mut self, tok: u32, cfg: SampleConfig) -> PendingSingleStep {
         assert!(self.pos < self.max_ctx, "コンテキスト上限 ({}) に達しました", self.max_ctx);
         let kind = self.lm_out_kind(cfg);
         if kind == LmOutKind::SampleExact {
@@ -1744,27 +2346,29 @@ impl Gpu {
             }
         });
         self.step1_graphs[kind as usize] = g;
-        self.wait_flag();
-        if let Some((_, names)) = &self.step1_graphs[kind as usize] {
-            self.collect_stamps(names);
-        }
         self.ple_ctx = [self.ple_ctx[1], tok];
         self.pos += 1;
         self.last_keep = 1;
-        match kind {
-            LmOutKind::Greedy => unsafe { *self.hio_ptr::<i32>(HIO_AM) as u32 },
-            LmOutKind::SampleCands => {
-                let probs = self.read_cands_dist(0, cfg);
-                sampling::sample_from_probs(&probs, rng)
-            }
-            LmOutKind::SampleExact => {
-                let probs = self.read_exact_dists(1, cfg);
-                sampling::sample_from_probs(&probs[0], rng)
-            }
-        }
+        PendingSingleStep { kind }
     }
 
-    /// DFly2 初回用: commit なしで草稿だけを非同期起動する (prefill 直後に 1 回呼ぶ)
+    /// DFly2 なし用 (完了待ち + サンプリング): `start_step_single` の完了を待って次トークンを返す
+    pub fn finish_step_single(&mut self, pending: PendingSingleStep, cfg: SampleConfig, rng: &mut Rng) -> u32 {
+        self.wait_flag();
+        if let Some((_, names)) = &self.step1_graphs[pending.kind as usize] {
+            self.collect_stamps(names);
+        }
+        self.sample_single_output(pending.kind, cfg, rng)
+    }
+
+    /// DFly2 なし用: 1 トークンを in-place で進めて次のトークンを返す (1 Graph Launch + 1 spin-wait)
+    pub fn step_single(&mut self, tok: u32, cfg: SampleConfig, rng: &mut Rng) -> u32 {
+        let pending = self.start_step_single(tok, cfg);
+        self.finish_step_single(pending, cfg, rng)
+    }
+
+    /// DFly2 初回用: commit なしで草稿だけを非同期起動する (prefill 直後に 1 回呼ぶ)。
+    /// 1 ターンに 1 回しか呼ばれないため、初回呼び出しでは 116 ノードの Graph キャプチャをスキップして直接ストリーム実行し、2 回目以降 (対話/サーバー) で Graph 化する。
     pub fn start_draft_only(&mut self, anchor: u32, cfg: SampleConfig, rng: &mut Rng) {
         assert!(self.pos + NB <= self.max_ctx);
         let sample = !cfg.is_greedy();
@@ -1777,20 +2381,35 @@ impl Gpu {
             *self.hio_ptr::<i32>(HIO_DPOS) = self.pos as i32;
         }
         self.clear_flag();
+        let calls = &mut self.draft_only_calls[sample as usize];
+        *calls = calls.saturating_add(1);
+        let use_graph = *calls >= 2;
         let mut d = self.dfly.take().expect("DFly2 を読み込んでいない");
-        let mut g = if sample { d.draft_only_sample_graph.take() } else { d.draft_only_graph.take() };
-        self.replay(&mut g, false, |s| {
-            s.draft_body(&d, s.hio_dev + HIO_ANCHOR as u64, s.hio_dev + HIO_DPOS as u64, s.hio_dev + HIO_KEEP as u64, sample);
-            k!(s, "signal_done", 1usize, 32, 0; d.drafts, s.hio_dev + HIO_DRAFTS as u64, (NB - 1) as i32, s.hio_dev + HIO_FLAG as u64, 1u32);
-        });
-        if sample {
-            d.draft_only_sample_graph = g;
+        if use_graph {
+            let mut g = if sample { d.draft_only_sample_graph.take() } else { d.draft_only_graph.take() };
+            self.replay(&mut g, false, |s| {
+                s.draft_body(&d, s.hio_dev + HIO_ANCHOR as u64, s.hio_dev + HIO_DPOS as u64, s.hio_dev + HIO_KEEP as u64, sample);
+                k!(s, "signal_done", 1usize, 32, 0; d.drafts, s.hio_dev + HIO_DRAFTS as u64, (NB - 1) as i32, s.hio_dev + HIO_FLAG as u64, 1u32);
+            });
+            if sample {
+                d.draft_only_sample_graph = g;
+            } else {
+                d.draft_only_graph = g;
+            }
         } else {
-            d.draft_only_graph = g;
+            let t = self.stamp_enabled.then(std::time::Instant::now);
+            self.draft_body(&d, self.hio_dev + HIO_ANCHOR as u64, self.hio_dev + HIO_DPOS as u64, self.hio_dev + HIO_KEEP as u64, sample);
+            k!(self, "signal_done", 1usize, 32, 0; d.drafts, self.hio_dev + HIO_DRAFTS as u64, (NB - 1) as i32, self.hio_dev + HIO_FLAG as u64, 1u32);
+            let _ = unsafe { sys::cuStreamQuery(self.stream.cu_stream()) };
+            if let Some(t) = t {
+                self.launch_ns.set(self.launch_ns.get() + t.elapsed().as_nanos() as u64);
+            }
         }
         self.dfly = Some(d);
         self.draft_has_stamp = false;
         self.draft_is_sample = sample;
+        // GPU が初回草稿を実行している裏で anchor (slot 0) の PLE を HIO_PLE[0..D] へ先行デコードする
+        self.predecode_anchor_ple(anchor);
     }
 
     /// 非同期起動した草稿 (または commit + 草稿) の完了を待ち、7 語の草稿を受け取る
@@ -1810,30 +2429,10 @@ impl Gpu {
         std::array::from_fn(|i| unsafe { *p.add(i) as u32 })
     }
 
-    /// 非同期起動したサンプリング草稿の完了を待ち、7 語の草稿と各スロットの正規化分布 q を受け取る
-    pub fn wait_draft_sample(&mut self) -> ([u32; NB - 1], [Vec<(u32, f32)>; NB - 1]) {
-        let drafts = self.wait_draft();
-        let p_len = self.hio_ptr::<i32>(HIO_DR_Q_LEN);
-        let p_ids = self.hio_ptr::<i32>(HIO_DR_Q_IDS);
-        let p_probs = self.hio_ptr::<f32>(HIO_DR_Q_PROBS);
-        let dists = std::array::from_fn(|slot| {
-            let len = (unsafe { *p_len.add(slot) } as usize).min(LM_CANDS_SAMPLE);
-            let base = slot * LM_CANDS_SAMPLE;
-            let mut v = Vec::with_capacity(len);
-            for i in 0..len {
-                let id = unsafe { *p_ids.add(base + i) } as u32;
-                let prob = unsafe { *p_probs.add(base + i) };
-                v.push((id, prob));
-            }
-            v
-        });
-        (drafts, dists)
-    }
-
     /// DFly2 検証 (貪欲高速パス): [anchor, d0..d6] の 8 行を一括順伝播して各行の argmax [8] を返す (状態は未確定)
     pub fn verify_step(&mut self, toks: &[u32; NB]) -> [u32; NB] {
         assert!(self.pos + NB <= self.max_ctx);
-        self.write_toks(toks, self.pos);
+        self.write_toks_verify(toks, self.pos);
         self.clear_flag();
         let kind = LmOutKind::Greedy;
         let mut g = self.verify_graphs[kind as usize].take();
@@ -1850,14 +2449,15 @@ impl Gpu {
         std::array::from_fn(|i| unsafe { *p.add(i) as u32 })
     }
 
-    /// DFly2 検証 (確率サンプリング): [anchor, d0..d6] の 8 行を一括順伝播して各行の正規化ターゲット分布 [8] を返す (状態は未確定)
-    pub fn verify_step_sample(&mut self, toks: &[u32; NB], cfg: SampleConfig) -> [Vec<(u32, f32)>; NB] {
+    /// DFly2 検証 (確率サンプリング・遅延ゼロアロケーション):
+    /// 8 行を一括順伝播した上で、棄却サンプリングで実際に必要となったスロット `0..=reject_idx` のみ草稿/ターゲット分布を読み出し・構築する。
+    pub fn verify_and_sample_speculative(&mut self, toks: &[u32; NB], cfg: SampleConfig, rng: &mut Rng) -> (Vec<u32>, usize) {
         assert!(self.pos + NB <= self.max_ctx);
         let kind = self.lm_out_kind(cfg);
         if kind == LmOutKind::SampleExact {
             self.ensure_logits_buf();
         }
-        self.write_toks(toks, self.pos);
+        self.write_toks_verify(toks, self.pos);
         self.clear_flag();
         let mut g = self.verify_graphs[kind as usize].take();
         self.replay(&mut g, true, |s| {
@@ -1873,17 +2473,43 @@ impl Gpu {
         if let Some((_, names)) = &self.verify_graphs[kind as usize] {
             self.verify_ns += self.collect_stamps(names);
         }
-        match kind {
-            LmOutKind::Greedy => {
-                let p = self.hio_ptr::<i32>(HIO_AM);
-                std::array::from_fn(|i| vec![(unsafe { *p.add(i) } as u32, 1.0)])
-            }
-            LmOutKind::SampleCands => std::array::from_fn(|i| self.read_cands_dist(i, cfg)),
-            LmOutKind::SampleExact => {
-                let mut iter = self.read_exact_dists(NB, cfg).into_iter();
-                std::array::from_fn(|_| iter.next().unwrap())
-            }
-        }
+        let hio_host = self.hio_host;
+        let logits_dev = self.b.logits;
+        let stream = &self.stream;
+        let cands_scratch = &mut self.cands_scratch;
+        let logits_pinned = &mut self.logits_pinned;
+        let q_buf = &mut self.q_scratch;
+        let p_buf = &mut self.probs_scratch;
+        let res_buf = &mut self.res_scratch;
+        sampling::verify_speculative_lazy(
+            &toks[1..],
+            |slot, dst| {
+                let p_len = (hio_host + HIO_DR_Q_LEN) as *const i32;
+                let p_ids = (hio_host + HIO_DR_Q_IDS) as *const i32;
+                let p_probs = (hio_host + HIO_DR_Q_PROBS) as *const f32;
+                let len = (unsafe { *p_len.add(slot) } as usize).min(LM_CANDS_SAMPLE);
+                let base = slot * LM_CANDS_SAMPLE;
+                dst.clear();
+                for i in 0..len {
+                    let id = unsafe { *p_ids.add(base + i) } as u32;
+                    let prob = unsafe { *p_probs.add(base + i) };
+                    dst.push((id, prob));
+                }
+            },
+            |row, dst| match kind {
+                LmOutKind::Greedy => {
+                    let p = (hio_host + HIO_AM) as *const i32;
+                    dst.clear();
+                    dst.push((unsafe { *p.add(row) } as u32, 1.0));
+                }
+                LmOutKind::SampleCands => Self::read_cands_dist_into(hio_host, row, cfg, cands_scratch, dst),
+                LmOutKind::SampleExact => Self::read_exact_dist_row_into(logits_dev, row, cfg, logits_pinned, cands_scratch, dst, stream),
+            },
+            q_buf,
+            p_buf,
+            res_buf,
+            rng,
+        )
     }
 
     /// DFly2 確定 + 次の草稿を 1 本の CUDA Graph で非同期起動する (GPU 実行中に CPU で出力をデコード可能!)
@@ -1920,13 +2546,14 @@ impl Gpu {
         self.dfly = Some(d);
         self.draft_has_stamp = true;
         self.draft_is_sample = sample;
-        // GPU が commit+draft (3.5 ms) を実行している裏で、次ラウンド先頭 anchor の PLE 16 行を先読みする
-        let anchor_rows = self.w.ple_hash.rows(&self.ple_ctx, anchor);
-        self.w.ple_table.advise_rows(&anchor_rows);
+        // GPU が commit+draft (3.5 ms) を実行している裏で、次ラウンド先頭 anchor の PLE 16 行を先読み＋HIO_PLE[0..D] へ直接デコードする!
+        self.predecode_anchor_ple(anchor);
     }
 
-    /// 確定だけ行う (終了時や max_ctx 付近でのフォールバック)
+    /// 確定だけ行う (終了時や max_ctx 付近でのフォールバック)。
+    /// 1 ターン末尾で 1 回しか呼ばれないため、初回呼び出しでは Graph キャプチャをスキップして直接ストリーム実行し、2 回目以降 (対話/サーバー) で Graph 化する。
     pub fn commit_only(&mut self, committed_toks: &[u32]) {
+        self.ple_anchor_tok = None;
         let keep = committed_toks.len();
         for &t in committed_toks {
             self.ple_ctx = [self.ple_ctx[1], t];
@@ -1935,12 +2562,19 @@ impl Gpu {
         self.last_keep = keep;
         unsafe { *self.hio_ptr::<i32>(HIO_KEEP) = keep as i32 };
         self.clear_flag();
-        let mut g = self.commit_graph.take();
-        self.replay(&mut g, false, |s| {
-            s.commit_body();
-            k!(s, "signal_done", 1usize, 32, 0; 0u64, 0u64, 0i32, s.hio_dev + HIO_FLAG as u64, 1u32);
-        });
-        self.commit_graph = g;
+        self.commit_only_calls = self.commit_only_calls.saturating_add(1);
+        if self.commit_only_calls >= 2 {
+            let mut g = self.commit_graph.take();
+            self.replay(&mut g, false, |s| {
+                s.commit_body();
+                k!(s, "signal_done", 1usize, 32, 0; 0u64, 0u64, 0i32, s.hio_dev + HIO_FLAG as u64, 1u32);
+            });
+            self.commit_graph = g;
+        } else {
+            self.commit_body();
+            k!(self, "signal_done", 1usize, 32, 0; 0u64, 0u64, 0i32, self.hio_dev + HIO_FLAG as u64, 1u32);
+            let _ = unsafe { sys::cuStreamQuery(self.stream.cu_stream()) };
+        }
         self.wait_flag();
     }
 
@@ -1998,6 +2632,66 @@ mod tests {
         for &k in KERNELS {
             assert!(text.contains(k), "カーネル {k} が PTX に見つからない");
         }
+    }
+
+    /// CUBIN リンク・ロード + VramArena / Up 連続バッチ転送 + PinnedHostBuf ラウンドトリップ検証
+    #[test]
+    fn cubin_link_and_arena_batch_upload() {
+        let Ok(ctx) = CudaContext::new(0) else { return };
+        ctx.bind_to_thread().unwrap();
+        let stream = ctx.new_stream().unwrap();
+
+        // 1. Minimal kernel PTX -> SASS CUBIN link & load
+        let tiny_cu = r#"extern "C" __global__ void noop_kernel(int *x) { if (threadIdx.x == 0) x[0] += 1; }"#;
+        let ptx = compile_ptx_with_opts(tiny_cu, CompileOptions { arch: Some("sm_120"), ..Default::default() }).unwrap();
+        let cubin = link_ptx_to_cubin(&ptx.to_src()).expect("cuLink PTX->CUBIN failed");
+        assert!(!cubin.is_empty());
+        let module = ctx.load_module(Ptx::from_binary(cubin)).expect("load_module(CUBIN) failed");
+        assert!(module.load_function("noop_kernel").is_ok());
+
+        // 2. VramArena + Up bump-batched uploads coalesce small & medium buffers accurately
+        let a_data: Vec<u8> = (0..137usize).map(|i| (i * 13) as u8).collect();
+        let b_data: Vec<u8> = (0..4099usize).map(|i| (i * 7 + 3) as u8).collect();
+        let c_data: Vec<u8> = (0..65536usize).map(|i| (i * 31 + 5) as u8).collect();
+        let mut sizer = ArenaSizer::new();
+        sizer.add(a_data.len());
+        sizer.add(b_data.len());
+        sizer.add(c_data.len());
+        let arena = VramArena::new(sizer.total());
+        let mut up = Up::new(stream.clone(), 1 << 20);
+        up.set_arena(arena);
+        let pa = up.bytes(&a_data);
+        let pb = up.bytes(&b_data);
+        let pc = up.bytes(&c_data);
+        up.clear_arena();
+        stream.synchronize().unwrap();
+
+        let mut got_a = vec![0u8; a_data.len()];
+        let mut got_b = vec![0u8; b_data.len()];
+        let mut got_c = vec![0u8; c_data.len()];
+        unsafe {
+            result::memcpy_dtoh_sync(&mut got_a, pa).unwrap();
+            result::memcpy_dtoh_sync(&mut got_b, pb).unwrap();
+            result::memcpy_dtoh_sync(&mut got_c, pc).unwrap();
+        }
+        assert_eq!(got_a, a_data);
+        assert_eq!(got_b, b_data);
+        assert_eq!(got_c, c_data);
+
+        // 3. PinnedHostBuf single-shot D2H -> H2D round-trip (same path as 63.1 MiB StateCheckpoint)
+        let pbuf = PinnedHostBuf::alloc(arena.cap);
+        unsafe {
+            sys::cuMemcpyDtoHAsync_v2(pbuf.ptr.cast(), arena.base, arena.cap, stream.cu_stream()).result().unwrap();
+            result::memset_d8_async(arena.base, 0, arena.cap, stream.cu_stream()).unwrap();
+            sys::cuMemcpyHtoDAsync_v2(arena.base, pbuf.ptr.cast(), arena.cap, stream.cu_stream()).result().unwrap();
+        }
+        stream.synchronize().unwrap();
+        let mut got_c2 = vec![0u8; c_data.len()];
+        unsafe {
+            result::memcpy_dtoh_sync(&mut got_c2, pc).unwrap();
+            let _ = result::free_sync(arena.base);
+        }
+        assert_eq!(got_c2, c_data);
     }
 
     #[test]

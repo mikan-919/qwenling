@@ -31,6 +31,7 @@ mod strata;
 
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::Path;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 fn find(dir: &Path, pred: impl Fn(&str) -> bool) -> std::path::PathBuf {
@@ -224,21 +225,54 @@ fn parse_args(args: &[String]) -> Mode {
     Mode::OneShot { prompt: args[2].clone(), effort: effort.into(), max_new }
 }
 
-/// トークン列を UTF-8 境界を守りながらストリーム出力する。TTY 対話時は <think> 内を薄字表示する。
-struct StreamPrinter<'a> {
+/// ByteLevel トークナイザ向け O(1) 増分デコーダ (未確定 UTF-8 末尾の数トークンのみ保持し、毎トークンの O(N²) 全再デコードを排除する)。
+pub(crate) struct IncrementalDecoder<'a> {
     tok: &'a tokenizers::Tokenizer,
-    out: Vec<u32>,
-    printed: usize,
+    pending: Vec<u32>,
+}
+
+impl<'a> IncrementalDecoder<'a> {
+    pub(crate) fn new(tok: &'a tokenizers::Tokenizer) -> Self {
+        Self { tok, pending: Vec::with_capacity(8) }
+    }
+
+    #[inline]
+    pub(crate) fn push(&mut self, id: u32) -> Option<String> {
+        self.pending.push(id);
+        let text = self.tok.decode(&self.pending, false).unwrap();
+        if !text.ends_with('\u{FFFD}') {
+            self.pending.clear();
+            if text.is_empty() { None } else { Some(text) }
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn finish(&mut self) -> Option<String> {
+        if self.pending.is_empty() {
+            return None;
+        }
+        let text = self.tok.decode(&self.pending, false).unwrap();
+        self.pending.clear();
+        if text.is_empty() { None } else { Some(text) }
+    }
+}
+
+/// トークン列を UTF-8 境界を守りながら O(1) でストリーム出力する。TTY 対話時は <think> 内を薄字表示する。
+struct StreamPrinter<'a> {
+    dec: IncrementalDecoder<'a>,
+    count: usize,
     dim_think: bool,
     dim_active: bool,
     in_think: bool,
     closed_think: bool,
+    think_tail: String,
 }
 
 impl<'a> StreamPrinter<'a> {
     fn new(tok: &'a tokenizers::Tokenizer, effort: &str, dim_think: bool) -> Self {
         let in_think = effort != "off";
-        Self { tok, out: Vec::new(), printed: 0, dim_think, dim_active: false, in_think, closed_think: !in_think }
+        Self { dec: IncrementalDecoder::new(tok), count: 0, dim_think, dim_active: false, in_think, closed_think: !in_think, think_tail: String::new() }
     }
 
     fn push(&mut self, id: u32) {
@@ -246,11 +280,9 @@ impl<'a> StreamPrinter<'a> {
             print!("\x1b[2m");
             self.dim_active = true;
         }
-        self.out.push(id);
-        let text = self.tok.decode(&self.out, false).unwrap();
-        if !text.ends_with('\u{FFFD}') {
-            self.write_chunk(&text[self.printed..]);
-            self.printed = text.len();
+        self.count += 1;
+        if let Some(chunk) = self.dec.push(id) {
+            self.write_chunk(&chunk);
         }
     }
 
@@ -259,18 +291,34 @@ impl<'a> StreamPrinter<'a> {
             return;
         }
         if self.in_think {
-            if let Some(pos) = chunk.find("</think>") {
-                let end = pos + "</think>".len();
+            const CLOSE: &str = "</think>";
+            // 分割された `</think>` も確実に検出するため、直近末尾と結合して確認する
+            let prev_len = self.think_tail.len();
+            self.think_tail.push_str(chunk);
+            if let Some(pos) = self.think_tail.find(CLOSE) {
+                let end = pos + CLOSE.len();
+                let before_in_chunk = &self.think_tail[prev_len..end.max(prev_len)];
+                let after = &self.think_tail[end.max(prev_len)..];
                 if self.dim_active {
-                    print!("{}\x1b[0m{}", &chunk[..end], &chunk[end..]);
+                    print!("{before_in_chunk}\x1b[0m{after}");
                     self.dim_active = false;
                 } else {
                     print!("{chunk}");
                 }
                 self.in_think = false;
                 self.closed_think = true;
+                self.think_tail.clear();
             } else {
                 print!("{chunk}");
+                // 次チャンクとの境界判定用に末尾 CLOSE.len()-1 バイトだけ残す
+                let keep = CLOSE.len() - 1;
+                if self.think_tail.len() > keep {
+                    let mut cut = self.think_tail.len() - keep;
+                    while cut < self.think_tail.len() && !self.think_tail.is_char_boundary(cut) {
+                        cut += 1;
+                    }
+                    self.think_tail.drain(..cut);
+                }
             }
         } else {
             print!("{chunk}");
@@ -279,18 +327,15 @@ impl<'a> StreamPrinter<'a> {
     }
 
     fn finish(mut self) -> (usize, bool) {
-        if !self.out.is_empty() {
-            let text = self.tok.decode(&self.out, false).unwrap();
-            if self.printed < text.len() {
-                self.write_chunk(&text[self.printed..]);
-            }
+        if let Some(rest) = self.dec.finish() {
+            self.write_chunk(&rest);
         }
         if self.dim_active {
             print!("\x1b[0m");
         }
         println!();
         io::stdout().flush().ok();
-        (self.out.len(), self.closed_think)
+        (self.count, self.closed_think)
     }
 }
 
@@ -348,6 +393,8 @@ pub(crate) struct GenOpts<'a> {
     pub(crate) stops: &'a [u32; 2],
     pub(crate) max_new: usize,
     pub(crate) sample: sampling::SampleConfig,
+    /// No-DFly2 単発ステップで `on_token` (デコード/出力) を次トークンの GPU 計算とオーバーラップする (カスタム stop 文字列未使用時)
+    pub(crate) overlap_single: bool,
 }
 
 struct TurnOpts<'a> {
@@ -360,16 +407,25 @@ struct TurnOpts<'a> {
 }
 
 /// GPU で 1 ターン分の Prefill + 生成 (確率サンプリング / 貪欲法) を実行する (単発/対話/サーバー・DFly2 有無すべて共通)。
+/// on_prefill は Prefill 直後 (最初の生成トークンが KV/GDN へ確定される前) に呼ばれ、サーバーのチェックポイント保存に使える。
 /// on_token が false を返すと即座に生成を中断する (stop 文字列一致やクライアント切断時)。
 /// ターン終了時、実際に KV/GDN へ確定された全トークンを committed に厳密記録する。
-fn generate_gpu(g: &mut gpu::Gpu, ids: &[u32], opts: GenOpts<'_>, rng: &mut sampling::Rng, mut on_token: impl FnMut(u32) -> bool) -> GenResult {
-    let GenOpts { stops, max_new, sample } = opts;
+fn generate_gpu(
+    g: &mut gpu::Gpu,
+    ids: &[u32],
+    opts: GenOpts<'_>,
+    rng: &mut sampling::Rng,
+    mut on_prefill: impl FnMut(&gpu::Gpu),
+    mut on_token: impl FnMut(u32) -> bool,
+) -> GenResult {
+    let GenOpts { stops, max_new, sample, overlap_single } = opts;
     let start_pos = g.pos;
     let mut committed = Vec::with_capacity(ids.len() + max_new);
     let t1 = Instant::now();
     let first = g.prefill_prompt(ids, sample, rng);
     let prefill_dur = t1.elapsed();
     committed.extend_from_slice(ids);
+    on_prefill(g);
 
     let t2 = Instant::now();
     let mut n = 0usize;
@@ -386,6 +442,22 @@ fn generate_gpu(g: &mut gpu::Gpu, ids: &[u32], opts: GenOpts<'_>, rng: &mut samp
         let mut next = first;
         loop {
             n += 1;
+            if overlap_single && n < max_new && g.pos < g.max_ctx {
+                // GPU の次ステップを先に非同期起動し、その 7 ms の裏で CPU のトークンデコード・出力を重ねる!
+                committed.push(next);
+                let pending = g.start_step_single(next, sample);
+                let keep_going = on_token(next);
+                let after = g.finish_step_single(pending, sample, rng);
+                if !keep_going {
+                    break;
+                }
+                if stops.contains(&after) {
+                    hit_stop_tok = true;
+                    break;
+                }
+                next = after;
+                continue;
+            }
             if !on_token(next) || n >= max_new {
                 unfed.push(next);
                 break;
@@ -427,13 +499,12 @@ fn generate_gpu(g: &mut gpu::Gpu, ids: &[u32], opts: GenOpts<'_>, rng: &mut samp
                         let accepted: Vec<u32> = toks[1..keep].iter().copied().chain([am[keep - 1]]).collect();
                         (toks, accepted, keep)
                     } else {
-                        let (drafts, draft_dists) = g.wait_draft_sample();
+                        let drafts = g.wait_draft();
                         draft_running = false;
                         let mut toks = [0u32; gpu::NB];
                         toks[0] = anchor;
                         toks[1..].copy_from_slice(&drafts);
-                        let target_dists = g.verify_step_sample(&toks, sample);
-                        let (accepted, keep) = sampling::verify_speculative(&drafts, &draft_dists, &target_dists, rng);
+                        let (accepted, keep) = g.verify_and_sample_speculative(&toks, sample, rng);
                         (toks, accepted, keep)
                     };
 
@@ -553,7 +624,7 @@ fn generate_cpu(
     rng: &mut sampling::Rng,
     mut on_token: impl FnMut(u32) -> bool,
 ) -> GenResult {
-    let GenOpts { stops, max_new, sample } = opts;
+    let GenOpts { stops, max_new, sample, .. } = opts;
     let start_pos = st.pos;
     let mut committed = Vec::with_capacity(ids.len() + max_new);
     let t1 = Instant::now();
@@ -689,18 +760,31 @@ impl Engine {
             Engine::Cpu(_, _) => "CPU",
         }
     }
-    pub(crate) fn generate(&mut self, ids: &[u32], opts: GenOpts<'_>, rng: &mut sampling::Rng, on_token: impl FnMut(u32) -> bool) -> GenResult {
+    pub(crate) fn generate_with_hook(
+        &mut self,
+        ids: &[u32],
+        opts: GenOpts<'_>,
+        rng: &mut sampling::Rng,
+        on_prefill: impl FnMut(&gpu::Gpu),
+        on_token: impl FnMut(u32) -> bool,
+    ) -> GenResult {
         match self {
-            Engine::Gpu(g) => generate_gpu(g, ids, opts, rng, on_token),
+            Engine::Gpu(g) => generate_gpu(g, ids, opts, rng, on_prefill, on_token),
             Engine::Cpu(w, st) => generate_cpu(w, st, ids, opts, rng, on_token),
         }
     }
     fn run_turn(&mut self, ids: &[u32], opts: &TurnOpts<'_>, rng: &mut sampling::Rng) -> TurnStats {
         let mut printer = StreamPrinter::new(opts.tok, opts.effort, opts.dim_think);
-        let res = self.generate(ids, GenOpts { stops: opts.stops, max_new: opts.max_new, sample: opts.sample }, rng, |tk| {
-            printer.push(tk);
-            true
-        });
+        let res = self.generate_with_hook(
+            ids,
+            GenOpts { stops: opts.stops, max_new: opts.max_new, sample: opts.sample, overlap_single: true },
+            rng,
+            |_| {},
+            |tk| {
+                printer.push(tk);
+                true
+            },
+        );
         let (gen_toks, closed_think) = printer.finish();
         debug_assert_eq!(gen_toks, res.gen_toks);
         TurnStats {
@@ -962,7 +1046,7 @@ fn main() {
             run_chat(eng, &tok, &stops, effort, max_new, sample);
         }
         Mode::Serve { bind, effort, max_new } => {
-            server::run_server(eng, &tok, &stops, &bind, effort, max_new, sample);
+            server::run_server(eng, Arc::new(tok), &stops, &bind, effort, max_new, sample);
         }
         Mode::OneShot { prompt, effort, max_new } => {
             let ids = build_turn_ids(&tok, true, &[], false, &effort, None, &prompt);
@@ -1155,5 +1239,68 @@ mod tests {
             )
             .unwrap();
         assert_eq!(inc2.as_slice(), full2.get_ids());
+    }
+
+    #[test]
+    fn incremental_decoder_matches_full_decode_multibyte_and_emoji() {
+        // 1. In-memory ByteLevel BPE tokenizer (runs even without models/compact)
+        use tokenizers::decoders::byte_level::ByteLevel as ByteLevelDecoder;
+        use tokenizers::models::bpe::BPE;
+        use tokenizers::pre_tokenizers::byte_level::ByteLevel as ByteLevelPreTok;
+        // Build byte-level alphabet (exact GPT-2 / Qwen ByteLevel mapping)
+        let mut bs: Vec<u8> = (b'!'..=b'~').chain(0xa1u8..=0xacu8).chain(0xaeu8..=0xffu8).collect();
+        let mut cs: Vec<u32> = bs.iter().map(|&b| b as u32).collect();
+        let mut n = 0u32;
+        for b in 0u8..=255 {
+            if !bs.contains(&b) {
+                bs.push(b);
+                cs.push(256 + n);
+                n += 1;
+            }
+        }
+        let vocab: tokenizers::models::bpe::Vocab = cs.iter().enumerate().map(|(i, &c)| (char::from_u32(c).unwrap().to_string(), i as u32)).collect();
+        let bpe = BPE::builder().vocab_and_merges(vocab, vec![]).build().unwrap();
+        let mut tok = tokenizers::Tokenizer::new(bpe);
+        tok.with_pre_tokenizer(Some(ByteLevelPreTok::new(false, false, false)));
+        tok.with_decoder(Some(ByteLevelDecoder::new(false, false, false)));
+
+        let sample = "Hello Rust! 日本語の思考</think>答えは🦀🚀🎉と42です\n";
+        let enc = tok.encode(sample, false).unwrap();
+        let ids = enc.get_ids();
+        assert!(ids.len() > 20);
+        let mut dec = IncrementalDecoder::new(&tok);
+        let mut out = String::new();
+        for &id in ids {
+            if let Some(chunk) = dec.push(id) {
+                assert!(!chunk.contains('\u{FFFD}'));
+                out.push_str(&chunk);
+            }
+        }
+        if let Some(rest) = dec.finish() {
+            out.push_str(&rest);
+        }
+        assert_eq!(out, tok.decode(ids, false).unwrap());
+        assert_eq!(out, sample);
+
+        // 2. Also verify on real models/compact/tokenizer.json if available
+        for path in [Path::new("models/compact/tokenizer.json"), Path::new("/home/nixos/ghq/github.com/mikan-919/qwenling/models/compact/tokenizer.json")] {
+            if path.exists() {
+                let real = tokenizers::Tokenizer::from_file(path).unwrap();
+                let enc = real.encode("<think>日本語と🦀絵文字のテスト</think>Rust でクイックソートを書いて！", false).unwrap();
+                let ids = enc.get_ids();
+                let mut dec = IncrementalDecoder::new(&real);
+                let mut out = String::new();
+                for &id in ids {
+                    if let Some(c) = dec.push(id) {
+                        out.push_str(&c);
+                    }
+                }
+                if let Some(rest) = dec.finish() {
+                    out.push_str(&rest);
+                }
+                assert_eq!(out, real.decode(ids, false).unwrap());
+                break;
+            }
+        }
     }
 }
