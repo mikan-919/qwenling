@@ -124,8 +124,11 @@ const KERNELS: &[&str] = &[
     "embed_h_init",
     "embed_one",
     "fwht",
+    "fwht_f16_pf",
     "fwht_quant_q8",
+    "fwht_quant_q8_f16_pf",
     "rms_fwht_hc",
+    "rms_fwht_hc_f16_pf",
     "rms_group",
     "mv_s8k_n1",
     "mv_s8k_n1_inj",
@@ -137,12 +140,15 @@ const KERNELS: &[&str] = &[
     "mv_s8k_tc_lm",
     "mv_s8k_pf",
     "mv_s8k_pf_inj",
+    "mv_s8k_pf_f32_inj",
     "mv_s8k_pf_swiglu",
+    "mv_s8k_pf_sg",
     "unpack_argmax",
     "hc_down_inj_n1",
     "hc_down_inj_tc",
     "hc_down_inj_pf",
     "hc_t1_reduce_fwht_pf",
+    "hc_t1_reduce_fwht_sk_pf",
     "hc_up_mix_n1",
     "hc_up_mix_tc",
     "hc_up_mix_pf",
@@ -155,9 +161,12 @@ const KERNELS: &[&str] = &[
     "gdn_commit_reg",
     "gdn_pf_wy",
     "gdn_pf_state_tc",
+    "gdn_pf_out_f16",
+    "gdn_pf_out_f32",
     "qk_prep_bf16",
     "qk_prep_q8",
     "ix_key_append",
+    "ix_key_append_pf",
     "ix_key_commit",
     "qsa_score_decode",
     "qsa_score_pf",
@@ -183,6 +192,7 @@ const KERNELS: &[&str] = &[
     "moe_dn_n1",
     "moe_dn_t",
     "moe_dn_pf",
+    "moe_finish_inject_pf",
     "moe_finish_inject",
     "ple_gate",
     "ple_conv",
@@ -1719,14 +1729,19 @@ impl Gpu {
         }
     }
 
-    fn mv_s8_pf(&self, m: &MatS8, x: P, y: P, n: usize) {
-        let grid = (n.div_ceil(64), m.logical_rows.div_ceil(64));
-        k!(self, "mv_s8k_pf", grid, 256, 0; m.q, m.eff, x, y, m.logical_rows as i32, m.padded_rows as i32, m.cols as i32, n as i32);
+    fn mv_s8_pf(&self, m: &MatS8, x_h: P, y: P, n: usize) {
+        let grid = (n.div_ceil(128), m.logical_rows.div_ceil(64));
+        k!(self, "mv_s8k_pf", grid, 256, 0; m.q, m.eff, x_h, y, m.logical_rows as i32, m.padded_rows as i32, m.cols as i32, n as i32);
     }
 
-    fn mv_s8_pf_inj(&self, m: &MatS8, x: P, n: usize) {
-        let grid = (n.div_ceil(64), m.logical_rows.div_ceil(64));
-        k!(self, "mv_s8k_pf_inj", grid, 256, 0; m.q, m.eff, x, self.b.h, self.b.inj, m.logical_rows as i32, m.padded_rows as i32, m.cols as i32, n as i32);
+    fn mv_s8_pf_inj(&self, m: &MatS8, x_h: P, n: usize) {
+        let grid = (n.div_ceil(128), m.logical_rows.div_ceil(64));
+        k!(self, "mv_s8k_pf_inj", grid, 256, 0; m.q, m.eff, x_h, self.b.h, self.b.inj, m.logical_rows as i32, m.padded_rows as i32, m.cols as i32, n as i32);
+    }
+
+    fn mv_s8_pf_f32_inj(&self, m: &MatS8, x: P, n: usize) {
+        let grid = (n.div_ceil(128), m.logical_rows.div_ceil(64));
+        k!(self, "mv_s8k_pf_f32_inj", grid, 256, 0; m.q, m.eff, x, self.b.h, self.b.inj, m.logical_rows as i32, m.padded_rows as i32, m.cols as i32, n as i32);
     }
 
     fn hyper_n1_from(&self, hc: &GHyper, h_ptr: P) {
@@ -1739,12 +1754,19 @@ impl Gpu {
 
     fn hyper_pf(&self, hc: &GHyper, n: usize) {
         let b = &self.b;
-        k!(self, "rms_fwht_hc", HC * n, 256, 0; b.h, hc.norm, b.hn, b.xr);
-        let inj_part = if hc.has_inj { b.inj_part } else { 0u64 };
+        let split_k = if n >= 512 {
+            1usize
+        } else if n >= 128 {
+            2usize
+        } else {
+            4usize
+        };
+        k!(self, "rms_fwht_hc_f16_pf", HC * n, 256, 0; b.h, hc.norm, b.hn, b.xr);
+        let inj_dst = if hc.has_inj { if split_k == 1 { b.inj } else { b.inj_part } } else { 0u64 };
         let inj_out = if hc.has_inj { b.inj } else { 0u64 };
-        k!(self, "hc_down_inj_pf", (n.div_ceil(64), hc.down_inj.logical_rows.div_ceil(64), 4), 256, 0; hc.down_inj.q, hc.down_inj.eff, b.xr, b.t1, inj_part, hc.down_inj.logical_rows as i32, hc.down_inj.padded_rows as i32, n as i32);
-        k!(self, "hc_t1_reduce_fwht_pf", n, 64, 0; b.t1, b.inj_part, b.t2, inj_out, n as i32);
-        k!(self, "hc_up_mix_pf", (n.div_ceil(64), 128usize), 256, 0; hc.up.q, hc.up.eff, b.t2, b.hn, b.xin, n as i32);
+        k!(self, "hc_down_inj_pf", (n.div_ceil(64), 4usize, split_k), 256, 0; hc.down_inj.q, hc.down_inj.eff, b.xr, b.t1, inj_dst, hc.down_inj.logical_rows as i32, hc.down_inj.padded_rows as i32, n as i32);
+        k!(self, "hc_t1_reduce_fwht_sk_pf", n, 64, 0; b.t1, b.inj_part, b.t2, inj_out, n as i32, split_k as i32);
+        k!(self, "hc_up_mix_pf", (n.div_ceil(128), 128usize), 256, 0; hc.up.q, hc.up.eff, b.t2, b.hn, b.xin, n as i32);
     }
 
     fn hyper(&self, hc: &GHyper, n: usize) {
@@ -1991,16 +2013,18 @@ impl Gpu {
         let b = &self.b;
         let pos_ptr = self.hio_dev + HIO_POS as u64;
         let ple_ptr = self.hio_dev + HIO_PLE as u64;
-        let max_tasks = if n <= 32 { n * 8 } else { (248 + n.div_ceil(4)).min(MAX_PF_TASKS) };
+        let max_tasks = if n <= 32 { n * 8 } else { (252 + n / 8).min(MAX_PF_TASKS) };
         let pf_old = std::env::var("QWENLING_PF_OLD").ok();
         let old_gdn = matches!(pf_old.as_deref(), Some("1" | "gdn"));
         let old_attn = matches!(pf_old.as_deref(), Some("1" | "attn"));
-        let sb_cap = ((PF * HCD) / self.max_blocks).clamp(1, 64);
+        // QSA スコア領域として b.z + b.hn (連続 50.33 MB = PF * 12288 f32) を共用し、サブバッチ数を最大 4x 削減!
+        let qsa_score_floats = if b.hn == b.z + (PF * 4096 * 4) as u64 { PF * (4096 + HCD) } else { PF * 4096 };
+        let sb_cap = (qsa_score_floats / self.max_blocks).clamp(1, 256);
         k!(self, "embed_h_init", (n, D / 128), 32, 0; self.embed_dev, self.hio_dev + HIO_TOKS as u64, b.h);
 
         for (il, l) in self.layers.iter().enumerate() {
             if let Some(p) = &l.ple {
-                k!(self, "fwht", n * D / 128, 32, 0; ple_ptr, b.xr);
+                k!(self, "fwht_f16_pf", n * D / 128, 32, 0; ple_ptr, b.xr);
                 self.mv_s8_pf(&p.key, b.xr, b.t1, n);
                 k!(self, "rms_group", HC * n, 256, 0; b.t1, p.norm_key, b.t2, D as i32, HC as i32);
                 self.mv_s8_pf(&p.value, b.xr, b.t1, n);
@@ -2014,12 +2038,13 @@ impl Gpu {
                 GMixer::Gdn { qkvz, ab, out, a_neg, dt_bias, conv, norm, hist, s, .. } => {
                     let ga = b.t1;
                     let gb = b.t1 + (PF * 32 * 4) as u64;
-                    k!(self, "fwht", n * D / 128, 32, 0; b.xin, b.xr);
-                    k!(self, "gdn_qkvz_s6_pf", (n.div_ceil(64), qkvz.rows / 64), 256, 0; qkvz.p, b.xr, b.big, b.z, n as i32);
+                    k!(self, "fwht_f16_pf", n * D / 128, 32, 0; b.xin, b.xr);
+                    k!(self, "gdn_qkvz_s6_pf", (n.div_ceil(128), qkvz.rows / 64), 256, 0; qkvz.p, b.xr, b.big, b.z, n as i32);
                     k!(self, "gdn_ab_bf16_pf", (n.div_ceil(32), 4usize), 128, 0; *ab, b.xin, ga, gb, n as i32);
                     let done16 = b.gdn_done + (il * 16 * 4) as u64;
                     if old_gdn {
                         k!(self, "gdn_step_reg", 32usize, 256, 0; b.big, *conv, *hist, ga, gb, *a_neg, *dt_bias, *s, b.z, *norm, b.hn, n as i32, 1i32, done16);
+                        self.mv_s8_pf_f32_inj(out, b.hn, n);
                     } else {
                         let nchunks = n.div_ceil(64);
                         let align256 = |x: usize| (x + 255) & !255;
@@ -2033,52 +2058,54 @@ impl Gpu {
                         let (bq, bk, bw, bu, ba, bg) =
                             (b.xr + off_q as u64, b.xr + off_k as u64, b.xr + off_w as u64, b.xr + off_u as u64, b.xr + off_a as u64, b.xr + off_g as u64);
                         k!(self, "gdn_pf_wy", (32usize, nchunks), 256, 49664usize; b.big, *conv, *hist, ga, gb, *a_neg, *dt_bias, bq, bk, bw, bu, ba, bg, n as i32);
-                        k!(self, "gdn_pf_state_tc", 32usize, 256, 85760usize; bq, bk, bw, bu, ba, bg, b.big, *hist, *s, b.z, *norm, b.hn, n as i32, done16);
+                        k!(self, "gdn_pf_state_tc", (32usize, 2usize), 256, 44544usize; bq, bk, bw, bu, ba, bg, b.big, *hist, *s, b.t2, n as i32, done16);
+                        k!(self, "gdn_pf_out_f16", (n * 32).div_ceil(8), 256, 0; b.t2, b.z, *norm, b.hn, (n * 32) as i32);
+                        self.mv_s8_pf_inj(out, b.hn, n);
                     }
-                    self.mv_s8_pf_inj(out, b.hn, n);
                 }
                 GMixer::Attn { qkv_ix, o, q_norm, k_norm, ix_q_norm, ix_k_norm, kc, vc, ks, vs, ix_pooled, ix_tail, last_sel, .. } => {
-                    k!(self, "fwht", n * D / 128, 32, 0; b.xin, b.xr);
+                    k!(self, "fwht_f16_pf", n * D / 128, 32, 0; b.xin, b.xr);
                     self.mv_s8_pf(qkv_ix, b.xr, b.big, n);
                     let qk_name = if self.kv_mode.is_q8() { "qk_prep_q8" } else { "qk_prep_bf16" };
                     let ix_q = b.t1;
                     let pf_sel = b.t1 + (PF * IX_NH * IX_HD * 4) as u64;
                     k!(self, qk_name, (22usize, n), 256, 0; b.big, *q_norm, *k_norm, *ix_q_norm, b.t2, *kc, *vc, *ks, *vs, ix_q, pos_ptr, QKV_IX_STRIDE as i32);
-                    k!(self, "ix_key_append", 1usize, 128, 0; b.big, QKV_IX_STRIDE as i32, (9216 + IX_NH * IX_HD) as i32, *ix_k_norm, *ix_tail, 0u64, *ix_pooled, pos_ptr, n as i32, 1i32);
+                    k!(self, "ix_key_append_pf", n.div_ceil(4), 128, 0; b.big, QKV_IX_STRIDE as i32, (9216 + IX_NH * IX_HD) as i32, *ix_k_norm, *ix_tail, *ix_pooled, pos_ptr, n as i32);
                     if use_qsa {
                         for q_off in (0..n).step_by(sb_cap) {
                             let sb = (n - q_off).min(sb_cap);
-                            k!(self, "qsa_score_pf", (36usize, sb.div_ceil(16)), 128, 0; ix_q, *ix_pooled, pos_ptr, q_off as i32, sb as i32, self.max_blocks as i32, b.xr);
+                            k!(self, "qsa_score_pf", (36usize, sb.div_ceil(32)), 128, 0; ix_q, *ix_pooled, pos_ptr, q_off as i32, sb as i32, self.max_blocks as i32, b.z);
                             let dst_sel = pf_sel + (q_off * IX_TOPK * 4) as u64;
-                            k!(self, "qsa_topk_512", sb, 256, 0; b.xr, pos_ptr, q_off as i32, self.max_blocks as i32, dst_sel);
+                            k!(self, "qsa_topk_512", sb, 256, 0; b.z, pos_ptr, q_off as i32, self.max_blocks as i32, dst_sel);
                         }
                         if is_last {
                             k!(self, "copy_sel_row", 1usize, 256, 0; pf_sel, (n - 1) as i32, *last_sel);
                         }
                         let qsa_attn = if self.kv_mode.is_q8() { "attn_prefill_qsa_q8" } else { "attn_prefill_qsa_bf16" };
-                        k!(self, qsa_attn, (n, 2usize), 128, 0; b.t2, *kc, *vc, *ks, *vs, b.big, QKV_IX_STRIDE as i32, pf_sel, b.hn, pos_ptr, n as i32);
+                        k!(self, qsa_attn, (n, 2usize), 256, 0; b.t2, *kc, *vc, *ks, *vs, b.big, QKV_IX_STRIDE as i32, pf_sel, b.hn, pos_ptr, n as i32);
                     } else if old_attn {
                         let attn_name = if self.kv_mode.is_q8() { "attn_q8_fwht" } else { "attn_bf16_fwht" };
                         k!(self, attn_name, (16usize, n), 256, 0; b.t2, *kc, *vc, *ks, *vs, b.big, QKV_IX_STRIDE as i32, 0u64, b.hn, pos_ptr);
                     } else {
                         let tc_name = if self.kv_mode.is_q8() { "attn_prefill_tc_q8" } else { "attn_prefill_tc" };
-                        k!(self, tc_name, (n.div_ceil(16), 16usize), 128, 0; b.t2, *kc, *vc, *ks, *vs, b.big, QKV_IX_STRIDE as i32, b.hn, pos_ptr, n as i32);
+                        k!(self, tc_name, (n.div_ceil(16), 8usize), 128, 0; b.t2, *kc, *vc, *ks, *vs, b.big, QKV_IX_STRIDE as i32, b.hn, pos_ptr, n as i32);
                     }
-                    self.mv_s8_pf_inj(o, b.hn, n);
+                    self.mv_s8_pf_f32_inj(o, b.hn, n);
                 }
             }
             self.hyper_pf(&l.mlp_hc, n);
             k!(self, "router_gemm_pf", (n.div_ceil(32), 16usize), 128, 0; l.router_sg, b.xin, b.t1, n as i32);
             k!(self, "router_topk_pf", n.div_ceil(8), 256, 0; b.t1, b.ids, b.wts, b.sg, n as i32);
             k!(self, "router_sort_pf", 1usize, 256, 0; b.ids, b.order, b.off, b.task_e, b.task_beg, b.task_cnt, b.ntasks, n as i32);
-            k!(self, "fwht_quant_q8", (D / 128, n), 32, 0; b.xin, b.xr, b.xq, b.xss, D as i32);
-            k!(self, "moe_gu_pf", (max_tasks, 8usize), 128, 0; self.exp_meta, il as i32, b.order, b.task_e, b.task_beg, b.task_cnt, b.ntasks, b.xq, b.xss, b.act, self.s15_lut, self.e8p_lut);
+            k!(self, "fwht_quant_q8_f16_pf", (D / 128, n), 32, 0; b.xin, b.xr, b.xq, b.xss, D as i32);
+            // Shared expert を先に実行し b.t3 = sigm(sg)*sh_dn で初期化 (67MB yd を完全撤廃し L2 常駐 8.4MB b.t3 に直接 weighted atomicAdd!)
+            k!(self, "mv_s8k_pf_swiglu", (n.div_ceil(128), l.sh_gu.logical_rows.div_ceil(64)), 256, 0; l.sh_gu.q, l.sh_gu.eff, b.xr, b.t1, l.sh_gu.logical_rows as i32, l.sh_gu.padded_rows as i32, D as i32, n as i32);
+            k!(self, "fwht_f16_pf", n * 512 / 128, 32, 0; b.t1, b.t2);
+            k!(self, "mv_s8k_pf_sg", (n.div_ceil(128), l.sh_dn.logical_rows.div_ceil(64)), 256, 0; l.sh_dn.q, l.sh_dn.eff, b.t2, b.t3, b.sg, l.sh_dn.logical_rows as i32, l.sh_dn.padded_rows as i32, l.sh_dn.cols as i32, n as i32);
+            k!(self, "moe_gu_pf", (max_tasks, 8usize), 256, 0; self.exp_meta, il as i32, b.order, b.task_e, b.task_beg, b.task_cnt, b.ntasks, b.xq, b.xss, b.act, self.s15_lut, self.e8p_lut);
             k!(self, "fwht_quant_q8", (512 / 128, n * 8), 32, 0; b.act, 0u64, b.aq, b.ass, 512i32);
-            k!(self, "moe_dn_pf", (max_tasks, D / 128), 128, 0; self.exp_meta, il as i32, b.order, b.task_e, b.task_beg, b.task_cnt, b.ntasks, b.aq, b.ass, b.yd, self.s15_lut, self.e8p_lut);
-            k!(self, "mv_s8k_pf_swiglu", (n.div_ceil(64), l.sh_gu.logical_rows.div_ceil(64)), 256, 0; l.sh_gu.q, l.sh_gu.eff, b.xr, b.t1, l.sh_gu.logical_rows as i32, l.sh_gu.padded_rows as i32, D as i32, n as i32);
-            k!(self, "fwht", n * 512 / 128, 32, 0; b.t1, b.t2);
-            self.mv_s8_pf(&l.sh_dn, b.t2, b.t3, n);
-            k!(self, "moe_finish_inject", n * D / 256, 256, 0; b.yd, b.wts, b.t3, b.sg, b.inj, b.h, n as i32);
+            k!(self, "moe_dn_pf", (max_tasks, D / 128), 256, 0; self.exp_meta, il as i32, b.order, b.task_e, b.task_beg, b.task_cnt, b.ntasks, b.aq, b.ass, b.t3, b.wts, self.s15_lut, self.e8p_lut);
+            k!(self, "moe_finish_inject_pf", (n * (D / 4)).div_ceil(256), 256, 0; b.t3, b.inj, b.h, n as i32);
         }
 
         if let Some(kind) = last_lm {
@@ -2715,6 +2742,8 @@ mod tests {
                 "gdn_commit_reg",
                 "gdn_pf_wy",
                 "gdn_pf_state_tc",
+                "gdn_pf_out_f16",
+                "gdn_pf_out_f32",
                 "attn_bf16_fwht",
                 "attn_q8_fwht",
                 "attn_prefill_tc",
@@ -2723,6 +2752,7 @@ mod tests {
                 "attn_prefill_qsa_q8",
                 "qk_prep_q8",
                 "ix_key_append",
+                "ix_key_append_pf",
                 "ix_key_commit",
                 "qsa_score_decode",
                 "qsa_score_pf",
@@ -2735,20 +2765,27 @@ mod tests {
                 "hc_down_inj_tc",
                 "hc_down_inj_pf",
                 "hc_t1_reduce_fwht_pf",
+                "hc_t1_reduce_fwht_sk_pf",
                 "hc_up_mix_n1",
                 "hc_up_mix_tc",
                 "hc_up_mix_pf",
+                "rms_fwht_hc_f16_pf",
                 "moe_gu_n1",
                 "moe_gu_t",
                 "moe_gu_pf",
                 "moe_dn_n1",
                 "moe_dn_t",
                 "moe_dn_pf",
+                "moe_finish_inject_pf",
                 "mv_s8k_n1",
                 "mv_s8k_tc",
                 "mv_s8k_pf",
                 "mv_s8k_pf_inj",
+                "mv_s8k_pf_f32_inj",
                 "mv_s8k_pf_swiglu",
+                "mv_s8k_pf_sg",
+                "fwht_f16_pf",
+                "fwht_quant_q8_f16_pf",
                 "mv_q4_n1",
                 "mv_q4_tc",
                 "mv_q4_tc_swiglu",
@@ -2860,15 +2897,21 @@ mod tests {
             sc
         };
 
-        // 1. mv_s8k_pf / _inj / _swiglu vs mv_s8k_tc / _inj / _swiglu & mv_s8k_n1 at T = 70 (crosses BN=64 & t_warp=32!)
+        // 1. fwht_f16_pf + mv_s8k_pf / _inj / _f32_inj / _swiglu vs mv_s8k_tc / _inj / _swiglu & mv_s8k_n1 at T = 134 (crosses BN=128 & t_warp=64!)
         {
-            let (lr, pr, cols, t) = (260usize, 288usize, 256usize, 70usize);
+            let (lr, pr, cols, t) = (260usize, 288usize, 256usize, 134usize);
             let wq: Vec<u8> = (0..pr * cols).map(|_| ((rng() * 120.0) as i8) as u8).collect();
             let wsc = make_s8_sc(pr, cols, 0x2c00, &mut rng); // d = 0.0625
-            let x: Vec<f32> = (0..t * cols).map(|_| rng()).collect();
+            let x_raw: Vec<f32> = (0..t * cols).map(|_| rng()).collect();
             let dwq = up.bytes(&wq);
             let dweff = up.bytes(&wsc);
-            let dx = up.f32s(&x);
+            let dx_raw = up.f32s(&x_raw);
+            let dx_tmp = up.f4(t * cols);
+            let dx = up.f4(t * cols);
+            let dx_h = up.f4(t * (cols / 2));
+            launch("fwht", ((t * cols / 128) as u32, 1, 1), 32, &[dx_raw, dx_tmp]);
+            launch("fwht", ((t * cols / 128) as u32, 1, 1), 32, &[dx_tmp, dx]);
+            launch("fwht_f16_pf", ((t * cols / 128) as u32, 1, 1), 32, &[dx_tmp, dx_h]);
             let y_tc = up.f4(t * lr);
             let y_pf = up.f4(t * lr);
             let y_n1 = up.f4(lr);
@@ -2892,28 +2935,33 @@ mod tests {
             }
             launch("mv_s8k_n1", ((pr / 8) as u32, 1, 1), 128, &[dwq, dweff, dx, y_n1, lr as u64, pr as u64, cols as u64]);
             launch("mv_s8k_n1_swiglu", ((pr / 8) as u32, 1, 1), 128, &[dwq, dweff, dx, ys_n1, lr as u64, pr as u64, cols as u64]);
-            launch("mv_s8k_pf", (t.div_ceil(64) as u32, lr.div_ceil(64) as u32, 1), 256, &[dwq, dweff, dx, y_pf, lr as u64, pr as u64, cols as u64, t as u64]);
+            launch(
+                "mv_s8k_pf",
+                (t.div_ceil(128) as u32, lr.div_ceil(64) as u32, 1),
+                256,
+                &[dwq, dweff, dx_h, y_pf, lr as u64, pr as u64, cols as u64, t as u64],
+            );
             launch(
                 "mv_s8k_pf_swiglu",
-                (t.div_ceil(64) as u32, lr.div_ceil(64) as u32, 1),
+                (t.div_ceil(128) as u32, lr.div_ceil(64) as u32, 1),
                 256,
-                &[dwq, dweff, dx, ys_pf, lr as u64, pr as u64, cols as u64, t as u64],
+                &[dwq, dweff, dx_h, ys_pf, lr as u64, pr as u64, cols as u64, t as u64],
             );
             stream.synchronize().unwrap();
             let y_tc_h = dtoh(y_tc, t * lr);
             let ys_tc_h = dtoh(ys_tc, t * (lr / 2));
-            check("mv_s8k_pf_t70", &y_tc_h, &dtoh(y_pf, t * lr), 1e-4);
-            check("mv_s8k_pf_swiglu_t70", &ys_tc_h, &dtoh(ys_pf, t * (lr / 2)), 1e-4);
+            check("mv_s8k_pf_t134", &y_tc_h, &dtoh(y_pf, t * lr), 1e-4);
+            check("mv_s8k_pf_swiglu_t134", &ys_tc_h, &dtoh(ys_pf, t * (lr / 2)), 1e-4);
             check("mv_s8k_n1_vs_tc", &y_tc_h[..lr], &dtoh(y_n1, lr), 1e-3);
             check("mv_s8k_n1_swiglu_tc", &ys_tc_h[..lr / 2], &dtoh(ys_n1, lr / 2), 1e-3);
 
-            // Also mv_s8k_pf_inj with logical_rows = D = 2048
+            // Also mv_s8k_pf_inj (FP16) & mv_s8k_pf_f32_inj (FP32) with logical_rows = D = 2048
             let (lr2, pr2) = (D, D);
             let wq2: Vec<u8> = (0..pr2 * cols).map(|_| ((rng() * 120.0) as i8) as u8).collect();
             let wsc2 = make_s8_sc(pr2, cols, 0x2c00, &mut rng);
             let inj: Vec<f32> = (0..t * HC).map(|_| rng()).collect();
             let (dwq2, dweff2, dinj) = (up.bytes(&wq2), up.bytes(&wsc2), up.f32s(&inj));
-            let (h_tc, h_pf) = (up.f4(t * HCD), up.f4(t * HCD));
+            let (h_tc, h_pf, h_pf32) = (up.f4(t * HCD), up.f4(t * HCD), up.f4(t * HCD));
             for off_t in (0..t).step_by(NB) {
                 let n = (t - off_t).min(NB);
                 launch(
@@ -2935,25 +2983,36 @@ mod tests {
             }
             launch(
                 "mv_s8k_pf_inj",
-                (t.div_ceil(64) as u32, lr2.div_ceil(64) as u32, 1),
+                (t.div_ceil(128) as u32, lr2.div_ceil(64) as u32, 1),
                 256,
-                &[dwq2, dweff2, dx, h_pf, dinj, lr2 as u64, pr2 as u64, cols as u64, t as u64],
+                &[dwq2, dweff2, dx_h, h_pf, dinj, lr2 as u64, pr2 as u64, cols as u64, t as u64],
+            );
+            launch(
+                "mv_s8k_pf_f32_inj",
+                (t.div_ceil(128) as u32, lr2.div_ceil(64) as u32, 1),
+                256,
+                &[dwq2, dweff2, dx, h_pf32, dinj, lr2 as u64, pr2 as u64, cols as u64, t as u64],
             );
             stream.synchronize().unwrap();
-            check("mv_s8k_pf_inj_t70", &dtoh(h_tc, t * HCD), &dtoh(h_pf, t * HCD), 1e-4);
+            let h_tc_h = dtoh(h_tc, t * HCD);
+            check("mv_s8k_pf_inj_t134", &h_tc_h, &dtoh(h_pf, t * HCD), 1e-4);
+            check("mv_s8k_pf_f32_inj_t134", &h_tc_h, &dtoh(h_pf32, t * HCD), 1e-4);
         }
 
-        // 2. hc_down_inj_pf + hc_t1_reduce_fwht_pf + hc_up_mix_pf vs _tc & _n1 (T = 70)
+        // 2. rms_fwht_hc_f16_pf + hc_down_inj_pf (split_k=4 & split_k=1) + hc_t1_reduce_fwht_sk_pf + hc_up_mix_pf (BN=128) vs _tc & _n1 (T = 134)
         {
-            let (lr, pr, t) = (260usize, 288usize, 70usize);
+            let (lr, pr, t) = (260usize, 288usize, 134usize);
             let wdq: Vec<u8> = (0..pr * HCD).map(|_| ((rng() * 100.0) as i8) as u8).collect();
             let wde = make_s8_sc(pr, HCD, 0x211e, &mut rng); // d = 0.01
             let wuq: Vec<u8> = (0..HCD * 256).map(|_| ((rng() * 100.0) as i8) as u8).collect();
             let wue = make_s8_sc(HCD, 256, 0x211e, &mut rng);
-            let xr: Vec<f32> = (0..t * HCD).map(|_| rng()).collect();
-            let hn: Vec<f32> = (0..t * HCD).map(|_| rng()).collect();
-            let (dwdq, dwde, dwuq, dwue, dxr, dhn) = (up.bytes(&wdq), up.bytes(&wde), up.bytes(&wuq), up.bytes(&wue), up.f32s(&xr), up.f32s(&hn));
-            let (t1_tc, t1_pf, t1_n1, injp_tc, injp_pf, inj_tc, inj_pf, inj_n1, t1h_tc, t1h, xin_tc, xin_pf, xin_n1) = (
+            let h_in: Vec<f32> = (0..t * HCD).map(|_| rng()).collect();
+            let nw_in: Vec<f32> = (0..HCD).map(|_| rng() * 0.2).collect();
+            let (dwdq, dwde, dwuq, dwue, dh_in, dnw) = (up.bytes(&wdq), up.bytes(&wde), up.bytes(&wuq), up.bytes(&wue), up.f32s(&h_in), up.f32s(&nw_in));
+            let (dxr, dhn, dxr_h, dhn_pf) = (up.f4(t * HCD), up.f4(t * HCD), up.f4(t * (HCD / 2)), up.f4(t * HCD));
+            launch("rms_fwht_hc", ((HC * t) as u32, 1, 1), 256, &[dh_in, dnw, dhn, dxr]);
+            launch("rms_fwht_hc_f16_pf", ((HC * t) as u32, 1, 1), 256, &[dh_in, dnw, dhn_pf, dxr_h]);
+            let (t1_tc, t1_pf, t1_n1, injp_tc, injp_pf, inj_tc, inj_pf, inj_pf1, inj_n1, t1h_tc, t1h, xin_tc, xin_pf, xin_pf1, xin_n1) = (
                 up.f4(4 * NB * 256),
                 up.f4(4 * t * 256),
                 up.f4(256),
@@ -2961,9 +3020,11 @@ mod tests {
                 up.f4(4 * t * HC),
                 up.f4(t * HC),
                 up.f4(t * HC),
+                up.f4(t * HC),
                 up.f4(HC),
                 up.f4(NB * 128),
                 up.f4(t * 128),
+                up.f4(t * D),
                 up.f4(t * D),
                 up.f4(t * D),
                 up.f4(D),
@@ -2981,26 +3042,29 @@ mod tests {
             }
             launch("hc_down_inj_n1", ((pr / 4) as u32, 1, 1), 128, &[dwdq, dwde, dxr, t1_n1, inj_n1, lr as u64, pr as u64]);
             launch("hc_up_mix_n1", (128, 1, 1), 128, &[dwuq, dwue, t1_n1, dhn, xin_n1]);
-            launch(
-                "hc_down_inj_pf",
-                (t.div_ceil(64) as u32, lr.div_ceil(64) as u32, 4),
-                256,
-                &[dwdq, dwde, dxr, t1_pf, injp_pf, lr as u64, pr as u64, t as u64],
-            );
-            launch("hc_t1_reduce_fwht_pf", (t as u32, 1, 1), 64, &[t1_pf, injp_pf, t1h, inj_pf, t as u64]);
-            launch("hc_up_mix_pf", (t.div_ceil(64) as u32, 128, 1), 256, &[dwuq, dwue, t1h, dhn, xin_pf, t as u64]);
+            // Split-K = 4 path
+            launch("hc_down_inj_pf", (t.div_ceil(64) as u32, 4, 4), 256, &[dwdq, dwde, dxr_h, t1_pf, injp_pf, lr as u64, pr as u64, t as u64]);
+            launch("hc_t1_reduce_fwht_sk_pf", (t as u32, 1, 1), 64, &[t1_pf, injp_pf, t1h, inj_pf, t as u64, 4]);
+            launch("hc_up_mix_pf", (t.div_ceil(128) as u32, 128, 1), 256, &[dwuq, dwue, t1h, dhn_pf, xin_pf, t as u64]);
+            // Split-K = 1 path (direct inj write, no inj_part reduce)
+            launch("hc_down_inj_pf", (t.div_ceil(64) as u32, 4, 1), 256, &[dwdq, dwde, dxr_h, t1_pf, inj_pf1, lr as u64, pr as u64, t as u64]);
+            launch("hc_t1_reduce_fwht_sk_pf", (t as u32, 1, 1), 64, &[t1_pf, injp_pf, t1h, inj_pf1, t as u64, 1]);
+            launch("hc_up_mix_pf", (t.div_ceil(128) as u32, 128, 1), 256, &[dwuq, dwue, t1h, dhn_pf, xin_pf1, t as u64]);
             stream.synchronize().unwrap();
             let inj_tc_h = dtoh(inj_tc, t * HC);
             let xin_tc_h = dtoh(xin_tc, t * D);
-            check("hc_inj_pf_t70", &inj_tc_h, &dtoh(inj_pf, t * HC), 1e-3);
-            check("hc_up_mix_pf_t70", &xin_tc_h, &dtoh(xin_pf, t * D), 2e-3);
+            check("rms_fwht_hc_f16_hn", &dtoh(dhn, t * HCD), &dtoh(dhn_pf, t * HCD), 1e-6);
+            check("hc_inj_pf_sk4_t134", &inj_tc_h, &dtoh(inj_pf, t * HC), 1e-3);
+            check("hc_up_mix_pf_sk4_t134", &xin_tc_h, &dtoh(xin_pf, t * D), 2e-3);
+            check("hc_inj_pf_sk1_t134", &inj_tc_h, &dtoh(inj_pf1, t * HC), 1e-3);
+            check("hc_up_mix_pf_sk1_t134", &xin_tc_h, &dtoh(xin_pf1, t * D), 2e-3);
             check("hc_inj_n1_vs_tc", &inj_tc_h[..HC], &dtoh(inj_n1, HC), 2e-3);
             check("hc_up_mix_n1_vs_tc", &xin_tc_h[..D], &dtoh(xin_n1, D), 2e-3);
         }
 
-        // 3. gdn_qkvz_s6_pf & gdn_qkvz_s6_n1 & gdn_ab_bf16_pf & router_gemm_pf+router_topk_sort_pf vs _tc (T = 70)
+        // 3. gdn_qkvz_s6_pf (BN=128 + FP16 x_h) & gdn_qkvz_s6_n1 & gdn_ab_bf16_pf & router_gemm_pf+router_topk_sort_pf vs _tc (T = 134)
         {
-            let t = 70usize;
+            let t = 134usize;
             let n_tiles8 = 12288 / 8;
             let mut w_s6 = vec![0u8; n_tiles8 * 12672];
             for tile in w_s6.as_chunks_mut::<12672>().0 {
@@ -3011,8 +3075,12 @@ mod tests {
                     *c = 0x2400u16.to_le_bytes();
                 } // d = 1/64
             }
-            let x: Vec<f32> = (0..t * D).map(|_| rng()).collect();
-            let (dw, dx) = (up.bytes(&w_s6), up.f32s(&x));
+            let x_raw: Vec<f32> = (0..t * D).map(|_| rng()).collect();
+            let (dw, dx_raw) = (up.bytes(&w_s6), up.f32s(&x_raw));
+            let (dx_tmp, dx, dx_h) = (up.f4(t * D), up.f4(t * D), up.f4(t * (D / 2)));
+            launch("fwht", ((t * D / 128) as u32, 1, 1), 32, &[dx_raw, dx_tmp]);
+            launch("fwht", ((t * D / 128) as u32, 1, 1), 32, &[dx_tmp, dx]);
+            launch("fwht_f16_pf", ((t * D / 128) as u32, 1, 1), 32, &[dx_tmp, dx_h]);
             let (raw_tc, z_tc, raw_pf, z_pf, raw_n1, z_n1) = (up.f4(t * 8192), up.f4(t * 4096), up.f4(t * 8192), up.f4(t * 4096), up.f4(8192), up.f4(4096));
             for off_t in (0..t).step_by(NB) {
                 let n = (t - off_t).min(NB);
@@ -3024,12 +3092,12 @@ mod tests {
                 );
             }
             launch("gdn_qkvz_s6_n1", (12288 / 32, 1, 1), 128, &[dw, dx, raw_n1, z_n1]);
-            launch("gdn_qkvz_s6_pf", (t.div_ceil(64) as u32, 12288 / 64, 1), 256, &[dw, dx, raw_pf, z_pf, t as u64]);
+            launch("gdn_qkvz_s6_pf", (t.div_ceil(128) as u32, 12288 / 64, 1), 256, &[dw, dx_h, raw_pf, z_pf, t as u64]);
             stream.synchronize().unwrap();
             let raw_tc_h = dtoh(raw_tc, t * 8192);
             let z_tc_h = dtoh(z_tc, t * 4096);
-            check("gdn_qkvz_s6_pf_raw70", &raw_tc_h, &dtoh(raw_pf, t * 8192), 1e-4);
-            check("gdn_qkvz_s6_pf_z70", &z_tc_h, &dtoh(z_pf, t * 4096), 1e-4);
+            check("gdn_qkvz_s6_pf_raw134", &raw_tc_h, &dtoh(raw_pf, t * 8192), 1e-4);
+            check("gdn_qkvz_s6_pf_z134", &z_tc_h, &dtoh(z_pf, t * 4096), 1e-4);
             check("gdn_qkvz_s6_n1_raw", &raw_tc_h[..8192], &dtoh(raw_n1, 8192), 5e-3);
             check("gdn_qkvz_s6_n1_z", &z_tc_h[..4096], &dtoh(z_n1, 4096), 5e-3);
 
@@ -3083,13 +3151,53 @@ mod tests {
             launch("router_topk_pf", (t.div_ceil(8) as u32, 1, 1), 256, &[rls_pf, ids_pf, wts_pf, sg_pf, t as u64]);
             launch("router_sort_pf", (1, 1, 1), 256, &[ids_pf, ord_pf, off_pf, te, tb, tc_b, nt_b, t as u64]);
             stream.synchronize().unwrap();
-            check("router_sg_pf_t70", &dtoh(sg_tc, t), &dtoh(sg_pf, t), 1e-4);
-            check("router_wts_pf_t70", &dtoh(wts_tc, t * 8), &dtoh(wts_pf, t * 8), 1e-4);
+            check("router_sg_pf_t134", &dtoh(sg_tc, t), &dtoh(sg_pf, t), 1e-4);
+            check("router_wts_pf_t134", &dtoh(wts_tc, t * 8), &dtoh(wts_pf, t * 8), 1e-4);
+            // router_sort_pf の 3-tier タスク優先度 & 全アサイン網羅性を検証
+            let mut ids_h = vec![0i32; t * 8];
+            let mut ord_h = vec![0i32; t * 8];
+            let mut te_h = vec![0i32; 512];
+            let mut tb_h = vec![0i32; 512];
+            let mut tc_h = vec![0i32; 512];
+            let mut nt_h = [0i32; 1];
+            unsafe {
+                result::memcpy_dtoh_sync(&mut ids_h, ids_pf).unwrap();
+                result::memcpy_dtoh_sync(&mut ord_h, ord_pf).unwrap();
+                result::memcpy_dtoh_sync(&mut te_h, te).unwrap();
+                result::memcpy_dtoh_sync(&mut tb_h, tb).unwrap();
+                result::memcpy_dtoh_sync(&mut tc_h, tc_b).unwrap();
+                result::memcpy_dtoh_sync(&mut nt_h, nt_b).unwrap();
+            }
+            let ntasks_got = nt_h[0] as usize;
+            assert!(ntasks_got > 0 && ntasks_got <= 252 + t / 8);
+            let mut seen = vec![false; t * 8];
+            let mut prev_tier = 0u8;
+            for k in 0..ntasks_got {
+                let (e, beg, cnt) = (te_h[k], tb_h[k] as usize, tc_h[k] as usize);
+                assert!((1..=64).contains(&cnt), "invalid task_cnt={cnt}");
+                let tier = if cnt > 32 {
+                    0
+                } else if cnt > 16 {
+                    1
+                } else {
+                    2
+                };
+                assert!(tier >= prev_tier, "router_sort_pf 3-tier order violated at task {k}");
+                prev_tier = tier;
+                for &asg in &ord_h[beg..beg + cnt] {
+                    let a = asg as usize;
+                    assert_eq!(ids_h[a], e, "order/task_e mismatch");
+                    assert!(!seen[a], "duplicate assignment {a}");
+                    seen[a] = true;
+                }
+            }
+            assert!(seen.iter().all(|&x| x), "router_sort_pf missed assignments");
         }
 
-        // 4. moe_gu_pf & moe_dn_pf (INT8 Tensor Core mma_s8, PF_MT=32 -> cnt=29 crossing all 4 N-tiles!) vs moe_gu_t & moe_dn_t (dp4a) for all 4 codes (1, 7, 3, 4)
+        // 4. moe_gu_pf & moe_dn_pf (256T/CTA, PF_MT=64: cnt=29 Split-K=2 & cnt=55 2-N-warp shared-weight + weighted atomicAdd + moe_finish_inject_pf) vs moe_gu_t & moe_dn_t for all 4 codes (1, 7, 3, 4)
         {
-            let t = 29usize;
+            let t = 55usize;
+            let t_sk = 29usize;
             let codes = [1u32, 7u32, 3u32, 4u32];
             let s15_lut = up.bytes(as_bytes(&strata::build_s15_lut()));
             let fake_e8p: Vec<[u8; 8]> = (0..256).map(|i| std::array::from_fn(|j| (((i + j) % 7) as i8 - 3) as u8)).collect();
@@ -3145,13 +3253,13 @@ mod tests {
                 metas[e] = [p_gu, p_dn, p_sxd, (code as u64) | ((code as u64) << 32)];
             }
             let dmeta = up.bytes(as_bytes(&metas));
-            // Reference: run moe_gu_t / moe_dn_t across cnt=1, 3, 7, 8, 6, 4 (sum=29, covering cnt==1, 2..=4, >4!)
+            // Reference: run moe_gu_t / moe_dn_t across chunks covering all 55 tokens!
             let act_t = up.f4(t * 8 * 512);
             let yd_t = up.f4(t * 8 * D);
             let act_list = [0i32, 1, 2, 3];
             let dact_list = up.bytes(as_bytes(&act_list));
             let dact_cnt = up.bytes(as_bytes(&[4i32]));
-            for (tok_off, n) in [(0usize, 1usize), (1usize, 3usize), (4usize, 7usize), (11usize, 8usize), (19usize, 6usize), (25usize, 4usize)] {
+            for (tok_off, n) in [(0usize, 1usize), (1, 3), (4, 7), (11, 8), (19, 6), (25, 4), (29, 8), (37, 8), (45, 7), (52, 3)] {
                 let mut order = vec![0i32; 4 * n];
                 let mut off = vec![0i32; 257];
                 for e in 0..4 {
@@ -3172,7 +3280,28 @@ mod tests {
             let yd_n1 = up.f4(8 * D);
             launch("moe_gu_n1", (32, 8, 1), 128, &[dmeta, 0, dids_n1, dxq, dxss, act_n1, s15_lut, e8p_lut]);
             launch("moe_dn_n1", ((D / 64) as u32, 8, 1), 128, &[dmeta, 0, dids_n1, daq, dass, yd_n1, s15_lut, e8p_lut]);
-            // PF_MT=32: single task of cnt=29 per expert (crosses all 4 N-tiles: 8+8+8+5)!
+
+            // Path A: cnt = 29 <= 32 (Split-K=2 mode)
+            let mut order_sk = vec![0i32; 4 * t_sk];
+            let task_beg_sk = [0i32, t_sk as i32, (2 * t_sk) as i32, (3 * t_sk) as i32];
+            let task_cnt_sk = [t_sk as i32; 4];
+            for e in 0..4 {
+                for c in 0..t_sk {
+                    order_sk[e * t_sk + c] = (c * 8 + e) as i32;
+                }
+            }
+            let (dorder_sk, dtask_beg_sk, dtask_cnt_sk) = (up.bytes(as_bytes(&order_sk)), up.bytes(as_bytes(&task_beg_sk)), up.bytes(as_bytes(&task_cnt_sk)));
+            let act_sk = up.f4(t_sk * 8 * 512);
+            let yd_sk = up.f4(t_sk * 8 * D);
+            launch("moe_gu_pf", (4, 8, 1), 256, &[dmeta, 0, dorder_sk, dact_list, dtask_beg_sk, dtask_cnt_sk, dact_cnt, dxq, dxss, act_sk, s15_lut, e8p_lut]);
+            launch(
+                "moe_dn_pf",
+                (4, (D / 128) as u32, 1),
+                256,
+                &[dmeta, 0, dorder_sk, dact_list, dtask_beg_sk, dtask_cnt_sk, dact_cnt, daq, dass, yd_sk, 0, s15_lut, e8p_lut],
+            );
+
+            // Path B: cnt = 55 > 32 (2-N-warp shared-weight mode!) + end-to-end weighted atomicAdd (wts != 0) + mv_s8k_pf_sg + moe_finish_inject_pf vs moe_finish_inject!
             let mut order_pf = vec![0i32; 4 * t];
             let task_beg = [0i32, t as i32, (2 * t) as i32, (3 * t) as i32];
             let task_cnt = [t as i32; 4];
@@ -3184,20 +3313,72 @@ mod tests {
             let (dorder_pf, dtask_beg, dtask_cnt) = (up.bytes(as_bytes(&order_pf)), up.bytes(as_bytes(&task_beg)), up.bytes(as_bytes(&task_cnt)));
             let act_pf = up.f4(t * 8 * 512);
             let yd_pf = up.f4(t * 8 * D);
-            launch("moe_gu_pf", (4, 8, 1), 128, &[dmeta, 0, dorder_pf, dact_list, dtask_beg, dtask_cnt, dact_cnt, dxq, dxss, act_pf, s15_lut, e8p_lut]);
+            launch("moe_gu_pf", (4, 8, 1), 256, &[dmeta, 0, dorder_pf, dact_list, dtask_beg, dtask_cnt, dact_cnt, dxq, dxss, act_pf, s15_lut, e8p_lut]);
             launch(
                 "moe_dn_pf",
                 (4, (D / 128) as u32, 1),
-                128,
-                &[dmeta, 0, dorder_pf, dact_list, dtask_beg, dtask_cnt, dact_cnt, daq, dass, yd_pf, s15_lut, e8p_lut],
+                256,
+                &[dmeta, 0, dorder_pf, dact_list, dtask_beg, dtask_cnt, dact_cnt, daq, dass, yd_pf, 0, s15_lut, e8p_lut],
             );
+
+            // Weighted atomicAdd + mv_s8k_pf_sg + moe_finish_inject_pf parity (only slots 0..4 active, slots 4..8 weight=0)
+            let wts_v: Vec<f32> = (0..t * 8).map(|i| if i % 8 < 4 { rng().abs() * 0.4 + 0.05 } else { 0.0 }).collect();
+            let sg_v: Vec<f32> = (0..t).map(|_| rng()).collect();
+            let inj_v: Vec<f32> = (0..t * HC).map(|_| rng()).collect();
+            let h0_v: Vec<f32> = (0..t * HCD).map(|_| rng() * 0.5).collect();
+            let sh_wq: Vec<u8> = (0..D * 512).map(|_| ((rng() * 120.0) as i8) as u8).collect();
+            let sh_wsc = make_s8_sc(D, 512, 0x2c00, &mut rng);
+            let sh_x: Vec<f32> = (0..t * 512).map(|_| rng()).collect();
+            let (dwts, dsg, dinj, dh_ref, dh_pf) = (up.f32s(&wts_v), up.f32s(&sg_v), up.f32s(&inj_v), up.f32s(&h0_v), up.f32s(&h0_v));
+            let (dsh_wq, dsh_wsc, dsh_xraw) = (up.bytes(&sh_wq), up.bytes(&sh_wsc), up.f32s(&sh_x));
+            let dsh_xh = up.f4(t * 256);
+            launch("fwht_f16_pf", ((t * 512 / 128) as u32, 1, 1), 32, &[dsh_xraw, dsh_xh]);
+            let (dsh_ref, dytot_pf) = (up.f4(t * D), up.f4(t * D));
+            launch("mv_s8k_pf", (t.div_ceil(128) as u32, (D / 64) as u32, 1), 256, &[dsh_wq, dsh_wsc, dsh_xh, dsh_ref, D as u64, D as u64, 512, t as u64]);
+            launch("moe_finish_inject", ((t * D / 256) as u32, 1, 1), 256, &[yd_t, dwts, dsh_ref, dsg, dinj, dh_ref, t as u64]);
+            launch(
+                "mv_s8k_pf_sg",
+                (t.div_ceil(128) as u32, (D / 64) as u32, 1),
+                256,
+                &[dsh_wq, dsh_wsc, dsh_xh, dytot_pf, dsg, D as u64, D as u64, 512, t as u64],
+            );
+            launch(
+                "moe_dn_pf",
+                (4, (D / 128) as u32, 1),
+                256,
+                &[dmeta, 0, dorder_pf, dact_list, dtask_beg, dtask_cnt, dact_cnt, daq, dass, dytot_pf, dwts, s15_lut, e8p_lut],
+            );
+            launch("moe_finish_inject_pf", ((t * (D / 4)).div_ceil(256) as u32, 1, 1), 256, &[dytot_pf, dinj, dh_pf, t as u64]);
+            // Also verify fwht_quant_q8_f16_pf matches fwht_quant_q8 bit-exact on xq/xss and fwht_f16_pf on xr_h!
+            let xin_q: Vec<f32> = (0..t * D).map(|_| rng()).collect();
+            let dxin_q = up.f32s(&xin_q);
+            let (dq_ref, dss_ref, dq_pf, dss_pf, dxrh_ref, dxrh_pf) =
+                (up.f4(t * (D / 4)), up.f4(t * (D / 64) * 2), up.f4(t * (D / 4)), up.f4(t * (D / 64) * 2), up.f4(t * (D / 2)), up.f4(t * (D / 2)));
+            launch("fwht_quant_q8", ((D / 128) as u32, t as u32, 1), 32, &[dxin_q, 0, dq_ref, dss_ref, D as u64]);
+            launch("fwht_f16_pf", ((t * D / 128) as u32, 1, 1), 32, &[dxin_q, dxrh_ref]);
+            launch("fwht_quant_q8_f16_pf", ((D / 128) as u32, t as u32, 1), 32, &[dxin_q, dxrh_pf, dq_pf, dss_pf, D as u64]);
             stream.synchronize().unwrap();
+            assert_eq!(
+                dtoh(dq_ref, t * (D / 4)).iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                dtoh(dq_pf, t * (D / 4)).iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+            );
+            assert_eq!(
+                dtoh(dxrh_ref, t * (D / 2)).iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                dtoh(dxrh_pf, t * (D / 2)).iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+            );
+            check("fwht_q8_f16_xss", &dtoh(dss_ref, t * (D / 64) * 2), &dtoh(dss_pf, t * (D / 64) * 2), 0.0);
+
+            let act_t_h = dtoh(act_t, t * 8 * 512);
+            let yd_t_h = dtoh(yd_t, t * 8 * D);
             let act_pf_h = dtoh(act_pf, t * 8 * 512);
             let yd_pf_h = dtoh(yd_pf, t * 8 * D);
-            check("moe_gu_pf_tc32_all4", &dtoh(act_t, t * 8 * 512), &act_pf_h, 1e-4);
-            check("moe_dn_pf_tc32_all4", &dtoh(yd_t, t * 8 * D), &yd_pf_h, 1e-4);
+            check("moe_gu_pf_sk2_t29", &act_t_h[..t_sk * 8 * 512], &dtoh(act_sk, t_sk * 8 * 512), 1e-4);
+            check("moe_dn_pf_sk2_t29", &yd_t_h[..t_sk * 8 * D], &dtoh(yd_sk, t_sk * 8 * D), 1e-4);
+            check("moe_gu_pf_2nw_t55", &act_t_h, &act_pf_h, 1e-4);
+            check("moe_dn_pf_2nw_t55", &yd_t_h, &yd_pf_h, 1e-4);
             check("moe_gu_n1_all4", &dtoh(act_n1, 4 * 512), &act_pf_h[..4 * 512], 1e-4);
             check("moe_dn_n1_all4", &dtoh(yd_n1, 4 * D), &yd_pf_h[..4 * D], 1e-4);
+            check("moe_atomic_fin_t55", &dtoh(dh_ref, t * HCD), &dtoh(dh_pf, t * HCD), 1e-4);
         }
 
         // 5. gdn_step_reg (n=8 vs 8x n=1) & gdn_commit_reg (V-split=4 keep=5 vs 5x n=1 on S4 & hist!)
@@ -3395,7 +3576,7 @@ mod tests {
             let (ds_ref, dhist_ref, dout_ref) = (up.f32s(&s0), up.f32s(&hist0), up.f4(t * 4096));
             launch("gdn_step_reg", (32, 1, 1), 256, &[draw, dconv, dhist_ref, dga, dgb, dan, ddtb, ds_ref, dz, dnorm, dout_ref, t as u64, 1, ddone16]);
 
-            let (ds_pf, dhist_pf, dout_pf) = (up.f32s(&s0), up.f32s(&hist0), up.f4(t * 4096));
+            let (ds_pf, dhist_pf, dout_raw, dout_pf, dout_pf_h) = (up.f32s(&s0), up.f32s(&hist0), up.f4(t * 4096), up.f4(t * 4096), up.f4(t * 2048));
             let align256 = |x: usize| (x + 255) & !255;
             let off_q = 0usize;
             let off_k = align256(off_q + t * 16 * 128 * 2);
@@ -3413,9 +3594,30 @@ mod tests {
                 scratch + off_g as u64,
             );
             launch_smem("gdn_pf_wy", (32, nchunks as u32, 1), 256, 49664, &[draw, dconv, dhist_pf, dga, dgb, dan, ddtb, bq, bk, bw, bu, ba, bg, t as u64]);
-            launch_smem("gdn_pf_state_tc", (32, 1, 1), 256, 85760, &[bq, bk, bw, bu, ba, bg, draw, dhist_pf, ds_pf, dz, dnorm, dout_pf, t as u64, ddone16]);
+            launch_smem("gdn_pf_state_tc", (32, 2, 1), 256, 44544, &[bq, bk, bw, bu, ba, bg, draw, dhist_pf, ds_pf, dout_raw, t as u64, ddone16]);
+            launch("gdn_pf_out_f32", ((t * 32).div_ceil(8) as u32, 1, 1), 256, &[dout_raw, dz, dnorm, dout_pf, (t * 32) as u64]);
+            launch("gdn_pf_out_f16", ((t * 32).div_ceil(8) as u32, 1, 1), 256, &[dout_raw, dz, dnorm, dout_pf_h, (t * 32) as u64]);
+            // Verify gdn_pf_out_f16 -> mv_s8k_pf_inj matches gdn_pf_out_f32 -> mv_s8k_pf_f32_inj!
+            let out_wq: Vec<u8> = (0..D * 4096).map(|_| ((rng() * 100.0) as i8) as u8).collect();
+            let out_wsc = make_s8_sc(D, 4096, 0x2400, &mut rng);
+            let inj_gdn: Vec<f32> = (0..t * HC).map(|_| rng()).collect();
+            let (dout_wq, dout_wsc, dinj_gdn) = (up.bytes(&out_wq), up.bytes(&out_wsc), up.f32s(&inj_gdn));
+            let (dh_f32, dh_f16) = (up.f4(t * HCD), up.f4(t * HCD));
+            launch(
+                "mv_s8k_pf_f32_inj",
+                (t.div_ceil(128) as u32, (D / 64) as u32, 1),
+                256,
+                &[dout_wq, dout_wsc, dout_pf, dh_f32, dinj_gdn, D as u64, D as u64, 4096, t as u64],
+            );
+            launch(
+                "mv_s8k_pf_inj",
+                (t.div_ceil(128) as u32, (D / 64) as u32, 1),
+                256,
+                &[dout_wq, dout_wsc, dout_pf_h, dh_f16, dinj_gdn, D as u64, D as u64, 4096, t as u64],
+            );
             stream.synchronize().unwrap();
             check("gdn_pf_t130_out", &dtoh(dout_ref, t * 4096), &dtoh(dout_pf, t * 4096), 5e-3);
+            check("gdn_pf_t130_out_f16", &dtoh(dh_f32, t * HCD), &dtoh(dh_f16, t * HCD), 1e-4);
             check("gdn_pf_t130_state", &dtoh(ds_ref, 32 * 128 * 128), &dtoh(ds_pf, 32 * 128 * 128), 5e-3);
             check("gdn_pf_t130_hist", &dtoh(dhist_ref, 8192 * 3), &dtoh(dhist_pf, 8192 * 3), 1e-6);
             let done_after = dtoh(ddone16, 16);
@@ -3434,7 +3636,7 @@ mod tests {
                 (up.f32s(&qs_v), up.bytes(as_bytes(&kc_v)), up.bytes(as_bytes(&vc_v)), up.f32s(&qkv_v), up.bytes(as_bytes(&[pos0 as i32])));
             let (dout_ref, dout_pf) = (up.f4(t * 4096), up.f4(t * 4096));
             launch("attn_bf16_fwht", (16, t as u32, 1), 256, &[dqs, dkc, dvc, 0, 0, dqkv, 9216, 0, dout_ref, dpp]);
-            launch("attn_prefill_tc", (t.div_ceil(16) as u32, 16, 1), 128, &[dqs, dkc, dvc, 0, 0, dqkv, 9216, dout_pf, dpp, t as u64]);
+            launch("attn_prefill_tc", (t.div_ceil(16) as u32, 8, 1), 128, &[dqs, dkc, dvc, 0, 0, dqkv, 9216, dout_pf, dpp, t as u64]);
             stream.synchronize().unwrap();
             check("attn_prefill_tc_t70", &dtoh(dout_ref, t * 4096), &dtoh(dout_pf, t * 4096), 5e-3);
 
@@ -3528,6 +3730,26 @@ mod tests {
             let pool1_f32: Vec<f32> = pool1_bf16.iter().map(|&u| f32::from_bits((u as u32) << 16)).collect();
             check("ix_key_pooled_vs_cpu", &pool_cpu, &pool1_f32, 5e-3);
 
+            // ix_key_append_pf 並列版を非アライン多チャンク分割 (13 + 7 + 2041 = 2061, rem=1,0,1!) で bit-exact 比較
+            let (dtail3, dpool3) = (up.f4(3 * IX_HD), up.zeros(max_blks_t * IX_HD * 2));
+            let mut off_pf = 0usize;
+            for &clen in &[13usize, 2, 5, 1024, 1017] {
+                let dpp_c = up.bytes(as_bytes(&[off_pf as i32]));
+                launch(
+                    "ix_key_append_pf",
+                    (clen.div_ceil(4) as u32, 1, 1),
+                    128,
+                    &[draw + (off_pf * IX_HD * 4) as u64, IX_HD as u64, 0, dkw, dtail3, dpool3, dpp_c, clen as u64],
+                );
+                off_pf += clen;
+            }
+            assert_eq!(off_pf, n_toks);
+            stream.synchronize().unwrap();
+            let mut pool3_bf16 = vec![0u16; n_blks_done * IX_HD];
+            unsafe { result::memcpy_dtoh_sync(&mut pool3_bf16, dpool3).unwrap() };
+            assert_eq!(pool1_bf16, pool3_bf16, "ix_key_append_pf pooled mismatch!");
+            check("ix_key_append_pf_tail", &dtoh(dtail1, valid_tail), &dtoh(dtail3, valid_tail), 1e-6);
+
             // 9b. qsa_score_decode vs qsa_score_pf vs CPU & qsa_topk_512 vs model::qsa_select_blocks
             // 3200+ トークン分の圧縮キー (805 ブロック) を作り、境界 2048..2056 と長文 3200..3208 を検証!
             let total_blks = 805usize;
@@ -3585,6 +3807,36 @@ mod tests {
             unsafe { result::memcpy_dtoh_sync(&mut sz, dsel_zero) }.unwrap();
             assert!(sz.windows(2).all(|w| w[0] < w[1]) && sz[0] >= 0 && (sz[IX_TOPK - 1] as usize) < pos_q / IX_BLK);
 
+            // qsa_score_pf BQ=32 のマルチタイル検証 (nq_pf = 70 -> 3 タイル: 32 + 32 + 6!)
+            {
+                let nq_pf = 70usize;
+                let pos_pf = 3100usize;
+                let ix_q_pf: Vec<f32> = (0..nq_pf * IX_NH * IX_HD).map(|_| rng() * 0.8).collect();
+                let (dix_q_pf, dpp_pf) = (up.f32s(&ix_q_pf), up.bytes(as_bytes(&[pos_pf as i32])));
+                let dsc_pf70 = up.f4(nq_pf * max_blks_t);
+                launch("qsa_score_pf", (36, nq_pf.div_ceil(32) as u32, 1), 128, &[dix_q_pf, dpool_all, dpp_pf, 0, nq_pf as u64, max_blks_t as u64, dsc_pf70]);
+                stream.synchronize().unwrap();
+                let sc_pf70_h = dtoh(dsc_pf70, nq_pf * max_blks_t);
+                for &b in &[0usize, 15, 31, 32, 63, 69] {
+                    let nb_b = (pos_pf + b + 1) / IX_BLK;
+                    let cpu_sc: Vec<f32> = (0..nb_b)
+                        .map(|blk| {
+                            let kb = &pooled_all_f32[blk * IX_HD..][..IX_HD];
+                            let mut sum = 0f32;
+                            for h in 0..IX_NH {
+                                let qh = &ix_q_pf[(b * IX_NH + h) * IX_HD..][..IX_HD];
+                                let d: f32 = qh.iter().zip(kb).map(|(x, y)| x * y).sum();
+                                if d > 0.0 {
+                                    sum += d;
+                                }
+                            }
+                            sum / (IX_HD as f32).sqrt()
+                        })
+                        .collect();
+                    check(&format!("qsa_score_pf70_r{b}"), &cpu_sc, &sc_pf70_h[b * max_blks_t..][..nb_b], 5e-3);
+                }
+            }
+
             // 9c. Sparse Attention (BF16 & Q8, Decode vs Prefill QSA TC, 2050/2051 境界またぎ & 3200 長文) + DFly2 QSA
             let t_sp = 8usize;
             let pos_edge = 2048usize; // b=0..2 (pos 2048..2050) は密、b=3..7 (pos 2051..2055) は QSA スパース!
@@ -3638,7 +3890,7 @@ mod tests {
                 launch(
                     "attn_prefill_qsa_bf16",
                     (t_sp as u32, 2, 1),
-                    128,
+                    256,
                     &[dqs_t, dkc_bf, dvc_bf, 0, 0, dqkv_t, QKV_IX_STRIDE as u64, dsel_t, o_pf_bf, dpp_t, t_sp as u64],
                 );
                 launch(
@@ -3650,7 +3902,7 @@ mod tests {
                 launch(
                     "attn_prefill_qsa_q8",
                     (t_sp as u32, 2, 1),
-                    128,
+                    256,
                     &[dqs_t, dkc_q8, dvc_q8, dks_q8, dvs_q8, dqkv_t, QKV_IX_STRIDE as u64, dsel_t, o_pf_q8, dpp_t, t_sp as u64],
                 );
                 stream.synchronize().unwrap();
