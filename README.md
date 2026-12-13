@@ -11,7 +11,7 @@ RTX 5060 Ti 16GB（Blackwell / `sm_120`）向けに極限最適化した GPU 実
 - **確率サンプリング＋厳密 Speculative Rejection Sampling**: Qwen4 の `generation_config.json` に合わせ、既定は `temperature=1.0, top_k=20, top_p=0.95`（`min_p` / `seed` / `--temp 0`・`--greedy` による貪欲法にも対応）。DFly2 有効時は草稿モデルも GPU グラフ内で確率サンプリングし、本体との間で数学的に無バイアスな Speculative Rejection Sampling（Leviathan/Chen 2023）を実行
 - **DFly2 投機的デコード**: 本体の全注意 KV キャッシュと QSA 選択ブロック（層 27/31/35/39）をそのまま共有して 7 語を草稿し、本体が 8 行一括検証・非同期 `commit+draft` オーバーラップ実行（長文でも O(1) 帯域）
 - **増分マルチターン対話モード**: 過去ターンの KV / GDN / PLE 状態をそのまま引き継ぎ、`/clear` では重み・CUDA Graph を保持したまま状態のみ瞬時にリセット
-- **OpenAI 互換 HTTP サーバーモード**: 外部依存追加なしで `/v1/chat/completions`・`/v1/completions`・`/v1/models`・`/health` を提供（SSE ストリーミング・`temperature`/`top_k`/`top_p`/`min_p`/`seed`・`reasoning_content` 分離・`stop` 文字列・自動 KV/GDN プレフィックスキャッシュ再利用対応）
+- **OpenAI 互換 HTTP サーバーモード**: 外部依存追加なしで `/v1/chat/completions`・`/v1/completions`・`/v1/models`・`/health` を提供（SSE ストリーミング・`temperature`/`top_k`/`top_p`/`min_p`/`seed`・`presence_penalty`/`frequency_penalty`/`logit_bias`・`response_format`（`text` / `json_object`）・`logprobs`/`top_logprobs`・`reasoning_content` 分離・`stop` 文字列・自動 KV/GDN プレフィックスキャッシュ再利用対応）
 
 ## 必要環境・モデルファイル
 
@@ -90,14 +90,19 @@ QWENLING_DFLY=models/dfly2/model.safetensors \
 | :--- | :--- |
 | `GET /health` | 稼働状態・使用エンジン・`max_ctx`・既定サンプリング設定を返す（推論中でも即応） |
 | `GET /v1/models` | OpenAI 互換モデル一覧（`qwen4-35b-a3b`） |
-| `POST /v1/chat/completions` | チャット補完（`stream: true` の SSE、`temperature`/`top_k`/`top_p`/`min_p`/`seed`、`reasoning_effort`、`enable_thinking`、`reasoning_content`、`max_tokens`/`max_completion_tokens`、`stop`、`stream_options.include_usage` 対応） |
-| `POST /v1/completions` | 生プロンプトのテキスト補完（`stream` / `stop` / サンプリングパラメータ対応） |
+| `POST /v1/chat/completions` | チャット補完（`stream: true` の SSE、`temperature`/`top_k`/`top_p`/`min_p`/`seed`、`presence_penalty`/`frequency_penalty`/`logit_bias`、`response_format`（`text` / `json_object`）、`logprobs`/`top_logprobs`、`reasoning_effort`/`enable_thinking`/`reasoning_content`、`max_tokens`/`max_completion_tokens`、`stop`、`stream_options.include_usage` 対応） |
+| `POST /v1/completions` | 生プロンプトのテキスト補完（`stream` / `stop` / `presence_penalty` / `frequency_penalty` / `logit_bias` / `response_format` / `logprobs` / サンプリングパラメータ対応） |
 
 ```bash
 # 非ストリーミング呼び出し例 (既定: temperature=1.0, top_k=20, top_p=0.95)
 curl -s http://127.0.0.1:8080/v1/chat/completions \
   -H 'Content-Type: application/json' \
   -d '{"model":"qwen4-35b-a3b","temperature":0.7,"top_p":0.9,"reasoning_effort":"low","max_tokens":256,"messages":[{"role":"user","content":"1+1は？"}]}'
+
+# JSON オブジェクト出力検証 + logprobs 取得例
+curl -s http://127.0.0.1:8080/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"temperature":0,"reasoning_effort":"off","response_format":{"type":"json_object"},"logprobs":true,"top_logprobs":3,"messages":[{"role":"user","content":"{\"answer\":2} の形式で 1+1 を JSON で返して"}]}'
 
 # SSE ストリーミング呼び出し例 (temperature=0 で貪欲法)
 curl -N http://127.0.0.1:8080/v1/chat/completions \
@@ -144,17 +149,18 @@ QWENLING_CPU=1 nix develop -c ./target/release/qwenling models/compact "1+1は�
 | `QWENLING_STAMP=1` / `QWENLING_STAMP_PF=1` | カーネル単位の GPU タイムスタンプ内訳を表示 |
 | `QWENLING_TF=<path>` / `QWENLING_IDS=<id>` | Strata の教師強制ログ（`.tf.bin`）との logits/NLL 比較用 |
 
-## 参考ベンチマーク（RTX 5060 Ti 16GB / WSL2）
+## 参考ベンチマーク（RTX 5060 Ti 16GB）
 
-- **Decode（No-DFly2）**: ~140 tok/s（VRAM 11.22 GB）
-- **Decode（DFly2 投機的デコード）**: ~236 tok/s（256 tok 生成、`τ ≈ 3.28`、VRAM 11.60 GB）
+- **Decode（No-DFly2）**: ~146–149 tok/s（既定 64K コンテキスト時 VRAM 12.58 GB）
+- **Decode（DFly2 投機的デコード）**: ~175–236 tok/s（`13.37–13.70 ms/round`、受容長 `τ` に比例、既定 64K コンテキスト時 VRAM 12.96 GB）
 - **Prefill（992 tok）**: ~3,170 tok/s
-- **モデル読み込み（warm）**: ~2.6–3.6 秒
+- **モデル読み込み（warm）**: ~2.2–2.6 秒
 
 ## 制限事項
 
 - 最大コンテキスト長は既定で `65,536` トークン（`--ctx` / `QWENLING_CTX` で最大 `1,048,576` まで指定可能。RTX 5060 Ti 16GB では VRAM のみで `bf16` 最大 ~128K、`q8` 最大 ~256K、それ以上は `q8-host` で主記憶に配置）。
-- 通常サンプリング時（`1 <= top_k <= 64`、既定 `top_k=20`）は 576 候補 Coarse-to-Fine + 厳密 S8_K 再採点を使用し、`top_k=0`・`top_k > 64`・`QWENLING_LM=exact` 指定時は全 248,320 語彙の厳密 S8_K logits へ自動フォールバックします。
+- 通常サンプリング時（`1 <= top_k <= 64`、既定 `top_k=20`）は 576 候補 Coarse-to-Fine + 厳密 S8_K 再採点を使用し、`top_k=0`・`top_k > 64`・`presence_penalty`/`frequency_penalty`/`logit_bias`/`logprobs` 指定時・`QWENLING_LM=exact` 指定時は全 248,320 語彙の厳密 S8_K logits へ自動切替します。
+- サーバーモードの `response_format` は `{"type": "text"}` と `{"type": "json_object"}` に対応しています（`json_schema` は HTTP `400 Bad Request` で明示的に拒否します）。
 
 ## ライセンス
 

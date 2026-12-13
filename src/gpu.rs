@@ -7,7 +7,7 @@
 //! - 全カーネルを PDL (Programmatic Dependent Launch) + L2 Prefetch + CUDA Graph + 即時 WDDM フラッシュで駆動
 
 use crate::model::{self, D, HC, HCD, IX_BLK, IX_HD, IX_NH, IX_TOPK, Mixer, VOCAB, Weights};
-use crate::sampling::{self, Rng, SampleConfig};
+use crate::sampling::{self, RawTokenLogprob, Rng, SampleConfig, SamplingExtras};
 use crate::strata::{self, Mat};
 use cudarc::driver::{CudaContext, CudaFunction, CudaGraph, CudaStream, result, sys};
 use cudarc::nvrtc::{CompileOptions, Ptx, compile_ptx_with_opts};
@@ -476,6 +476,11 @@ impl PinnedHostBuf {
     fn as_f32_slice(&self, n: usize) -> &[f32] {
         debug_assert!(n * 4 <= self.len);
         unsafe { std::slice::from_raw_parts(self.ptr.cast::<f32>(), n) }
+    }
+
+    fn as_f32_slice_mut(&mut self, n: usize) -> &mut [f32] {
+        debug_assert!(n * 4 <= self.len);
+        unsafe { std::slice::from_raw_parts_mut(self.ptr.cast::<f32>(), n) }
     }
 }
 
@@ -2176,8 +2181,10 @@ impl Gpu {
         }
     }
 
-    fn lm_out_kind(&self, cfg: SampleConfig) -> LmOutKind {
-        if cfg.is_greedy() {
+    fn lm_out_kind(&self, cfg: SampleConfig, extras: SamplingExtras<'_>) -> LmOutKind {
+        if extras.needs_exact_logits() {
+            LmOutKind::SampleExact
+        } else if cfg.is_greedy() {
             LmOutKind::Greedy
         } else if self.lm_mode != TargetLmMode::Exact && cfg.top_k > 0 && cfg.top_k <= 64 {
             LmOutKind::SampleCands
@@ -2213,10 +2220,14 @@ impl Gpu {
         sampling::build_probs_from_cands_into(cands, out, cfg);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn read_exact_dist_row_into(
         logits_dev: P,
         row: usize,
         cfg: SampleConfig,
+        extras: SamplingExtras<'_>,
+        gen_counts: &HashMap<u32, u32>,
+        extra_prefix: &[u32],
         logits_pinned: &mut Option<PinnedHostBuf>,
         scratch: &mut Vec<(u32, f32)>,
         out: &mut Vec<(u32, f32)>,
@@ -2228,19 +2239,46 @@ impl Gpu {
             sys::cuMemcpyDtoHAsync_v2(buf.ptr.cast(), src, VOCAB * 4, stream.cu_stream()).result().unwrap();
         }
         stream.synchronize().unwrap();
-        sampling::build_probs_full_into(buf.as_f32_slice(VOCAB), scratch, out, cfg);
+        let slice = buf.as_f32_slice_mut(VOCAB);
+        if extras.has_logit_mods() {
+            sampling::apply_logit_mods_with_extra(slice, extras, gen_counts, extra_prefix);
+        }
+        sampling::build_probs_full_into(slice, scratch, out, cfg);
     }
 
-    fn sample_single_output(&mut self, kind: LmOutKind, cfg: SampleConfig, rng: &mut Rng) -> u32 {
+    fn sample_single_output(
+        &mut self,
+        kind: LmOutKind,
+        cfg: SampleConfig,
+        extras: SamplingExtras<'_>,
+        gen_counts: &HashMap<u32, u32>,
+        rng: &mut Rng,
+    ) -> (u32, Option<RawTokenLogprob>) {
         match kind {
-            LmOutKind::Greedy => unsafe { *self.hio_ptr::<i32>(HIO_AM) as u32 },
+            LmOutKind::Greedy => (unsafe { *self.hio_ptr::<i32>(HIO_AM) as u32 }, None),
             LmOutKind::SampleCands => {
                 Self::read_cands_dist_into(self.hio_host, 0, cfg, &mut self.cands_scratch, &mut self.probs_scratch);
-                sampling::sample_from_probs(&self.probs_scratch, rng)
+                (sampling::sample_from_probs(&self.probs_scratch, rng), None)
             }
             LmOutKind::SampleExact => {
-                Self::read_exact_dist_row_into(self.b.logits, 0, cfg, &mut self.logits_pinned, &mut self.cands_scratch, &mut self.probs_scratch, &self.stream);
-                sampling::sample_from_probs(&self.probs_scratch, rng)
+                Self::read_exact_dist_row_into(
+                    self.b.logits,
+                    0,
+                    cfg,
+                    extras,
+                    gen_counts,
+                    &[],
+                    &mut self.logits_pinned,
+                    &mut self.cands_scratch,
+                    &mut self.probs_scratch,
+                    &self.stream,
+                );
+                let chosen = sampling::sample_from_probs(&self.probs_scratch, rng);
+                let lp = extras.top_logprobs.map(|top_k| {
+                    let slice = self.logits_pinned.as_ref().unwrap().as_f32_slice(VOCAB);
+                    sampling::compute_raw_logprob(slice, chosen, top_k)
+                });
+                (chosen, lp)
             }
         }
     }
@@ -2684,21 +2722,27 @@ impl Gpu {
         self.last_keep = 1;
     }
 
-    /// プロンプト全体を PF=1024 チャンクのバッチ Prefill で処理し、最初の生成トークンを返す。
+    /// プロンプト全体を PF=1024 チャンクのバッチ Prefill で処理し、最初の生成トークン (と logprob) を返す。
     /// 途中チャンクの out_hc/lm_head はスキップし、次チャンクの CPU PLE デコードを GPU 実行の裏でオーバーラップする。
-    pub fn prefill_prompt(&mut self, ids: &[u32], cfg: SampleConfig, rng: &mut Rng) -> u32 {
-        let kind = self.lm_out_kind(cfg);
+    pub fn prefill_prompt(
+        &mut self,
+        ids: &[u32],
+        cfg: SampleConfig,
+        extras: SamplingExtras<'_>,
+        gen_counts: &HashMap<u32, u32>,
+        rng: &mut Rng,
+    ) -> (u32, Option<RawTokenLogprob>) {
+        let kind = self.lm_out_kind(cfg, extras);
         if kind == LmOutKind::SampleExact {
             self.ensure_logits_buf();
         }
         self.prefill_chunks(ids, Some(kind));
-        self.sample_single_output(kind, cfg, rng)
+        self.sample_single_output(kind, cfg, extras, gen_counts, rng)
     }
 
     /// DFly2 なし用 (非同期開始): 1 トークンの CUDA Graph を起動し、GPU 実行中に呼び出し側でトークン出力を重ねられるようにする
-    pub fn start_step_single(&mut self, tok: u32, cfg: SampleConfig) -> PendingSingleStep {
+    fn start_step_single_with_kind(&mut self, tok: u32, kind: LmOutKind) -> PendingSingleStep {
         assert!(self.pos < self.max_ctx, "コンテキスト上限 ({}) に達しました", self.max_ctx);
-        let kind = self.lm_out_kind(cfg);
         if kind == LmOutKind::SampleExact {
             self.ensure_logits_buf();
         }
@@ -2725,6 +2769,11 @@ impl Gpu {
         PendingSingleStep { kind, short_ctx }
     }
 
+    pub fn start_step_single(&mut self, tok: u32, cfg: SampleConfig) -> PendingSingleStep {
+        let kind = self.lm_out_kind(cfg, SamplingExtras::default());
+        self.start_step_single_with_kind(tok, kind)
+    }
+
     /// DFly2 なし用 (完了待ち + サンプリング): `start_step_single` の完了を待って次トークンを返す
     pub fn finish_step_single(&mut self, pending: PendingSingleStep, cfg: SampleConfig, rng: &mut Rng) -> u32 {
         self.wait_flag();
@@ -2732,13 +2781,27 @@ impl Gpu {
         if let Some((_, names)) = slot {
             self.collect_stamps(names);
         }
-        self.sample_single_output(pending.kind, cfg, rng)
+        let empty = HashMap::new();
+        self.sample_single_output(pending.kind, cfg, SamplingExtras::default(), &empty, rng).0
     }
 
-    /// DFly2 なし用: 1 トークンを in-place で進めて次のトークンを返す (1 Graph Launch + 1 spin-wait)
-    pub fn step_single(&mut self, tok: u32, cfg: SampleConfig, rng: &mut Rng) -> u32 {
-        let pending = self.start_step_single(tok, cfg);
-        self.finish_step_single(pending, cfg, rng)
+    /// DFly2 なし用: 1 トークンを in-place で進めて次のトークン (と logprob) を返す (1 Graph Launch + 1 spin-wait)
+    pub fn step_single_with_extras(
+        &mut self,
+        tok: u32,
+        cfg: SampleConfig,
+        extras: SamplingExtras<'_>,
+        gen_counts: &HashMap<u32, u32>,
+        rng: &mut Rng,
+    ) -> (u32, Option<RawTokenLogprob>) {
+        let kind = self.lm_out_kind(cfg, extras);
+        let pending = self.start_step_single_with_kind(tok, kind);
+        self.wait_flag();
+        let slot = if pending.short_ctx { &self.step1_short_graphs[pending.kind as usize] } else { &self.step1_graphs[pending.kind as usize] };
+        if let Some((_, names)) = slot {
+            self.collect_stamps(names);
+        }
+        self.sample_single_output(pending.kind, cfg, extras, gen_counts, rng)
     }
 
     /// DFly2 初回用: commit なしで草稿だけを非同期起動する (prefill 直後に 1 回呼ぶ)。
@@ -2829,13 +2892,23 @@ impl Gpu {
         std::array::from_fn(|i| unsafe { *p.add(i) as u32 })
     }
 
-    /// DFly2 検証 (確率サンプリング・遅延ゼロアロケーション):
+    /// DFly2 検証 (確率サンプリング / exact logit 修飾 / logprobs 対応・遅延ゼロアロケーション):
     /// 8 行を一括順伝播した上で、棄却サンプリングで実際に必要となったスロット `0..=reject_idx` のみ草稿/ターゲット分布を読み出し・構築する。
-    pub fn verify_and_sample_speculative(&mut self, toks: &[u32; NB], cfg: SampleConfig, rng: &mut Rng) -> (Vec<u32>, usize) {
+    pub fn verify_and_sample_speculative(
+        &mut self,
+        toks: &[u32; NB],
+        cfg: SampleConfig,
+        extras: SamplingExtras<'_>,
+        gen_counts: &HashMap<u32, u32>,
+        rng: &mut Rng,
+    ) -> (Vec<u32>, Vec<RawTokenLogprob>, usize) {
         assert!(self.pos + NB <= self.max_ctx);
-        let kind = self.lm_out_kind(cfg);
+        let kind = self.lm_out_kind(cfg, extras);
         if kind == LmOutKind::SampleExact {
             self.ensure_logits_buf();
+            if self.logits_pinned.is_none() {
+                self.logits_pinned = Some(PinnedHostBuf::alloc(VOCAB * 4));
+            }
         }
         self.write_toks_verify(toks, self.pos);
         self.clear_flag();
@@ -2861,15 +2934,22 @@ impl Gpu {
         }
         let hio_host = self.hio_host;
         let logits_dev = self.b.logits;
+        let pinned_ptr: *mut f32 = self.logits_pinned.as_ref().map_or(std::ptr::null_mut(), |b| b.ptr.cast::<f32>());
         let stream = &self.stream;
         let cands_scratch = &mut self.cands_scratch;
-        let logits_pinned = &mut self.logits_pinned;
         let q_buf = &mut self.q_scratch;
         let p_buf = &mut self.probs_scratch;
         let res_buf = &mut self.res_scratch;
-        sampling::verify_speculative_lazy(
+        let is_greedy = cfg.is_greedy();
+        let mut slot_lps = Vec::with_capacity(if extras.top_logprobs.is_some() { NB } else { 0 });
+        let (accepted, keep) = sampling::verify_speculative_lazy_with_hook(
             &toks[1..],
             |slot, dst| {
+                if is_greedy {
+                    dst.clear();
+                    dst.push((toks[1 + slot], 1.0));
+                    return;
+                }
                 let p_len = (hio_host + HIO_DR_Q_LEN) as *const i32;
                 let p_ids = (hio_host + HIO_DR_Q_IDS) as *const i32;
                 let p_probs = (hio_host + HIO_DR_Q_PROBS) as *const f32;
@@ -2889,13 +2969,32 @@ impl Gpu {
                     dst.push((unsafe { *p.add(row) } as u32, 1.0));
                 }
                 LmOutKind::SampleCands => Self::read_cands_dist_into(hio_host, row, cfg, cands_scratch, dst),
-                LmOutKind::SampleExact => Self::read_exact_dist_row_into(logits_dev, row, cfg, logits_pinned, cands_scratch, dst, stream),
+                LmOutKind::SampleExact => {
+                    let src = logits_dev + (row * VOCAB * 4) as u64;
+                    unsafe {
+                        sys::cuMemcpyDtoHAsync_v2(pinned_ptr.cast(), src, VOCAB * 4, stream.cu_stream()).result().unwrap();
+                    }
+                    stream.synchronize().unwrap();
+                    let slice = unsafe { std::slice::from_raw_parts_mut(pinned_ptr, VOCAB) };
+                    if extras.has_logit_mods() {
+                        sampling::apply_logit_mods_with_extra(slice, extras, gen_counts, &toks[1..1 + row]);
+                    }
+                    sampling::build_probs_full_into(slice, cands_scratch, dst, cfg);
+                }
             },
             q_buf,
             p_buf,
             res_buf,
             rng,
-        )
+            |_slot, chosen_id| {
+                if let Some(top_k) = extras.top_logprobs {
+                    debug_assert!(!pinned_ptr.is_null());
+                    let slice = unsafe { std::slice::from_raw_parts(pinned_ptr, VOCAB) };
+                    slot_lps.push(sampling::compute_raw_logprob(slice, chosen_id, top_k));
+                }
+            },
+        );
+        (accepted, slot_lps, keep)
     }
 
     /// DFly2 確定 + 次の草稿を 1 本の CUDA Graph で非同期起動する (GPU 実行中に CPU で出力をデコード可能!)
