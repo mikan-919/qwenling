@@ -13,7 +13,7 @@ RTX 5060 Ti 16GB（Blackwell / `sm_120`）向けに極限最適化した GPU 実
 - **確率サンプリング＋厳密 Speculative Rejection Sampling**: Qwen4 の `generation_config.json` に合わせ、既定は `temperature=1.0, top_k=20, top_p=0.95`（`min_p` / `seed` / `--temp 0`・`--greedy` による貪欲法にも対応）。DFly2 有効時は草稿モデルも GPU グラフ内で確率サンプリングし、本体との間で数学的に無バイアスな Speculative Rejection Sampling（Leviathan/Chen 2023）を実行
 - **DFly2 投機的デコード**: 本体の全注意 KV キャッシュと QSA 選択ブロック（層 27/31/35/39）をそのまま共有して 7 語を草稿し、本体が 8 行一括検証・非同期 `commit+draft` オーバーラップ実行（長文でも O(1) 帯域）
 - **増分マルチターン対話モード**: 過去ターンの KV / GDN / PLE 状態をそのまま引き継ぎ、`/clear` では重み・CUDA Graph を保持したまま状態のみ瞬時にリセット
-- **OpenAI 互換 HTTP サーバーモード**: 外部依存追加なしで `/v1/chat/completions`・`/v1/completions`・`/v1/models`・`/health` を提供（SSE ストリーミング・Function Calling `tools`/`tool_choice`・複数候補生成 `n`・`temperature`/`top_k`/`top_p`/`min_p`/`seed`・`presence_penalty`/`frequency_penalty`/`logit_bias`・`response_format`（`text` / `json_object`）・`logprobs`/`top_logprobs`・`reasoning_content` 分離・`stop` 文字列・自動 KV/GDN プレフィックスキャッシュ再利用対応）
+- **OpenAI 互換 HTTP サーバー＆内蔵 Web チャット UI（`--serve`）**: 外部依存追加なしでブラウザ用チャット画面（`GET /`、`src/chat.html` 単一ファイル埋め込み）と `/v1/chat/completions`・`/v1/completions`・`/v1/models`・`/health` を提供（SSE ストリーミング・Function Calling `tools`/`tool_choice`・Structured Outputs `response_format`（`text` / `json_object` / `json_schema`）・複数候補生成 `n`・`temperature`/`top_k`/`top_p`/`min_p`/`seed`・`presence_penalty`/`frequency_penalty`/`logit_bias`・`logprobs`/`top_logprobs`・`reasoning_content` 分離・`stop` 文字列・自動 KV/GDN プレフィックスキャッシュ再利用対応）
 
 ## 必要環境・モデルファイル
 
@@ -88,12 +88,15 @@ QWENLING_DFLY=models/dfly2/model.safetensors \
 
 #### 対応エンドポイント
 
+ブラウザで `http://127.0.0.1:8080/` を開くと内蔵の Web チャット画面（`src/chat.html`、外部アセット不要）が起動し、折りたたみ思考表示・Markdown 描画・サンプリング設定・`localStorage` 履歴保存がそのまま使えます。
+
 | メソッド・パス | 説明 |
 | :--- | :--- |
+| `GET /` | ブラウザ用 Web チャット UI（SSE ストリーミング・思考折りたたみ・サンプリング設定・履歴保存） |
 | `GET /health` | 稼働状態・使用エンジン・`max_ctx`・既定サンプリング設定を返す（推論中でも即応） |
 | `GET /v1/models` | OpenAI 互換モデル一覧（`qwen4-35b-a3b`） |
-| `POST /v1/chat/completions` | チャット補完（`stream: true` の SSE、Function Calling `tools`/`tool_choice`、複数候補 `n`、`temperature`/`top_k`/`top_p`/`min_p`/`seed`、`presence_penalty`/`frequency_penalty`/`logit_bias`、`response_format`（`text` / `json_object`）、`logprobs`/`top_logprobs`、`reasoning_effort`/`enable_thinking`/`reasoning_content`、`max_tokens`/`max_completion_tokens`、`stop`、`stream_options.include_usage` 対応） |
-| `POST /v1/completions` | 生プロンプトのテキスト補完（`stream` / `n` / `stop` / `presence_penalty` / `frequency_penalty` / `logit_bias` / `response_format` / `logprobs` / サンプリングパラメータ対応） |
+| `POST /v1/chat/completions` | チャット補完（`stream: true` の SSE、Function Calling `tools`/`tool_choice`、Structured Outputs `response_format`（`text` / `json_object` / `json_schema`）、複数候補 `n`、`temperature`/`top_k`/`top_p`/`min_p`/`seed`、`presence_penalty`/`frequency_penalty`/`logit_bias`、`logprobs`/`top_logprobs`、`reasoning_effort`/`enable_thinking`/`reasoning_content`、`max_tokens`/`max_completion_tokens`、`stop`、`stream_options.include_usage` 対応） |
+| `POST /v1/completions` | 生プロンプトのテキスト補完（`stream` / `n` / `stop` / `presence_penalty` / `frequency_penalty` / `logit_bias` / `response_format`（`text` / `json_object` / `json_schema`） / `logprobs` / サンプリングパラメータ対応） |
 
 ```bash
 # 非ストリーミング呼び出し例 (既定: temperature=1.0, top_k=20, top_p=0.95)
@@ -167,7 +170,7 @@ QWENLING_CPU=1 nix develop -c ./target/release/qwenling models/compact "1+1は�
 
 - 最大コンテキスト長は既定で `65,536` トークン（`--ctx` / `QWENLING_CTX` で最大 `1,048,576` まで指定可能。RTX 5060 Ti 16GB では VRAM のみで `bf16` 最大 ~128K、`q8` 最大 ~256K、それ以上は `q8-host` で主記憶に配置）。
 - 通常サンプリング時（`1 <= top_k <= 64`、既定 `top_k=20`）は 576 候補 Coarse-to-Fine + 厳密 S8_K 再採点を使用し、`top_k=0`・`top_k > 64`・`presence_penalty`/`frequency_penalty`/`logit_bias`/`logprobs` 指定時・`QWENLING_LM=exact` 指定時は全 248,320 語彙の厳密 S8_K logits へ自動切替します。
-- サーバーモードの `response_format` は `{"type": "text"}` と `{"type": "json_object"}` に対応しています（`json_schema` は HTTP `400 Bad Request` で明示的に拒否します）。
+- サーバーモードの `response_format` は `{"type": "text"}`・`{"type": "json_object"}`・`{"type": "json_schema", "json_schema": ...}` に対応しています。`json_schema` は `/v1/chat/completions` で先頭システムブロックにスキーマ指示を注入（プレフィックスキャッシュ対象）したうえで出力を再帰的 JSON Schema 検証（ストリーミング時は検証通過後に一括 SSE 送出）し、不一致時は HTTP `400 Bad Request` を返します。
 
 ## ライセンス
 

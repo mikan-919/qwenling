@@ -1,0 +1,564 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>qwenling</title>
+<link rel="icon" href="data:,">
+<style>
+:root {
+  --bg: #fafafa; --fg: #1d1d1f; --muted: #6e6e73; --line: #e2e2e6; --card: #fff;
+  --user: #e9effd; --accent: #2f65d9; --accent-fg: #fff; --code: #f2f2f5; --danger: #c93a3a;
+  color-scheme: light dark;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #161618; --fg: #e8e8ea; --muted: #9a9aa2; --line: #2e2e33; --card: #1e1e21;
+    --user: #26304a; --accent: #6b93f0; --accent-fg: #0d0d10; --code: #252529; --danger: #e46a6a;
+  }
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; }
+body {
+  background: var(--bg); color: var(--fg); display: flex; flex-direction: column;
+  font: 15px/1.7 system-ui, -apple-system, "Segoe UI", "Hiragino Sans", "Noto Sans JP", sans-serif;
+}
+button, select, input, textarea { font: inherit; color: inherit; }
+button {
+  cursor: pointer; border: 1px solid var(--line); background: var(--card); border-radius: 8px; padding: 4px 12px;
+}
+button:hover { border-color: var(--muted); }
+button:disabled { opacity: .5; cursor: default; }
+button.confirming { border-color: var(--danger); color: var(--danger); }
+header {
+  display: flex; align-items: center; gap: 8px; padding: 10px 16px; border-bottom: 1px solid var(--line); background: var(--card);
+}
+header h1 { font-size: 16px; margin: 0 auto 0 0; font-weight: 600; }
+header h1 small { color: var(--muted); font-weight: 400; margin-left: 8px; font-size: 13px; }
+#settings {
+  display: none; gap: 12px 18px; flex-wrap: wrap; padding: 12px 16px; border-bottom: 1px solid var(--line); background: var(--card);
+}
+#settings.open { display: flex; }
+#settings label { display: flex; flex-direction: column; font-size: 12px; color: var(--muted); gap: 2px; }
+#settings label.wide { flex: 1 1 100%; }
+#settings input, #settings select, #settings textarea {
+  border: 1px solid var(--line); border-radius: 6px; background: var(--bg); padding: 4px 8px; font-size: 14px;
+}
+#settings input[type=number] { width: 112px; }
+#settings textarea { resize: vertical; min-height: 2.5em; }
+main { flex: 1; overflow-y: auto; }
+#log { max-width: 820px; margin: 0 auto; padding: 20px 16px 8px; }
+.empty { color: var(--muted); text-align: center; margin-top: 18vh; }
+.msg { margin: 0 0 20px; }
+.msg.user { display: flex; flex-direction: column; align-items: flex-end; }
+.msg.user .body {
+  background: var(--user); border-radius: 14px; padding: 8px 14px; max-width: 85%; white-space: pre-wrap; overflow-wrap: anywhere;
+}
+.msg.assistant .body { overflow-wrap: anywhere; }
+.tools { display: flex; gap: 10px; font-size: 12px; color: var(--muted); margin-top: 4px; align-items: center; flex-wrap: wrap; }
+.tools button { border: none; background: none; padding: 0; color: var(--muted); font-size: 12px; }
+.tools button:hover { color: var(--fg); }
+details.think { margin: 0 0 8px; border-left: 3px solid var(--line); padding: 0 0 0 12px; color: var(--muted); }
+details.think summary { cursor: pointer; font-size: 13px; user-select: none; }
+details.think .text { white-space: pre-wrap; font-size: 13.5px; line-height: 1.6; max-height: 50vh; overflow-y: auto; }
+.error { color: var(--danger); white-space: pre-wrap; }
+.cursor::after { content: "▍"; animation: blink 1s steps(1) infinite; color: var(--muted); }
+@keyframes blink { 50% { opacity: 0; } }
+.md > :first-child { margin-top: 0; }
+.md > :last-child { margin-bottom: 0; }
+.md p, .md ul, .md ol, .md pre, .md table, .md blockquote { margin: .6em 0; }
+.md h1, .md h2, .md h3, .md h4, .md h5, .md h6 { margin: 1em 0 .4em; line-height: 1.4; }
+.md h1 { font-size: 1.4em; } .md h2 { font-size: 1.25em; } .md h3 { font-size: 1.1em; } .md h4, .md h5, .md h6 { font-size: 1em; }
+.md ul, .md ol { padding-left: 1.6em; }
+.md li > ul, .md li > ol { margin: .2em 0; }
+.md code { font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; font-size: .9em; background: var(--code); border-radius: 4px; padding: .1em .35em; }
+.md pre { background: var(--code); border-radius: 8px; overflow: hidden; }
+.md pre .head { display: flex; justify-content: space-between; font-size: 12px; color: var(--muted); padding: 4px 10px; border-bottom: 1px solid var(--line); }
+.md pre .head button { border: none; background: none; padding: 0; font-size: 12px; color: var(--muted); }
+.md pre code { display: block; padding: 10px 12px; overflow-x: auto; background: none; font-size: 13px; line-height: 1.55; white-space: pre; }
+.md blockquote { border-left: 3px solid var(--line); margin-left: 0; padding-left: 12px; color: var(--muted); }
+.md table { border-collapse: collapse; display: block; overflow-x: auto; }
+.md th, .md td { border: 1px solid var(--line); padding: 4px 10px; }
+.md th { background: var(--code); }
+.md hr { border: none; border-top: 1px solid var(--line); }
+.md a { color: var(--accent); }
+footer { padding: 8px 16px 16px; }
+#composer {
+  max-width: 820px; margin: 0 auto; display: flex; gap: 8px; align-items: flex-end;
+  border: 1px solid var(--line); background: var(--card); border-radius: 14px; padding: 8px 8px 8px 14px;
+}
+#composer:focus-within { border-color: var(--muted); }
+#input { flex: 1; border: none; outline: none; background: none; resize: none; max-height: 40vh; padding: 4px 0; line-height: 1.6; }
+#send { background: var(--accent); color: var(--accent-fg); border: none; border-radius: 10px; padding: 6px 16px; font-weight: 600; }
+#send.stop { background: var(--danger); }
+.hint { max-width: 820px; margin: 4px auto 0; font-size: 11px; color: var(--muted); text-align: center; }
+</style>
+</head>
+<body>
+<header>
+  <h1>qwenling<small id="model"></small></h1>
+  <button id="toggle-settings" type="button" title="サンプリング・システムプロンプト設定">設定</button>
+  <button id="new-chat" type="button" title="会話を消して新しく始める">新しい会話</button>
+</header>
+<div id="settings">
+  <label>思考の量 (reasoning_effort)
+    <select id="effort">
+      <option value="off">off (思考なし)</option>
+      <option value="low">low (標準)</option>
+      <option value="high">high (深い思考)</option>
+      <option value="xhigh">xhigh (最大思考)</option>
+    </select>
+  </label>
+  <label>temperature (0 で貪欲法)<input id="temperature" type="number" min="0" max="2" step="0.05"></label>
+  <label>top_p<input id="top_p" type="number" min="0.05" max="1" step="0.05"></label>
+  <label>top_k (0 で使わない)<input id="top_k" type="number" min="0" step="1"></label>
+  <label>min_p (0 で使わない)<input id="min_p" type="number" min="0" max="1" step="0.01"></label>
+  <label>max_tokens (空で既定値)<input id="max_tokens" type="number" min="1" step="1"></label>
+  <label class="wide">システムプロンプト<textarea id="system" rows="2" placeholder="なし"></textarea></label>
+</div>
+<main id="scroller"><div id="log"></div></main>
+<footer>
+  <form id="composer">
+    <textarea id="input" rows="1" placeholder="メッセージを入力" autofocus></textarea>
+    <button id="send" type="submit">送信</button>
+  </form>
+  <div class="hint">Enter で送信、Shift+Enter で改行。会話はこのブラウザに保存されます</div>
+</footer>
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const KEY = "qwenling-chat";
+const DEFAULTS = { effort: "low", temperature: 1, top_p: 0.95, top_k: 20, min_p: 0, max_tokens: "", system: "" };
+
+let state = { messages: [], settings: { ...DEFAULTS } };
+try {
+  const saved = JSON.parse(localStorage.getItem(KEY));
+  if (saved) state = { messages: saved.messages || [], settings: { ...DEFAULTS, ...saved.settings } };
+} catch {}
+const save = () => {
+  try { localStorage.setItem(KEY, JSON.stringify(state)); } catch {}
+};
+
+let busy = null;
+let thinkOpen = null;
+let clearArmed = false;
+let clearTimer = null;
+
+// ---- 依存なしの軽量 Markdown 変換 (全テキストを HTML エスケープ後に組み立てる) ----
+const esc = (s) => s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+
+function inline(s) {
+  const codes = [];
+  s = s.replace(/`([^`\n]+)`/g, (_, c) => { codes.push(c); return `\u0000${codes.length - 1}\u0000`; });
+  s = esc(s)
+    .replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>")
+    .replace(/(^|[^*\w])\*(?!\s)([^*\n]+?)\*(?!\w)/g, "$1<em>$2</em>")
+    .replace(/~~(.+?)~~/g, "<del>$1</del>")
+    .replace(/\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>')
+    .replace(/(^|[\s(])(https?:\/\/[^\s<)\u3000-\u30ff\uff00-\uffef]+)/g, '$1<a href="$2" target="_blank" rel="noopener noreferrer">$2</a>');
+  return s.replace(/\u0000(\d+)\u0000/g, (_, i) => `<code>${esc(codes[i])}</code>`);
+}
+
+const FENCE = /^\s*(`{3,}|~{3,})\s*([^\s`]*)/;
+const LIST = /^(\s*)([-*+]|\d+[.)])\s+(.*)$/;
+const TABLE_SEP = /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$/;
+const isBlockStart = (l) => FENCE.test(l) || /^#{1,6}\s/.test(l) || /^\s*>/.test(l) || LIST.test(l) || /^\s*([-*_])(\s*\1){2,}\s*$/.test(l);
+const cells = (l) => l.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map((c) => c.trim());
+
+function md(src) {
+  const lines = src.split("\n");
+  const out = [];
+  let i = 0;
+  while (i < lines.length) {
+    const l = lines[i];
+    let m;
+    if ((m = l.match(FENCE))) {
+      const close = new RegExp("^\\s*" + m[1][0] + "{" + m[1].length + ",}\\s*$");
+      const buf = [];
+      for (i++; i < lines.length && !close.test(lines[i]); i++) buf.push(lines[i]);
+      i++;
+      out.push(`<pre><div class="head"><span>${esc(m[2])}</span><button type="button" data-copy>コピー</button></div><code>${esc(buf.join("\n"))}</code></pre>`);
+    } else if (!l.trim()) {
+      i++;
+    } else if ((m = l.match(/^(#{1,6})\s+(.*?)\s*#*\s*$/))) {
+      out.push(`<h${m[1].length}>${inline(m[2])}</h${m[1].length}>`);
+      i++;
+    } else if (/^\s*([-*_])(\s*\1){2,}\s*$/.test(l)) {
+      out.push("<hr>");
+      i++;
+    } else if (/^\s*>/.test(l)) {
+      const buf = [];
+      while (i < lines.length && /^\s*>/.test(lines[i])) buf.push(lines[i++].replace(/^\s*>\s?/, ""));
+      out.push(`<blockquote>${md(buf.join("\n"))}</blockquote>`);
+    } else if (l.includes("|") && i + 1 < lines.length && TABLE_SEP.test(lines[i + 1])) {
+      const head = cells(l);
+      const align = cells(lines[i + 1]).map((c) => (c.endsWith(":") ? (c.startsWith(":") ? "center" : "right") : ""));
+      const td = (tag, c, k) => `<${tag}${align[k] ? ` style="text-align:${align[k]}"` : ""}>${inline(c)}</${tag}>`;
+      let html = `<table><thead><tr>${head.map((c, k) => td("th", c, k)).join("")}</tr></thead><tbody>`;
+      for (i += 2; i < lines.length && lines[i].includes("|") && lines[i].trim(); i++) {
+        html += `<tr>${cells(lines[i]).map((c, k) => td("td", c, k)).join("")}</tr>`;
+      }
+      out.push(html + "</tbody></table>");
+    } else if ((m = l.match(LIST))) {
+      const indent = m[1].length;
+      const ordered = /\d/.test(m[2]);
+      const items = [];
+      while (i < lines.length) {
+        const lm = lines[i].match(LIST);
+        if (lm && lm[1].length <= indent) {
+          if (/\d/.test(lm[2]) !== ordered) break;
+          items.push({ text: [lm[3]], sub: [] });
+          i++;
+        } else if (lines[i].trim() && items.length && (lines[i].match(/^\s*/)[0].length > indent || !isBlockStart(lines[i]))) {
+          const it = items[items.length - 1];
+          if (it.sub.length || (lines[i].match(/^\s*/)[0].length > indent && isBlockStart(lines[i].trim()))) it.sub.push(lines[i]);
+          else it.text.push(lines[i].trim());
+          i++;
+        } else {
+          break;
+        }
+      }
+      const tag = ordered ? "ol" : "ul";
+      const start = ordered && parseInt(m[2], 10) !== 1 ? ` start="${parseInt(m[2], 10)}"` : "";
+      out.push(`<${tag}${start}>${items.map((it) => {
+        const pad = Math.min(...it.sub.filter((s) => s.trim()).map((s) => s.match(/^\s*/)[0].length));
+        const sub = it.sub.length ? md(it.sub.map((s) => s.slice(pad)).join("\n")) : "";
+        return `<li>${it.text.map(inline).join("<br>")}${sub}</li>`;
+      }).join("")}</${tag}>`);
+    } else {
+      const buf = [];
+      while (i < lines.length && lines[i].trim() && !isBlockStart(lines[i]) && !(lines[i].includes("|") && TABLE_SEP.test(lines[i + 1] || ""))) {
+        buf.push(lines[i++]);
+      }
+      if (!buf.length) buf.push(lines[i++]);
+      out.push(`<p>${buf.map(inline).join("<br>")}</p>`);
+    }
+  }
+  return out.join("");
+}
+
+// ---- 表示 ----
+const scroller = $("scroller");
+const nearBottom = () => scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 80;
+const toBottom = () => { scroller.scrollTop = scroller.scrollHeight; };
+
+function statsText(s) {
+  if (!s) return "";
+  const parts = [];
+  if (s.completion != null) parts.push(`${s.completion} トークン`);
+  if (s.tps) parts.push(`${s.tps.toFixed(1)} tok/s`);
+  if (s.ttft != null) parts.push(`初回応答 ${(s.ttft / 1000).toFixed(2)} 秒`);
+  if (s.prompt != null) parts.push(`プロンプト ${s.prompt} トークン`);
+  if (s.finish && s.finish !== "stop") parts.push(s.finish === "length" ? "上限で停止" : s.finish);
+  return parts.join(" · ");
+}
+
+function renderMsg(m, idx, live) {
+  const el = document.createElement("div");
+  el.className = `msg ${m.role}`;
+  const body = document.createElement("div");
+  body.className = "body";
+  if (m.role === "user") {
+    body.textContent = m.content;
+  } else {
+    if (m.reasoning) {
+      const d = document.createElement("details");
+      d.className = "think";
+      const thinking = live && !m.content;
+      d.open = live && (thinkOpen ?? thinking);
+      d.innerHTML = `<summary>${thinking ? "考えています…" : "思考"}</summary><div class="text"></div>`;
+      d.querySelector(".text").textContent = m.reasoning;
+      body.appendChild(d);
+    }
+    const c = document.createElement("div");
+    c.className = "md" + (live ? " cursor" : "");
+    c.innerHTML = md(m.content || "");
+    body.appendChild(c);
+    if (m.error) {
+      const e = document.createElement("div");
+      e.className = "error";
+      e.textContent = m.error;
+      body.appendChild(e);
+    }
+  }
+  el.appendChild(body);
+  if (!live) {
+    const t = document.createElement("div");
+    t.className = "tools";
+    const btn = (label, fn) => {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.textContent = label;
+      b.onclick = fn;
+      t.appendChild(b);
+      return b;
+    };
+    btn("コピー", (e) => copy(m.content || "", e.target));
+    if (m.role === "user") {
+      btn("編集", () => edit(idx));
+    } else if (idx === state.messages.length - 1) {
+      btn("再生成", () => regenerate());
+    }
+    if (m.role === "assistant" && m.stats) {
+      const s = document.createElement("span");
+      s.textContent = statsText(m.stats);
+      t.appendChild(s);
+    }
+    el.appendChild(t);
+  }
+  return el;
+}
+
+function render() {
+  const log = $("log");
+  log.replaceChildren();
+  if (!state.messages.length) {
+    log.innerHTML = '<div class="empty">Qwen4-35B-A3B と話す</div>';
+    return;
+  }
+  state.messages.forEach((m, i) => log.appendChild(renderMsg(m, i, busy && i === state.messages.length - 1)));
+}
+
+let pending = false;
+function renderLive() {
+  if (pending) return;
+  pending = true;
+  requestAnimationFrame(() => {
+    pending = false;
+    const stick = nearBottom();
+    const log = $("log");
+    const idx = state.messages.length - 1;
+    const old = log.lastElementChild;
+    const oldThink = old && old.querySelector("details.think");
+    const oldText = oldThink && oldThink.querySelector(".text");
+    const thinkScroll = oldText && oldText.scrollHeight - oldText.scrollTop - oldText.clientHeight < 40;
+    const el = renderMsg(state.messages[idx], idx, true);
+    const think = el.querySelector("details.think");
+    if (old && old.classList.contains("msg") && old.classList.contains("assistant")) old.replaceWith(el);
+    else log.appendChild(el);
+    const text = think && think.querySelector(".text");
+    if (text && (thinkScroll || !oldText)) text.scrollTop = text.scrollHeight;
+    if (stick) toBottom();
+  });
+}
+
+async function copy(text, el) {
+  try {
+    await navigator.clipboard.writeText(text);
+  } catch {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    document.body.appendChild(ta);
+    ta.select();
+    document.execCommand("copy");
+    ta.remove();
+  }
+  const prev = el.textContent;
+  el.textContent = "コピーしました";
+  setTimeout(() => { el.textContent = prev; }, 1200);
+}
+
+$("log").addEventListener("click", (e) => {
+  const b = e.target.closest("button[data-copy]");
+  if (b) copy(b.closest("pre").querySelector("code").textContent, b);
+  const sum = e.target.closest("details.think > summary");
+  if (sum && busy) thinkOpen = !sum.parentElement.open;
+});
+
+// ---- 送受信 ----
+function requestBody() {
+  const s = state.settings;
+  const messages = [];
+  if (s.system.trim()) messages.push({ role: "system", content: s.system });
+  for (const m of state.messages) {
+    const x = { role: m.role, content: m.content || "" };
+    if (m.reasoning) x.reasoning_content = m.reasoning;
+    messages.push(x);
+  }
+  const body = {
+    messages,
+    stream: true,
+    stream_options: { include_usage: true },
+    reasoning_effort: s.effort,
+    temperature: Number(s.temperature),
+    top_p: Number(s.top_p),
+    top_k: Number(s.top_k),
+    min_p: Number(s.min_p),
+  };
+  if (String(s.max_tokens).trim()) body.max_tokens = Number(s.max_tokens);
+  return body;
+}
+
+async function generate() {
+  const body = requestBody();
+  const msg = { role: "assistant", content: "", reasoning: "" };
+  state.messages.push(msg);
+  busy = new AbortController();
+  thinkOpen = null;
+  setBusy(true);
+  render();
+  toBottom();
+  const t0 = performance.now();
+  let tFirst = null;
+  const stats = {};
+  try {
+    const res = await fetch("/v1/chat/completions", {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body), signal: busy.signal,
+    });
+    if (!res.ok) {
+      const j = await res.json().catch(() => null);
+      throw new Error(j?.error?.message || `HTTP ${res.status}`);
+    }
+    const reader = res.body.getReader();
+    const dec = new TextDecoder();
+    let buf = "";
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      let k;
+      while ((k = buf.indexOf("\n\n")) >= 0) {
+        const ev = buf.slice(0, k);
+        buf = buf.slice(k + 2);
+        for (const line of ev.split("\n")) {
+          if (!line.startsWith("data:")) continue;
+          const data = line.slice(5).trim();
+          if (data === "[DONE]") continue;
+          const j = JSON.parse(data);
+          if (j.error) throw new Error(j.error.message);
+          if (j.usage) {
+            stats.prompt = j.usage.prompt_tokens;
+            stats.completion = j.usage.completion_tokens;
+          }
+          const ch = j.choices && j.choices[0];
+          if (!ch) continue;
+          const d = ch.delta || {};
+          if (d.reasoning_content || d.content) {
+            tFirst ??= performance.now();
+            msg.reasoning += d.reasoning_content || "";
+            msg.content += d.content || "";
+            renderLive();
+          }
+          if (ch.finish_reason) stats.finish = ch.finish_reason;
+        }
+      }
+    }
+  } catch (e) {
+    if (e.name === "AbortError") stats.finish = "中断";
+    else msg.error = `エラー: ${e.message}`;
+  }
+  const t1 = performance.now();
+  if (tFirst != null) {
+    stats.ttft = tFirst - t0;
+    if (stats.completion && t1 > tFirst) stats.tps = stats.completion / ((t1 - tFirst) / 1000);
+  }
+  msg.stats = stats;
+  if (!msg.reasoning) delete msg.reasoning;
+  busy = null;
+  setBusy(false);
+  save();
+  const stick = nearBottom();
+  render();
+  if (stick) toBottom();
+}
+
+function resetClearArm() {
+  clearArmed = false;
+  if (clearTimer) { clearTimeout(clearTimer); clearTimer = null; }
+  const btn = $("new-chat");
+  btn.textContent = "新しい会話";
+  btn.classList.remove("confirming");
+}
+
+function setBusy(on) {
+  const b = $("send");
+  b.textContent = on ? "停止" : "送信";
+  b.classList.toggle("stop", on);
+  $("new-chat").disabled = on;
+  if (on) resetClearArm();
+}
+
+function send() {
+  const text = $("input").value;
+  if (!text.trim()) return;
+  resetClearArm();
+  state.messages.push({ role: "user", content: text });
+  $("input").value = "";
+  autosize();
+  save();
+  generate();
+}
+
+function edit(idx) {
+  if (busy) return;
+  resetClearArm();
+  $("input").value = state.messages[idx].content;
+  state.messages.splice(idx);
+  save();
+  render();
+  autosize();
+  $("input").focus();
+}
+
+function regenerate() {
+  if (busy) return;
+  resetClearArm();
+  state.messages.pop();
+  generate();
+}
+
+$("composer").addEventListener("submit", (e) => {
+  e.preventDefault();
+  if (busy) busy.abort();
+  else send();
+});
+$("input").addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
+    e.preventDefault();
+    if (!busy) send();
+  }
+});
+function autosize() {
+  const t = $("input");
+  t.style.height = "auto";
+  t.style.height = t.scrollHeight + "px";
+}
+$("input").addEventListener("input", autosize);
+
+$("new-chat").onclick = () => {
+  if (busy) return;
+  if (state.messages.length && !clearArmed) {
+    clearArmed = true;
+    const btn = $("new-chat");
+    btn.textContent = "確認: 消去";
+    btn.classList.add("confirming");
+    clearTimer = setTimeout(resetClearArm, 2500);
+    return;
+  }
+  resetClearArm();
+  state.messages = [];
+  save();
+  render();
+  $("input").focus();
+};
+$("toggle-settings").onclick = () => $("settings").classList.toggle("open");
+for (const k of Object.keys(DEFAULTS)) {
+  const el = $(k);
+  el.value = state.settings[k];
+  el.addEventListener("input", () => { state.settings[k] = el.value; save(); });
+}
+
+fetch("/health").then((r) => r.json()).then((j) => {
+  const parts = [];
+  if (j.model) parts.push(j.model);
+  if (j.engine) parts.push(j.engine);
+  if (j.max_ctx) parts.push(`${Math.round(j.max_ctx / 1024)}K ctx`);
+  $("model").textContent = parts.join(" · ");
+}).catch(() => {
+  fetch("/v1/models").then((r) => r.json()).then((j) => { $("model").textContent = j.data?.[0]?.id || ""; }).catch(() => {});
+});
+render();
+toBottom();
+</script>
+</body>
+</html>
