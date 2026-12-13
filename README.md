@@ -1,5 +1,7 @@
 # qwenling
 
+[English](README.en.md)
+
 Qwen4-35B-A3B（Strata `.strata` パック ＋ GGUF PLE 表）を動かす Rust + CUDA 推論エンジンです。  
 RTX 5060 Ti 16GB（Blackwell / `sm_120`）向けに極限最適化した GPU 実装（DFly2 投機的デコード・増分マルチターン対話対応）と、検証用の CPU 参照実装を備えています。
 
@@ -11,7 +13,7 @@ RTX 5060 Ti 16GB（Blackwell / `sm_120`）向けに極限最適化した GPU 実
 - **確率サンプリング＋厳密 Speculative Rejection Sampling**: Qwen4 の `generation_config.json` に合わせ、既定は `temperature=1.0, top_k=20, top_p=0.95`（`min_p` / `seed` / `--temp 0`・`--greedy` による貪欲法にも対応）。DFly2 有効時は草稿モデルも GPU グラフ内で確率サンプリングし、本体との間で数学的に無バイアスな Speculative Rejection Sampling（Leviathan/Chen 2023）を実行
 - **DFly2 投機的デコード**: 本体の全注意 KV キャッシュと QSA 選択ブロック（層 27/31/35/39）をそのまま共有して 7 語を草稿し、本体が 8 行一括検証・非同期 `commit+draft` オーバーラップ実行（長文でも O(1) 帯域）
 - **増分マルチターン対話モード**: 過去ターンの KV / GDN / PLE 状態をそのまま引き継ぎ、`/clear` では重み・CUDA Graph を保持したまま状態のみ瞬時にリセット
-- **OpenAI 互換 HTTP サーバーモード**: 外部依存追加なしで `/v1/chat/completions`・`/v1/completions`・`/v1/models`・`/health` を提供（SSE ストリーミング・`temperature`/`top_k`/`top_p`/`min_p`/`seed`・`presence_penalty`/`frequency_penalty`/`logit_bias`・`response_format`（`text` / `json_object`）・`logprobs`/`top_logprobs`・`reasoning_content` 分離・`stop` 文字列・自動 KV/GDN プレフィックスキャッシュ再利用対応）
+- **OpenAI 互換 HTTP サーバーモード**: 外部依存追加なしで `/v1/chat/completions`・`/v1/completions`・`/v1/models`・`/health` を提供（SSE ストリーミング・Function Calling `tools`/`tool_choice`・複数候補生成 `n`・`temperature`/`top_k`/`top_p`/`min_p`/`seed`・`presence_penalty`/`frequency_penalty`/`logit_bias`・`response_format`（`text` / `json_object`）・`logprobs`/`top_logprobs`・`reasoning_content` 分離・`stop` 文字列・自動 KV/GDN プレフィックスキャッシュ再利用対応）
 
 ## 必要環境・モデルファイル
 
@@ -90,14 +92,19 @@ QWENLING_DFLY=models/dfly2/model.safetensors \
 | :--- | :--- |
 | `GET /health` | 稼働状態・使用エンジン・`max_ctx`・既定サンプリング設定を返す（推論中でも即応） |
 | `GET /v1/models` | OpenAI 互換モデル一覧（`qwen4-35b-a3b`） |
-| `POST /v1/chat/completions` | チャット補完（`stream: true` の SSE、`temperature`/`top_k`/`top_p`/`min_p`/`seed`、`presence_penalty`/`frequency_penalty`/`logit_bias`、`response_format`（`text` / `json_object`）、`logprobs`/`top_logprobs`、`reasoning_effort`/`enable_thinking`/`reasoning_content`、`max_tokens`/`max_completion_tokens`、`stop`、`stream_options.include_usage` 対応） |
-| `POST /v1/completions` | 生プロンプトのテキスト補完（`stream` / `stop` / `presence_penalty` / `frequency_penalty` / `logit_bias` / `response_format` / `logprobs` / サンプリングパラメータ対応） |
+| `POST /v1/chat/completions` | チャット補完（`stream: true` の SSE、Function Calling `tools`/`tool_choice`、複数候補 `n`、`temperature`/`top_k`/`top_p`/`min_p`/`seed`、`presence_penalty`/`frequency_penalty`/`logit_bias`、`response_format`（`text` / `json_object`）、`logprobs`/`top_logprobs`、`reasoning_effort`/`enable_thinking`/`reasoning_content`、`max_tokens`/`max_completion_tokens`、`stop`、`stream_options.include_usage` 対応） |
+| `POST /v1/completions` | 生プロンプトのテキスト補完（`stream` / `n` / `stop` / `presence_penalty` / `frequency_penalty` / `logit_bias` / `response_format` / `logprobs` / サンプリングパラメータ対応） |
 
 ```bash
 # 非ストリーミング呼び出し例 (既定: temperature=1.0, top_k=20, top_p=0.95)
 curl -s http://127.0.0.1:8080/v1/chat/completions \
   -H 'Content-Type: application/json' \
   -d '{"model":"qwen4-35b-a3b","temperature":0.7,"top_p":0.9,"reasoning_effort":"low","max_tokens":256,"messages":[{"role":"user","content":"1+1は？"}]}'
+
+# Function Calling (tools / tool_choice) 呼び出し例
+curl -s http://127.0.0.1:8080/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"temperature":0,"reasoning_effort":"low","tools":[{"type":"function","function":{"name":"get_weather","description":"天気を調べる","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}}],"messages":[{"role":"user","content":"東京の天気は？"}]}'
 
 # JSON オブジェクト出力検証 + logprobs 取得例
 curl -s http://127.0.0.1:8080/v1/chat/completions \

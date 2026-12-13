@@ -194,11 +194,13 @@ pub struct Weights {
 }
 
 /// 層ごとの状態
+#[derive(Clone)]
 enum LayerState {
     Gdn { conv: Vec<[f32; PLE_CONV - 1]>, s: Vec<f32> }, // conv: [CONV_DIM] の直前3トークン、s: [GV_HEADS, GDIM(k), GDIM(v)]
     Attn { k: Vec<f32>, v: Vec<f32>, ix_tail: Vec<f32>, ix_pooled: Vec<f32> }, // k/v: [pos, N_KV*HD], ix_tail: [0..3, IX_HD], ix_pooled: [n_blk, IX_HD]
 }
 
+#[derive(Clone)]
 pub struct State {
     pub pos: usize,
     pub max_ctx: usize,

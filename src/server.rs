@@ -372,6 +372,491 @@ fn extract_stop_seqs(body: &Value) -> Result<Vec<String>, String> {
 const MAX_TOP_LOGPROBS: u64 = 20;
 const MAX_PENALTY: f64 = 2.0;
 const MAX_LOGIT_BIAS: f64 = 100.0;
+const MAX_N: u64 = 128;
+
+fn extract_n(body: &Value) -> Result<usize, String> {
+    match body.get("n") {
+        None | Some(Value::Null) => Ok(1),
+        Some(v) => {
+            let n = v.as_u64().filter(|&n| (1..=MAX_N).contains(&n)).ok_or_else(|| format!("n は 1〜{MAX_N} の整数で指定してください"))?;
+            Ok(n as usize)
+        }
+    }
+}
+
+fn derive_seed(base_seed: u64, choice_idx: usize) -> u64 {
+    if choice_idx == 0 { base_seed } else { crate::sampling::splitmix64(base_seed.wrapping_add((choice_idx as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15))) }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ToolParamType {
+    StringOnly,
+    NullableString,
+    JsonOrString,
+}
+
+#[derive(Clone, Debug)]
+struct NormalizedTool {
+    name: String,
+    canonical_json: String,
+    param_types: HashMap<String, ToolParamType>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ToolChoice {
+    None,
+    Auto,
+    Required,
+    Named(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ParsedToolCall {
+    name: String,
+    arguments_json: String,
+}
+
+fn classify_param_schema(prop: &Value) -> ToolParamType {
+    match prop.get("type") {
+        Some(Value::String(t)) if t == "string" => ToolParamType::StringOnly,
+        Some(Value::Array(arr)) => {
+            let mut has_str = false;
+            let mut has_null = false;
+            let mut has_other = false;
+            for item in arr {
+                match item.as_str() {
+                    Some("string") => has_str = true,
+                    Some("null") => has_null = true,
+                    _ => has_other = true,
+                }
+            }
+            if has_str && !has_other { if has_null { ToolParamType::NullableString } else { ToolParamType::StringOnly } } else { ToolParamType::JsonOrString }
+        }
+        _ => ToolParamType::JsonOrString,
+    }
+}
+
+fn extract_tools(body: &Value) -> Result<Vec<NormalizedTool>, String> {
+    let Some(raw_tools) = body.get("tools") else {
+        return Ok(Vec::new());
+    };
+    if raw_tools.is_null() {
+        return Ok(Vec::new());
+    }
+    let arr = raw_tools.as_array().ok_or_else(|| "tools は配列で指定してください".to_string())?;
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let obj = item.as_object().ok_or_else(|| "tools の各要素はオブジェクトで指定してください".to_string())?;
+        if let Some(t) = obj.get("type").and_then(Value::as_str)
+            && t != "function"
+        {
+            return Err(format!("未対応の tool type: {t} (type=\"function\" のみ対応しています)"));
+        }
+        let fn_val = obj.get("function").unwrap_or(item);
+        let fn_obj = fn_val.as_object().ok_or_else(|| "tool.function はオブジェクトで指定してください".to_string())?;
+        let name = fn_obj
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| "各 tool.function に空でない name が必要です".to_string())?
+            .to_string();
+        let mut param_types = HashMap::new();
+        if let Some(props) = fn_obj.get("parameters").and_then(|p| p.get("properties")).and_then(Value::as_object) {
+            for (k, v) in props {
+                param_types.insert(k.clone(), classify_param_schema(v));
+            }
+        }
+        let canonical = json!({
+            "type": "function",
+            "function": fn_val,
+        });
+        let canonical_json = serde_json::to_string(&canonical).map_err(|e| format!("tool シリアライズ失敗: {e}"))?;
+        out.push(NormalizedTool { name, canonical_json, param_types });
+    }
+    Ok(out)
+}
+
+fn extract_tool_choice(body: &Value, tools: &[NormalizedTool]) -> Result<ToolChoice, String> {
+    match body.get("tool_choice") {
+        None | Some(Value::Null) => Ok(if tools.is_empty() { ToolChoice::None } else { ToolChoice::Auto }),
+        Some(Value::String(s)) => match s.as_str() {
+            "none" => Ok(ToolChoice::None),
+            "auto" => {
+                if tools.is_empty() {
+                    return Err("tool_choice=\"auto\" を使うには tools を指定してください".into());
+                }
+                Ok(ToolChoice::Auto)
+            }
+            "required" => {
+                if tools.is_empty() {
+                    return Err("tool_choice=\"required\" を使うには tools を指定してください".into());
+                }
+                Ok(ToolChoice::Required)
+            }
+            other => Err(format!("不正な tool_choice: {other} (none|auto|required または関数指定オブジェクトを指定してください)")),
+        },
+        Some(Value::Object(map)) => {
+            if let Some(t) = map.get("type").and_then(Value::as_str)
+                && t != "function"
+            {
+                return Err(format!("未対応の tool_choice.type: {t}"));
+            }
+            let name = map
+                .get("function")
+                .and_then(|f| f.get("name"))
+                .or_else(|| map.get("name"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "tool_choice に関数名 function.name がありません".to_string())?;
+            if !tools.iter().any(|t| t.name == name) {
+                return Err(format!("tool_choice で指定された関数 {name} が tools に存在しません"));
+            }
+            Ok(ToolChoice::Named(name.to_string()))
+        }
+        _ => Err("tool_choice は文字列またはオブジェクトで指定してください".into()),
+    }
+}
+
+/// Qwen4 chat_template.jinja の `render_tools` マクロ完全準拠のシステムプロンプト追記ブロックを生成する。
+fn render_qwen4_tools_block(tools: &[NormalizedTool], choice: &ToolChoice) -> String {
+    if tools.is_empty() || matches!(choice, ToolChoice::None) {
+        return String::new();
+    }
+    let mut s = String::from(
+        "\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\n\
+         You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n",
+    );
+    for t in tools {
+        if let ToolChoice::Named(target) = choice
+            && &t.name != target
+        {
+            continue;
+        }
+        s.push_str(&t.canonical_json);
+        s.push('\n');
+    }
+    s.push_str(
+        "</tools>\n\nIf you choose to call a function, use exactly this format:\n\
+         <tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call>",
+    );
+    match choice {
+        ToolChoice::Required => {
+            s.push_str("\n\nYou must call at least one function from <tools></tools> using <tool_call>...</tool_call>.");
+        }
+        ToolChoice::Named(name) => {
+            s.push_str(&format!("\n\nYou must call the function `{name}` using `<tool_call>\\n<function={name}>...`."));
+        }
+        ToolChoice::Auto | ToolChoice::None => {}
+    }
+    s
+}
+
+/// Qwen4 chat_template.jinja の `render_tool_calls` マクロ準拠で履歴 assistant.tool_calls を XML 形式に変換する。
+fn render_assistant_tool_calls(raw_calls: Option<&Value>) -> Result<String, String> {
+    let Some(val) = raw_calls else {
+        return Ok(String::new());
+    };
+    if val.is_null() {
+        return Ok(String::new());
+    }
+    let arr = val.as_array().ok_or_else(|| "assistant.tool_calls は配列で指定してください".to_string())?;
+    let mut out = String::new();
+    for tc in arr {
+        let obj = tc.as_object().ok_or_else(|| "tool_calls の各要素はオブジェクトで指定してください".to_string())?;
+        let (name, args_val) = if let Some(f) = obj.get("function").and_then(Value::as_object) {
+            (f.get("name").and_then(Value::as_str).unwrap_or(""), f.get("arguments"))
+        } else {
+            (obj.get("name").and_then(Value::as_str).unwrap_or(""), obj.get("arguments"))
+        };
+        if name.is_empty() {
+            return Err("assistant.tool_calls に関数名 name がありません".into());
+        }
+        let parsed_str_map;
+        let args_map = match args_val {
+            None | Some(Value::Null) => None,
+            Some(Value::Object(m)) => Some(m),
+            Some(Value::String(s)) if s.trim().is_empty() => None,
+            Some(Value::String(s)) => {
+                let v: Value = serde_json::from_str(s).map_err(|e| format!("tool_calls({name}).arguments が有効な JSON ではありません: {e}"))?;
+                parsed_str_map = v.as_object().cloned().ok_or_else(|| format!("tool_calls({name}).arguments は JSON オブジェクトである必要があります"))?;
+                Some(&parsed_str_map)
+            }
+            _ => return Err(format!("tool_calls({name}).arguments は JSON オブジェクトまたは JSON 文字列で指定してください")),
+        };
+        out.push_str("<tool_call>\n<function=");
+        out.push_str(name);
+        out.push_str(">\n");
+        if let Some(map) = args_map {
+            for (k, v) in map {
+                out.push_str("<parameter=");
+                out.push_str(k);
+                out.push_str(">\n");
+                match v {
+                    Value::String(sv) => out.push_str(sv),
+                    other => out.push_str(&serde_json::to_string(other).unwrap()),
+                }
+                out.push_str("\n</parameter>\n");
+            }
+        }
+        out.push_str("</function>\n</tool_call>");
+    }
+    Ok(out)
+}
+
+/// Qwen4 chat_template.jinja 準拠: 連続する `role == "tool"` メッセージ群の `tool_call_id` がすべて直前 assistant.tool_calls に解決できる場合、呼び出し順に整列する。
+fn reorder_tool_messages(messages: &[Value]) -> Vec<&Value> {
+    let mut ordered = Vec::with_capacity(messages.len());
+    let mut call_ids: Vec<&str> = Vec::new();
+    let mut i = 0usize;
+    while i < messages.len() {
+        let role = messages[i].get("role").and_then(Value::as_str);
+        if role != Some("tool") {
+            if role == Some("assistant") {
+                call_ids.clear();
+                if let Some(arr) = messages[i].get("tool_calls").and_then(Value::as_array) {
+                    for c in arr {
+                        if let Some(id) = c.get("id").and_then(Value::as_str) {
+                            call_ids.push(id);
+                        }
+                    }
+                }
+            }
+            ordered.push(&messages[i]);
+            i += 1;
+            continue;
+        }
+        let run_start = i;
+        while i < messages.len() && messages[i].get("role").and_then(Value::as_str) == Some("tool") {
+            i += 1;
+        }
+        let run = &messages[run_start..i];
+        let mut resolved: Vec<(usize, &Value)> = Vec::with_capacity(run.len());
+        let mut all_ok = !call_ids.is_empty();
+        if all_ok {
+            for m in run {
+                let text_ok = extract_text_content(m.get("content")).is_ok();
+                let pos = m.get("tool_call_id").and_then(Value::as_str).and_then(|cid| call_ids.iter().position(|&k| k == cid));
+                match (text_ok, pos) {
+                    (true, Some(p)) => resolved.push((p, m)),
+                    _ => {
+                        all_ok = false;
+                        break;
+                    }
+                }
+            }
+        }
+        if all_ok {
+            resolved.sort_by_key(|&(p, _)| p);
+            for (_, m) in resolved {
+                ordered.push(m);
+            }
+        } else {
+            for m in run {
+                ordered.push(m);
+            }
+        }
+    }
+    ordered
+}
+
+fn convert_tool_param_value(raw: &str, ptype: ToolParamType) -> Value {
+    match ptype {
+        ToolParamType::StringOnly => Value::String(raw.to_string()),
+        ToolParamType::NullableString => {
+            if raw.trim() == "null" {
+                Value::Null
+            } else {
+                Value::String(raw.to_string())
+            }
+        }
+        ToolParamType::JsonOrString => serde_json::from_str::<Value>(raw.trim()).unwrap_or_else(|_| Value::String(raw.to_string())),
+    }
+}
+
+/// `<tool_call>...</tool_call>` 内部の文字列から Qwen4 `<function=...><parameter=...>...</parameter></function>` (または JSON フォールバック) をパースする。
+fn parse_qwen4_tool_call(inner: &str, tools: &[NormalizedTool]) -> Option<ParsedToolCall> {
+    let trimmed = inner.trim();
+    if let Some(after_fn) = trimmed.strip_prefix("<function=") {
+        let fn_gt = after_fn.find('>')?;
+        let fn_name = after_fn[..fn_gt].trim();
+        if fn_name.is_empty() {
+            return None;
+        }
+        let rest = &after_fn[fn_gt + 1..];
+        let body = rest.rfind("</function>").map_or(rest, |idx| &rest[..idx]);
+        let spec = tools.iter().find(|t| t.name == fn_name);
+        let mut args_map = serde_json::Map::new();
+        let mut p = 0usize;
+        while let Some(rel_open) = body[p..].find("<parameter=") {
+            let param_start = p + rel_open + "<parameter=".len();
+            let rel_gt = body[param_start..].find('>')?;
+            let param_name = body[param_start..param_start + rel_gt].trim();
+            if param_name.is_empty() {
+                return None;
+            }
+            let val_start = param_start + rel_gt + 1;
+            let mut search = val_start;
+            let val_end = loop {
+                let rel_close = body[search..].find("</parameter>")?;
+                let cand = search + rel_close;
+                let after = body[cand + "</parameter>".len()..].trim_start();
+                if after.is_empty() || after.starts_with("<parameter=") || after.starts_with("</function>") {
+                    break cand;
+                }
+                search = cand + "</parameter>".len();
+            };
+            let raw_slice = &body[val_start..val_end];
+            let s1 = raw_slice.strip_prefix("\r\n").or_else(|| raw_slice.strip_prefix('\n')).unwrap_or(raw_slice);
+            let val_str = s1.strip_suffix("\r\n").or_else(|| s1.strip_suffix('\n')).unwrap_or(s1);
+            let ptype = spec.and_then(|t| t.param_types.get(param_name)).copied().unwrap_or(ToolParamType::JsonOrString);
+            args_map.insert(param_name.to_string(), convert_tool_param_value(val_str, ptype));
+            p = val_end + "</parameter>".len();
+        }
+        let arguments_json = serde_json::to_string(&Value::Object(args_map)).ok()?;
+        return Some(ParsedToolCall { name: fn_name.to_string(), arguments_json });
+    }
+    // JSON フォールバック: {"name": "...", "arguments": {...}}
+    let v: Value = serde_json::from_str(trimmed).ok()?;
+    let obj = v.as_object()?;
+    let fn_name = obj.get("name").and_then(Value::as_str).filter(|s| !s.is_empty())?;
+    let arguments_json = match obj.get("arguments").or_else(|| obj.get("parameters")) {
+        None | Some(Value::Null) => "{}".to_string(),
+        Some(Value::Object(m)) => serde_json::to_string(m).ok()?,
+        Some(Value::String(s)) => {
+            let parsed: Value = serde_json::from_str(s).ok()?;
+            if !parsed.is_object() {
+                return None;
+            }
+            s.clone()
+        }
+        _ => return None,
+    };
+    Some(ParsedToolCall { name: fn_name.to_string(), arguments_json })
+}
+
+enum StreamEvent<'a> {
+    Reasoning(&'a str),
+    Content(&'a str),
+    ToolCall(ParsedToolCall),
+}
+
+/// `tools` 有効時に `</think>` 後の出力から `<tool_call>...</tool_call>` をストリーミング分離する。
+struct ToolStreamParser<'a> {
+    tools_active: bool,
+    tools: &'a [NormalizedTool],
+    buf: String,
+    pos: usize,
+    in_tool_block: bool,
+    emitted_content: bool,
+    emitted_tool: bool,
+    held_lps: Vec<TokenLogprob>,
+}
+
+impl<'a> ToolStreamParser<'a> {
+    fn new(tools_active: bool, tools: &'a [NormalizedTool]) -> Self {
+        Self { tools_active, tools, buf: String::new(), pos: 0, in_tool_block: false, emitted_content: false, emitted_tool: false, held_lps: Vec::new() }
+    }
+
+    fn push(&mut self, is_reasoning: bool, piece: &str, lps: &[TokenLogprob], mut on_event: impl FnMut(StreamEvent<'_>, &[TokenLogprob]) -> bool) -> bool {
+        if is_reasoning {
+            return on_event(StreamEvent::Reasoning(piece), lps);
+        }
+        if !self.tools_active {
+            return on_event(StreamEvent::Content(piece), lps);
+        }
+        self.buf.push_str(piece);
+        self.held_lps.extend_from_slice(lps);
+        const OPEN: &str = "<tool_call>";
+        const CLOSE: &str = "</tool_call>";
+        loop {
+            if !self.in_tool_block {
+                let rem = &self.buf[self.pos..];
+                if let Some(rel) = rem.find(OPEN) {
+                    let hit = self.pos + rel;
+                    let before = &self.buf[self.pos..hit];
+                    if !before.trim().is_empty() {
+                        let trimmed_before = before.trim_end_matches(['\r', '\n']);
+                        if !trimmed_before.is_empty() {
+                            self.emitted_content = true;
+                            let batch = std::mem::take(&mut self.held_lps);
+                            if !on_event(StreamEvent::Content(trimmed_before), &batch) {
+                                return false;
+                            }
+                        }
+                    }
+                    self.pos = hit + OPEN.len();
+                    self.in_tool_block = true;
+                    continue;
+                }
+                // まだ本文もツールも出ていない先頭の改行空白は、次トークンが `<tool_call>` か確定するまで最大 4 バイト保留
+                if !self.emitted_content && rem.trim().is_empty() && rem.len() <= 4 {
+                    return true;
+                }
+                if self.emitted_tool && rem.trim().is_empty() && rem.len() <= 4 {
+                    return true;
+                }
+                let hold = partial_suffix_match(rem, OPEN);
+                let safe_end = floor_char_boundary(&self.buf, self.buf.len().saturating_sub(hold));
+                if safe_end > self.pos {
+                    let chunk = &self.buf[self.pos..safe_end];
+                    if (!self.emitted_content || self.emitted_tool) && chunk.trim().is_empty() && chunk.len() <= 4 {
+                        return true;
+                    }
+                    self.pos = safe_end;
+                    self.emitted_content = true;
+                    let batch = std::mem::take(&mut self.held_lps);
+                    if !on_event(StreamEvent::Content(chunk), &batch) {
+                        return false;
+                    }
+                }
+                return true;
+            } else {
+                let rem = &self.buf[self.pos..];
+                let Some(rel) = rem.find(CLOSE) else {
+                    return true;
+                };
+                let end = self.pos + rel;
+                let inner = self.buf[self.pos..end].to_string();
+                self.pos = end + CLOSE.len();
+                self.in_tool_block = false;
+                let batch = std::mem::take(&mut self.held_lps);
+                if let Some(tc) = parse_qwen4_tool_call(&inner, self.tools) {
+                    self.emitted_tool = true;
+                    if !on_event(StreamEvent::ToolCall(tc), &batch) {
+                        return false;
+                    }
+                } else {
+                    let raw = format!("<tool_call>{inner}</tool_call>");
+                    self.emitted_content = true;
+                    if !on_event(StreamEvent::Content(&raw), &batch) {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+
+    fn finish(&mut self, mut on_event: impl FnMut(StreamEvent<'_>, &[TokenLogprob]) -> bool) {
+        if !self.tools_active || self.pos >= self.buf.len() {
+            return;
+        }
+        let rem = self.buf[self.pos..].to_string();
+        self.pos = self.buf.len();
+        let batch = std::mem::take(&mut self.held_lps);
+        if self.in_tool_block {
+            self.in_tool_block = false;
+            if let Some(tc) = parse_qwen4_tool_call(&rem, self.tools) {
+                self.emitted_tool = true;
+                let _ = on_event(StreamEvent::ToolCall(tc), &batch);
+            } else {
+                let raw = format!("<tool_call>{rem}");
+                let _ = on_event(StreamEvent::Content(&raw), &batch);
+            }
+        } else if !(self.emitted_tool && rem.trim().is_empty()) {
+            let _ = on_event(StreamEvent::Content(&rem), &batch);
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ResponseFormat {
@@ -655,14 +1140,16 @@ fn extract_text_content(val: Option<&Value>) -> Result<String, String> {
 
 /// OpenAI messages 配列を Qwen4 のチャットテンプレート (chat_template.jinja 準拠) に変換する。
 /// 戻り値は `(レンダリング済み全文, 先頭 system/developer ブロック終端のバイト位置)`。
-fn render_chat_messages_with_sys_end(messages: &[Value], effort: &str) -> Result<(String, usize), String> {
+fn render_chat_messages_with_sys_end(messages: &[Value], effort: &str, tools: &[NormalizedTool], tool_choice: &ToolChoice) -> Result<(String, usize), String> {
     if messages.is_empty() {
         return Err("messages は 1 件以上必要です".into());
     }
-    let mut s = format!("<|im_start|>system\nReasoning effort is set to {effort}.<|im_end|>\n");
+    let tools_block = render_qwen4_tools_block(tools, tool_choice);
+    let mut s = format!("<|im_start|>system\nReasoning effort is set to {effort}.{tools_block}<|im_end|>\n");
     let mut sys_end = s.len();
     let mut in_leading_sys = true;
-    for msg in messages {
+    let ordered = reorder_tool_messages(messages);
+    for msg in ordered {
         let role = msg.get("role").and_then(Value::as_str).ok_or_else(|| "各 message に role が必要です".to_string())?;
         let content = extract_text_content(msg.get("content"))?;
         match role {
@@ -687,7 +1174,8 @@ fn render_chat_messages_with_sys_end(messages: &[Value], effort: &str) -> Result
                     reasoning = rest[..end].to_string();
                     body = rest[end + "</think>".len()..].to_string();
                 }
-                s.push_str(&format!("<|im_start|>assistant\n<think>{reasoning}</think>{body}<|im_end|>\n"));
+                let rendered_calls = render_assistant_tool_calls(msg.get("tool_calls"))?;
+                s.push_str(&format!("<|im_start|>assistant\n<think>{reasoning}</think>{body}{rendered_calls}<|im_end|>\n"));
             }
             "tool" => {
                 in_leading_sys = false;
@@ -703,7 +1191,7 @@ fn render_chat_messages_with_sys_end(messages: &[Value], effort: &str) -> Result
 
 #[cfg(test)]
 fn render_chat_messages(messages: &[Value], effort: &str) -> Result<String, String> {
-    render_chat_messages_with_sys_end(messages, effort).map(|(s, _)| s)
+    render_chat_messages_with_sys_end(messages, effort, &[], &ToolChoice::None).map(|(s, _)| s)
 }
 
 #[derive(Clone, Copy)]
@@ -718,6 +1206,7 @@ struct InferenceRequest {
     prompt_text: String,
     sys_prefix_bytes: usize,
     effort: String,
+    n: usize,
     max_tokens: usize,
     sample: SampleConfig,
     presence_penalty: f32,
@@ -725,6 +1214,8 @@ struct InferenceRequest {
     logit_bias: Vec<(u32, f32)>,
     response_format: ResponseFormat,
     top_logprobs: Option<usize>,
+    tools: Vec<NormalizedTool>,
+    tool_choice: ToolChoice,
     stream: bool,
     include_usage: bool,
     stop_seqs: Vec<String>,
@@ -742,6 +1233,7 @@ fn parse_chat_request(body: &[u8], default_effort: &str, default_max: usize, max
     let model_id = v.get("model").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or(DEFAULT_MODEL_ID).to_string();
     let messages = v.get("messages").and_then(Value::as_array).ok_or_else(|| "messages 配列が必要です".to_string())?;
     let effort = extract_effort(&v, default_effort)?;
+    let n = extract_n(&v)?;
     let max_tokens = extract_max_tokens(&v, default_max, max_ctx)?;
     let sample = extract_sampling(&v, default_sample)?;
     let presence_penalty = extract_penalty(&v, "presence_penalty")?;
@@ -749,16 +1241,19 @@ fn parse_chat_request(body: &[u8], default_effort: &str, default_max: usize, max
     let logit_bias = extract_logit_bias(&v)?;
     let response_format = extract_response_format(&v)?;
     let top_logprobs = extract_chat_logprobs(&v)?;
+    let tools = extract_tools(&v)?;
+    let tool_choice = extract_tool_choice(&v, &tools)?;
     let stream = v.get("stream").and_then(Value::as_bool).unwrap_or(false);
     let include_usage = v.get("stream_options").and_then(|o| o.get("include_usage")).and_then(Value::as_bool).unwrap_or(false);
     let stop_seqs = extract_stop_seqs(&v)?;
-    let (prompt_text, sys_prefix_bytes) = render_chat_messages_with_sys_end(messages, &effort)?;
+    let (prompt_text, sys_prefix_bytes) = render_chat_messages_with_sys_end(messages, &effort, &tools, &tool_choice)?;
     Ok(InferenceRequest {
         kind: EndpointKind::Chat,
         model_id,
         prompt_text,
         sys_prefix_bytes,
         effort,
+        n,
         max_tokens,
         sample,
         presence_penalty,
@@ -766,6 +1261,8 @@ fn parse_chat_request(body: &[u8], default_effort: &str, default_max: usize, max
         logit_bias,
         response_format,
         top_logprobs,
+        tools,
+        tool_choice,
         stream,
         include_usage,
         stop_seqs,
@@ -783,6 +1280,7 @@ fn parse_completion_request(body: &[u8], default_max: usize, max_ctx: usize, def
     if prompt_text.is_empty() {
         return Err("prompt は空にできません".into());
     }
+    let n = extract_n(&v)?;
     let max_tokens = extract_max_tokens(&v, default_max, max_ctx)?;
     let sample = extract_sampling(&v, default_sample)?;
     let presence_penalty = extract_penalty(&v, "presence_penalty")?;
@@ -799,6 +1297,7 @@ fn parse_completion_request(body: &[u8], default_max: usize, max_ctx: usize, def
         prompt_text,
         sys_prefix_bytes: 0,
         effort: "off".into(),
+        n,
         max_tokens,
         sample,
         presence_penalty,
@@ -806,6 +1305,8 @@ fn parse_completion_request(body: &[u8], default_max: usize, max_ctx: usize, def
         logit_bias,
         response_format,
         top_logprobs,
+        tools: Vec::new(),
+        tool_choice: ToolChoice::None,
         stream,
         include_usage,
         stop_seqs,
@@ -1193,85 +1694,70 @@ impl ServerState {
             EndpointKind::Completion => format!("cmpl-{seq}"),
         };
         let in_think = matches!(req.kind, EndpointKind::Chat) && req.effort != "off";
+        let tools_active = matches!(req.kind, EndpointKind::Chat) && !req.tools.is_empty() && !matches!(req.tool_choice, ToolChoice::None);
         let want_logprobs = req.top_logprobs.is_some();
         let defer_sse = req.stream && req.response_format == ResponseFormat::JsonObject;
         let mut deferred_chunks: Vec<Value> = Vec::new();
 
-        if req.stream {
-            if !defer_sse && start_sse(&mut stream).is_err() {
-                return;
-            }
-            if matches!(req.kind, EndpointKind::Chat) {
-                let mut first_choice = json!({"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": Value::Null});
-                if want_logprobs {
-                    first_choice["logprobs"] = Value::Null;
+        if req.stream && !defer_sse && start_sse(&mut stream).is_err() {
+            return;
+        }
+
+        let extras = SamplingExtras {
+            presence_penalty: req.presence_penalty,
+            frequency_penalty: req.frequency_penalty,
+            logit_bias: &req.logit_bias,
+            top_logprobs: req.top_logprobs,
+        };
+        let overlap_single = req.stop_seqs.is_empty() && !extras.needs_exact_logits();
+        let base_seed = req.sample.seed.unwrap_or_else(|| Rng::new(None).next_u64());
+
+        // n > 1 のときは prompt_ids[..len-1] までを 1 回だけ先行 Prefill して状態スナップショットを取り、
+        // 各候補 (0..n) は末尾 1 トークンのみを再供給して独立派生シードで生成する (プロンプト再計算ゼロ!)
+        let split = prompt_ids.len().saturating_sub(1);
+        let mut multi_gpu_ckpt: Option<StateCheckpoint> = None;
+        let mut multi_cpu_state: Option<crate::model::State> = None;
+        let mut prefill_toks_total = 0usize;
+        let mut prefill_dur_total = Duration::ZERO;
+        if req.n > 1 && split > 0 {
+            if cache_hit < split {
+                let t_pf = std::time::Instant::now();
+                let prefix_slice = &prompt_ids[cache_hit..split];
+                match &mut self.eng {
+                    Engine::Gpu(g) => g.prefill_prefix(prefix_slice),
+                    Engine::Cpu(w, st) => {
+                        for &t in prefix_slice {
+                            let _ = w.forward(st, t);
+                        }
+                    }
                 }
-                let first_chunk = json!({
-                    "id": &req_id,
-                    "object": "chat.completion.chunk",
-                    "created": created,
-                    "model": &req.model_id,
-                    "choices": [first_choice]
-                });
-                if defer_sse {
-                    deferred_chunks.push(first_chunk);
-                } else if send_sse_json(&mut stream, &first_chunk).is_err() {
-                    return;
+                prefill_toks_total += prefix_slice.len();
+                prefill_dur_total += t_pf.elapsed();
+                self.cached_ids.extend_from_slice(prefix_slice);
+            }
+            match &self.eng {
+                Engine::Gpu(g) => {
+                    let reuse = self.ckpt_pool.pop().or_else(|| {
+                        if self.checkpoints.len() >= MAX_CHECKPOINTS {
+                            let evict_idx = if self.checkpoints.len() > 1 { 1 } else { 0 };
+                            Some(self.checkpoints.remove(evict_idx))
+                        } else {
+                            None
+                        }
+                    });
+                    multi_gpu_ckpt = Some(g.save_checkpoint(self.cached_ids.clone(), reuse));
+                }
+                Engine::Cpu(_, st) => {
+                    multi_cpu_state = Some(st.clone());
                 }
             }
         }
 
-        let streaming = req.stream;
-        let use_fast_sse = streaming && !defer_sse && !want_logprobs;
-        let mut sse_writer = use_fast_sse.then(|| SseDeltaWriter::new(req.kind, &req_id, created, &req.model_id));
-        let mut stream_text_offset = 0usize;
-        let mut emitter = TokenEmitter::new(&self.tok, in_think, &req.stop_seqs, |is_reasoning, piece, lps| {
-            if !streaming || (piece.is_empty() && (!want_logprobs || lps.is_empty())) {
-                return true;
-            }
-            if let Some(sw) = sse_writer.as_mut() {
-                return sw.write_delta(&mut stream, is_reasoning, piece).is_ok();
-            }
-            let chunk = match req.kind {
-                EndpointKind::Chat => {
-                    let delta = if is_reasoning { json!({"reasoning_content": piece}) } else { json!({"content": piece}) };
-                    let mut choice = json!({"index": 0, "delta": delta, "finish_reason": Value::Null});
-                    if want_logprobs {
-                        choice["logprobs"] = format_chat_stream_logprobs(is_reasoning, lps);
-                    }
-                    json!({
-                        "id": &req_id,
-                        "object": "chat.completion.chunk",
-                        "created": created,
-                        "model": &req.model_id,
-                        "choices": [choice]
-                    })
-                }
-                EndpointKind::Completion => {
-                    let mut choice = json!({"index": 0, "text": piece, "finish_reason": Value::Null});
-                    if want_logprobs {
-                        choice["logprobs"] = format_completion_logprobs(lps, &mut stream_text_offset);
-                    }
-                    json!({
-                        "id": &req_id,
-                        "object": "text_completion",
-                        "created": created,
-                        "model": &req.model_id,
-                        "choices": [choice]
-                    })
-                }
-            };
-            if defer_sse {
-                deferred_chunks.push(chunk);
-                true
-            } else {
-                send_sse_json(&mut stream, &chunk).is_ok()
-            }
-        });
-
-        // Prefill 直後 (生成トークン確定前) にプロンプト末尾チェックポイントを保存するためのスロットを事前確保
-        let want_prompt_ckpt =
-            matches!(self.eng, Engine::Gpu(_)) && prompt_ids.len() >= MIN_PROMPT_CKPT_TOKS && self.checkpoints.last().is_none_or(|c| c.pos < prompt_ids.len());
+        // n == 1 の通常パスでは Prefill 直後にプロンプト末尾チェックポイントを保存する
+        let want_prompt_ckpt = req.n == 1
+            && matches!(self.eng, Engine::Gpu(_))
+            && prompt_ids.len() >= MIN_PROMPT_CKPT_TOKS
+            && self.checkpoints.last().is_none_or(|c| c.pos < prompt_ids.len());
         let mut pending_reuse = if want_prompt_ckpt {
             self.ckpt_pool.pop().or_else(|| {
                 if self.checkpoints.len() >= MAX_CHECKPOINTS {
@@ -1286,76 +1772,257 @@ impl ServerState {
         };
         let mut saved_ckpt: Option<StateCheckpoint> = None;
 
-        let extras = SamplingExtras {
-            presence_penalty: req.presence_penalty,
-            frequency_penalty: req.frequency_penalty,
-            logit_bias: &req.logit_bias,
-            top_logprobs: req.top_logprobs,
-        };
-        let mut rng = Rng::new(req.sample.seed);
-        let overlap_single = req.stop_seqs.is_empty() && !extras.needs_exact_logits();
-        let res = self.eng.generate_with_hook(
-            feed_ids,
-            GenOpts { stops: &self.stops, max_new: req.max_tokens, sample: req.sample, extras, overlap_single },
-            &mut rng,
-            |g| {
-                if want_prompt_ckpt {
-                    saved_ckpt = Some(g.save_checkpoint(prompt_ids.clone(), pending_reuse.take()));
-                }
-            },
-            |tk, lp| emitter.push_with_lp(tk, lp),
-        );
-        self.cached_ids.extend_from_slice(&res.committed);
-        debug_assert_eq!(self.cached_ids.len(), self.eng.pos());
-        if let Some(c) = saved_ckpt {
-            debug_assert!(self.cached_ids.starts_with(&c.ids));
-            self.checkpoints.push(c);
-        } else if let Some(unused) = pending_reuse
-            && self.ckpt_pool.len() < MAX_CHECKPOINTS
-        {
-            self.ckpt_pool.push(unused);
-        }
+        let streaming = req.stream;
+        let use_fast_sse = streaming && req.n == 1 && !tools_active && !defer_sse && !want_logprobs;
+        let mut sse_writer = use_fast_sse.then(|| SseDeltaWriter::new(req.kind, &req_id, created, &req.model_id));
 
-        let EmitterOutput { reasoning, content, reasoning_lps, content_lps, stopped_by_seq, aborted } = emitter.finish_output();
-        let finish_reason = if stopped_by_seq || res.hit_stop_tok {
-            "stop"
-        } else if res.gen_toks >= req.max_tokens || res.hit_ctx_limit {
-            "length"
-        } else {
-            "stop"
-        };
+        let mut choices_out: Vec<Value> = Vec::with_capacity(if streaming { 0 } else { req.n });
+        let mut total_gen_toks = 0usize;
+        let mut total_gen_dur = Duration::ZERO;
+        let mut total_rounds = 0usize;
+        let mut last_finish_reason = "stop";
+        let mut any_aborted = false;
 
-        if req.response_format == ResponseFormat::JsonObject
-            && (!req.stream || !aborted)
-            && let Err(msg) = validate_json_object(&content)
-        {
-            send_error(&mut stream, 400, "Bad Request", "invalid_request_error", &msg);
-            return;
-        }
-
-        let prompt_tokens = prompt_ids.len();
-        let completion_tokens = res.gen_toks;
-        let usage = json!({
-            "prompt_tokens": prompt_tokens,
-            "completion_tokens": completion_tokens,
-            "total_tokens": prompt_tokens + completion_tokens
-        });
-
-        if req.stream {
-            if !aborted {
-                if defer_sse {
-                    if start_sse(&mut stream).is_err() {
-                        return;
+        for choice_idx in 0..req.n {
+            if choice_idx > 0 {
+                if split > 0 {
+                    match &mut self.eng {
+                        Engine::Gpu(g) => g.restore_checkpoint(multi_gpu_ckpt.as_ref().unwrap()),
+                        Engine::Cpu(_, st) => *st = multi_cpu_state.as_ref().unwrap().clone(),
                     }
-                    for chunk in &deferred_chunks {
-                        if send_sse_json(&mut stream, chunk).is_err() {
-                            return;
+                    self.cached_ids.truncate(split);
+                } else {
+                    self.eng.reset();
+                    self.cached_ids.clear();
+                }
+            }
+
+            if streaming && matches!(req.kind, EndpointKind::Chat) {
+                let mut first_choice = json!({"index": choice_idx, "delta": {"role": "assistant", "content": ""}, "finish_reason": Value::Null});
+                if want_logprobs {
+                    first_choice["logprobs"] = Value::Null;
+                }
+                let first_chunk = json!({
+                    "id": &req_id,
+                    "object": "chat.completion.chunk",
+                    "created": created,
+                    "model": &req.model_id,
+                    "choices": [first_choice]
+                });
+                if defer_sse {
+                    deferred_chunks.push(first_chunk);
+                } else if send_sse_json(&mut stream, &first_chunk).is_err() {
+                    any_aborted = true;
+                    break;
+                }
+            }
+
+            let mut final_content = String::new();
+            let mut tool_calls_json: Vec<Value> = Vec::new();
+            let mut stream_tool_idx = 0usize;
+            let mut stream_text_offset = 0usize;
+            let mut tool_parser = ToolStreamParser::new(tools_active, &req.tools);
+
+            let mut dispatch_event = |ev: StreamEvent<'_>, lps: &[TokenLogprob], stream_out: &mut TcpStream, sw_opt: &mut Option<SseDeltaWriter>| -> bool {
+                match ev {
+                    StreamEvent::Reasoning(piece) => {
+                        if !streaming || (piece.is_empty() && (!want_logprobs || lps.is_empty())) {
+                            return true;
+                        }
+                        if let Some(sw) = sw_opt.as_mut() {
+                            return sw.write_delta(stream_out, true, piece).is_ok();
+                        }
+                        let mut choice = json!({"index": choice_idx, "delta": {"reasoning_content": piece}, "finish_reason": Value::Null});
+                        if want_logprobs {
+                            choice["logprobs"] = format_chat_stream_logprobs(true, lps);
+                        }
+                        let chunk = json!({
+                            "id": &req_id,
+                            "object": "chat.completion.chunk",
+                            "created": created,
+                            "model": &req.model_id,
+                            "choices": [choice]
+                        });
+                        if defer_sse {
+                            deferred_chunks.push(chunk);
+                            true
+                        } else {
+                            send_sse_json(stream_out, &chunk).is_ok()
+                        }
+                    }
+                    StreamEvent::Content(piece) => {
+                        if tools_active {
+                            final_content.push_str(piece);
+                        }
+                        if !streaming || (piece.is_empty() && (!want_logprobs || lps.is_empty())) {
+                            return true;
+                        }
+                        if let Some(sw) = sw_opt.as_mut() {
+                            return sw.write_delta(stream_out, false, piece).is_ok();
+                        }
+                        let chunk = match req.kind {
+                            EndpointKind::Chat => {
+                                let mut choice = json!({"index": choice_idx, "delta": {"content": piece}, "finish_reason": Value::Null});
+                                if want_logprobs {
+                                    choice["logprobs"] = format_chat_stream_logprobs(false, lps);
+                                }
+                                json!({
+                                    "id": &req_id,
+                                    "object": "chat.completion.chunk",
+                                    "created": created,
+                                    "model": &req.model_id,
+                                    "choices": [choice]
+                                })
+                            }
+                            EndpointKind::Completion => {
+                                let mut choice = json!({"index": choice_idx, "text": piece, "finish_reason": Value::Null});
+                                if want_logprobs {
+                                    choice["logprobs"] = format_completion_logprobs(lps, &mut stream_text_offset);
+                                }
+                                json!({
+                                    "id": &req_id,
+                                    "object": "text_completion",
+                                    "created": created,
+                                    "model": &req.model_id,
+                                    "choices": [choice]
+                                })
+                            }
+                        };
+                        if defer_sse {
+                            deferred_chunks.push(chunk);
+                            true
+                        } else {
+                            send_sse_json(stream_out, &chunk).is_ok()
+                        }
+                    }
+                    StreamEvent::ToolCall(tc) => {
+                        let call_id = if req.n == 1 { format!("call_{seq}_{stream_tool_idx}") } else { format!("call_{seq}_{choice_idx}_{stream_tool_idx}") };
+                        let call_idx = stream_tool_idx;
+                        stream_tool_idx += 1;
+                        tool_calls_json.push(json!({
+                            "id": &call_id,
+                            "type": "function",
+                            "function": {
+                                "name": &tc.name,
+                                "arguments": &tc.arguments_json,
+                            }
+                        }));
+                        if !streaming {
+                            return true;
+                        }
+                        let mut choice = json!({
+                            "index": choice_idx,
+                            "delta": {
+                                "tool_calls": [{
+                                    "index": call_idx,
+                                    "id": call_id,
+                                    "type": "function",
+                                    "function": {
+                                        "name": tc.name,
+                                        "arguments": tc.arguments_json,
+                                    }
+                                }]
+                            },
+                            "finish_reason": Value::Null
+                        });
+                        if want_logprobs {
+                            choice["logprobs"] = format_chat_stream_logprobs(false, lps);
+                        }
+                        let chunk = json!({
+                            "id": &req_id,
+                            "object": "chat.completion.chunk",
+                            "created": created,
+                            "model": &req.model_id,
+                            "choices": [choice]
+                        });
+                        if defer_sse {
+                            deferred_chunks.push(chunk);
+                            true
+                        } else {
+                            send_sse_json(stream_out, &chunk).is_ok()
                         }
                     }
                 }
+            };
+
+            let choice_feed = if req.n == 1 { &prompt_ids[cache_hit..] } else { &prompt_ids[split..] };
+            let cand_seed = derive_seed(base_seed, choice_idx);
+            let mut choice_sample = req.sample;
+            choice_sample.seed = Some(cand_seed);
+            let mut rng = Rng::new(Some(cand_seed));
+
+            let (res, out) = {
+                let mut emitter = TokenEmitter::new(&self.tok, in_think, &req.stop_seqs, |is_reasoning, piece, lps| {
+                    tool_parser.push(is_reasoning, piece, lps, |ev, ev_lps| dispatch_event(ev, ev_lps, &mut stream, &mut sse_writer))
+                });
+                let res = self.eng.generate_with_hook(
+                    choice_feed,
+                    GenOpts { stops: &self.stops, max_new: req.max_tokens, sample: choice_sample, extras, overlap_single },
+                    &mut rng,
+                    |g| {
+                        if want_prompt_ckpt {
+                            saved_ckpt = Some(g.save_checkpoint(prompt_ids.clone(), pending_reuse.take()));
+                        }
+                    },
+                    |tk, lp| emitter.push_with_lp(tk, lp),
+                );
+                let out = emitter.finish_output();
+                (res, out)
+            };
+            if !out.aborted {
+                tool_parser.finish(|ev, ev_lps| dispatch_event(ev, ev_lps, &mut stream, &mut sse_writer));
+            }
+
+            self.cached_ids.extend_from_slice(&res.committed);
+            debug_assert_eq!(self.cached_ids.len(), self.eng.pos());
+
+            prefill_toks_total += res.prefill_toks;
+            prefill_dur_total += res.prefill_dur;
+            total_gen_toks += res.gen_toks;
+            total_gen_dur += res.gen_dur;
+            total_rounds += res.turn_rounds;
+
+            let EmitterOutput { reasoning, content, reasoning_lps, content_lps, stopped_by_seq, aborted } = out;
+            let final_content = if tools_active { final_content } else { content };
+            let base_finish = if stopped_by_seq || res.hit_stop_tok {
+                "stop"
+            } else if res.gen_toks >= req.max_tokens || res.hit_ctx_limit {
+                "length"
+            } else {
+                "stop"
+            };
+            let finish_reason = if !tool_calls_json.is_empty() && base_finish == "stop" { "tool_calls" } else { base_finish };
+            last_finish_reason = finish_reason;
+
+            if req.response_format == ResponseFormat::JsonObject
+                && (!req.stream || !aborted)
+                && (tool_calls_json.is_empty() || !final_content.trim().is_empty())
+                && let Err(msg) = validate_json_object(&final_content)
+            {
+                if let Some(c) = multi_gpu_ckpt
+                    && self.ckpt_pool.len() < MAX_CHECKPOINTS
+                {
+                    self.ckpt_pool.push(c);
+                }
+                if let Some(c) = saved_ckpt {
+                    self.checkpoints.push(c);
+                } else if let Some(unused) = pending_reuse
+                    && self.ckpt_pool.len() < MAX_CHECKPOINTS
+                {
+                    self.ckpt_pool.push(unused);
+                }
+                send_error(&mut stream, 400, "Bad Request", "invalid_request_error", &msg);
+                return;
+            }
+
+            if streaming {
+                if aborted {
+                    any_aborted = true;
+                    break;
+                }
                 let end_chunk = match req.kind {
                     EndpointKind::Chat => {
-                        let mut choice = json!({"index": 0, "delta": {}, "finish_reason": finish_reason});
+                        let mut choice = json!({"index": choice_idx, "delta": {}, "finish_reason": finish_reason});
                         if want_logprobs {
                             choice["logprobs"] = Value::Null;
                         }
@@ -1368,7 +2035,7 @@ impl ServerState {
                         })
                     }
                     EndpointKind::Completion => {
-                        let mut choice = json!({"index": 0, "text": "", "finish_reason": finish_reason});
+                        let mut choice = json!({"index": choice_idx, "text": "", "finish_reason": finish_reason});
                         if want_logprobs {
                             choice["logprobs"] = Value::Null;
                         }
@@ -1381,7 +2048,81 @@ impl ServerState {
                         })
                     }
                 };
-                if send_sse_json(&mut stream, &end_chunk).is_ok() {
+                if defer_sse {
+                    deferred_chunks.push(end_chunk);
+                } else if send_sse_json(&mut stream, &end_chunk).is_err() {
+                    any_aborted = true;
+                    break;
+                }
+            } else {
+                match req.kind {
+                    EndpointKind::Chat => {
+                        let content_val = if final_content.is_empty() && !tool_calls_json.is_empty() { Value::Null } else { Value::String(final_content) };
+                        let mut msg = json!({"role": "assistant", "content": content_val});
+                        if !reasoning.is_empty() {
+                            msg["reasoning_content"] = Value::String(reasoning);
+                        }
+                        if !tool_calls_json.is_empty() {
+                            msg["tool_calls"] = Value::Array(tool_calls_json);
+                        }
+                        let mut choice = json!({"index": choice_idx, "message": msg, "finish_reason": finish_reason});
+                        if want_logprobs {
+                            choice["logprobs"] = format_chat_choice_logprobs(&content_lps, &reasoning_lps);
+                        }
+                        choices_out.push(choice);
+                    }
+                    EndpointKind::Completion => {
+                        let mut choice = json!({"index": choice_idx, "text": final_content, "finish_reason": finish_reason});
+                        if want_logprobs {
+                            choice["logprobs"] = format_completion_logprobs(&content_lps, &mut 0);
+                        }
+                        choices_out.push(choice);
+                    }
+                }
+            }
+        }
+
+        if let Some(c) = saved_ckpt {
+            debug_assert!(self.cached_ids.starts_with(&c.ids));
+            self.checkpoints.push(c);
+        } else if let Some(unused) = pending_reuse
+            && self.ckpt_pool.len() < MAX_CHECKPOINTS
+        {
+            self.ckpt_pool.push(unused);
+        }
+        if let Some(c) = multi_gpu_ckpt {
+            if split >= MIN_PROMPT_CKPT_TOKS && self.checkpoints.len() < MAX_CHECKPOINTS && self.checkpoints.last().is_none_or(|last| last.pos < split) {
+                debug_assert!(self.cached_ids.starts_with(&c.ids));
+                self.checkpoints.push(c);
+            } else if self.ckpt_pool.len() < MAX_CHECKPOINTS {
+                self.ckpt_pool.push(c);
+            }
+        }
+
+        let prompt_tokens = prompt_ids.len();
+        let completion_tokens = total_gen_toks;
+        let usage = json!({
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "total_tokens": prompt_tokens + completion_tokens
+        });
+
+        if streaming {
+            if !any_aborted {
+                let mut flush_ok = true;
+                if defer_sse {
+                    if start_sse(&mut stream).is_err() {
+                        flush_ok = false;
+                    } else {
+                        for chunk in &deferred_chunks {
+                            if send_sse_json(&mut stream, chunk).is_err() {
+                                flush_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if flush_ok {
                     if req.include_usage {
                         let obj = match req.kind {
                             EndpointKind::Chat => "chat.completion.chunk",
@@ -1403,57 +2144,36 @@ impl ServerState {
                 }
             }
         } else {
-            let resp = match req.kind {
-                EndpointKind::Chat => {
-                    let mut msg = json!({"role": "assistant", "content": content});
-                    if !reasoning.is_empty() {
-                        msg["reasoning_content"] = Value::String(reasoning);
-                    }
-                    let mut choice = json!({"index": 0, "message": msg, "finish_reason": finish_reason});
-                    if want_logprobs {
-                        choice["logprobs"] = format_chat_choice_logprobs(&content_lps, &reasoning_lps);
-                    }
-                    json!({
-                        "id": &req_id,
-                        "object": "chat.completion",
-                        "created": created,
-                        "model": &req.model_id,
-                        "choices": [choice],
-                        "usage": usage
-                    })
-                }
-                EndpointKind::Completion => {
-                    let mut choice = json!({"index": 0, "text": content, "finish_reason": finish_reason});
-                    if want_logprobs {
-                        choice["logprobs"] = format_completion_logprobs(&content_lps, &mut 0);
-                    }
-                    json!({
-                        "id": &req_id,
-                        "object": "text_completion",
-                        "created": created,
-                        "model": &req.model_id,
-                        "choices": [choice],
-                        "usage": usage
-                    })
-                }
+            let obj = match req.kind {
+                EndpointKind::Chat => "chat.completion",
+                EndpointKind::Completion => "text_completion",
             };
+            let resp = json!({
+                "id": &req_id,
+                "object": obj,
+                "created": created,
+                "model": &req.model_id,
+                "choices": choices_out,
+                "usage": usage
+            });
             send_json(&mut stream, 200, "OK", &resp);
         }
 
-        let pf_tps = res.prefill_toks as f64 / res.prefill_dur.as_secs_f64().max(1e-9);
-        let gen_tps = res.gen_toks as f64 / res.gen_dur.as_secs_f64().max(1e-9);
-        let dfly = if res.turn_rounds > 0 { format!(", τ={:.2}", res.gen_toks as f64 / res.turn_rounds as f64) } else { String::new() };
+        let pf_tps = prefill_toks_total as f64 / prefill_dur_total.as_secs_f64().max(1e-9);
+        let gen_tps = total_gen_toks as f64 / total_gen_dur.as_secs_f64().max(1e-9);
+        let dfly = if total_rounds > 0 { format!(", τ={:.2}", total_gen_toks as f64 / total_rounds as f64) } else { String::new() };
         let path = match req.kind {
             EndpointKind::Chat => "/v1/chat/completions",
             EndpointKind::Completion => "/v1/completions",
         };
         let cache_str = if cache_hit > 0 { format!("{cache_kind}({cache_hit})") } else { cache_kind.into() };
         eprintln!(
-            "POST {path} stream={} sample={} cache={cache_str} prefill={} tok ({pf_tps:.0} tok/s) gen={} tok ({gen_tps:.1} tok/s{dfly}) finish={finish_reason} ctx={}/{max_ctx}",
+            "POST {path} stream={} n={} sample={} cache={cache_str} prefill={} tok ({pf_tps:.0} tok/s) gen={} tok ({gen_tps:.1} tok/s{dfly}) finish={last_finish_reason} ctx={}/{max_ctx}",
             req.stream,
+            req.n,
             req.sample.summary(),
-            res.prefill_toks,
-            res.gen_toks,
+            prefill_toks_total,
+            total_gen_toks,
             self.eng.pos(),
         );
     }
@@ -1923,5 +2643,171 @@ mod tests {
         // 5. Completely unrelated prompt -> FullReset
         let unrelated = [9u32, 8, 7, 6];
         assert_eq!(select_prefix_action(&unrelated, &turn1_full, &ckpts), PrefixAction::FullReset);
+    }
+
+    #[test]
+    fn extract_n_and_derive_seed_behavior() {
+        assert_eq!(extract_n(&json!({})).unwrap(), 1);
+        assert_eq!(extract_n(&json!({"n": 1})).unwrap(), 1);
+        assert_eq!(extract_n(&json!({"n": 4})).unwrap(), 4);
+        assert_eq!(extract_n(&json!({"n": 128})).unwrap(), 128);
+        assert!(extract_n(&json!({"n": 0})).is_err());
+        assert!(extract_n(&json!({"n": 129})).is_err());
+        assert!(extract_n(&json!({"n": "2"})).is_err());
+
+        assert_eq!(derive_seed(42, 0), 42);
+        let s1 = derive_seed(42, 1);
+        let s2 = derive_seed(42, 2);
+        assert_ne!(s1, 42);
+        assert_ne!(s1, s2);
+        assert_eq!(s1, derive_seed(42, 1));
+    }
+
+    #[test]
+    fn qwen4_tools_template_reordering_and_tool_choice_validation() {
+        let req_body = json!({
+            "tools": [
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "get_weather",
+                        "description": "Get weather",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {
+                                "city": {"type": "string"},
+                                "days": {"type": "integer"}
+                            },
+                            "required": ["city"]
+                        }
+                    }
+                },
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "write_code",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {
+                                "code": {"type": "string"}
+                            }
+                        }
+                    }
+                }
+            ]
+        });
+        let tools = extract_tools(&req_body).unwrap();
+        assert_eq!(tools.len(), 2);
+        assert_eq!(extract_tool_choice(&json!({}), &tools).unwrap(), ToolChoice::Auto);
+        assert_eq!(extract_tool_choice(&json!({"tool_choice": "none"}), &tools).unwrap(), ToolChoice::None);
+        assert_eq!(extract_tool_choice(&json!({"tool_choice": "required"}), &tools).unwrap(), ToolChoice::Required);
+        assert_eq!(
+            extract_tool_choice(&json!({"tool_choice": {"type": "function", "function": {"name": "get_weather"}}}), &tools).unwrap(),
+            ToolChoice::Named("get_weather".into())
+        );
+        // Unknown function or missing tools -> error
+        assert!(extract_tool_choice(&json!({"tool_choice": {"type": "function", "function": {"name": "unknown"}}}), &tools).is_err());
+        assert!(extract_tool_choice(&json!({"tool_choice": "required"}), &[]).is_err());
+
+        // Assistant tool_calls + out-of-order tool results must reorder by tool_call_id matching chat_template.jinja!
+        let messages = vec![
+            json!({"role": "user", "content": "東京と大阪の天気は？"}),
+            json!({
+                "role": "assistant",
+                "reasoning_content": "2都市を調べる",
+                "content": null,
+                "tool_calls": [
+                    {"id": "c_tokyo", "type": "function", "function": {"name": "get_weather", "arguments": "{\"city\":\"Tokyo\",\"days\":1}"}},
+                    {"id": "c_osaka", "type": "function", "function": {"name": "get_weather", "arguments": {"city": "Osaka", "days": 2}}}
+                ]
+            }),
+            // Intentionally reversed order: c_osaka first, c_tokyo second
+            json!({"role": "tool", "tool_call_id": "c_osaka", "content": "{\"temp\":18}"}),
+            json!({"role": "tool", "tool_call_id": "c_tokyo", "content": "{\"temp\":16}"}),
+        ];
+        let (rendered, sys_end) = render_chat_messages_with_sys_end(&messages, "low", &tools, &ToolChoice::Auto).unwrap();
+        assert!(rendered[..sys_end].contains("# Tools\n\nYou may call one or more functions"));
+        assert!(rendered[..sys_end].contains("<tools>\n"));
+        assert!(rendered.contains(
+            "<tool_call>\n<function=get_weather>\n<parameter=city>\nTokyo\n</parameter>\n<parameter=days>\n1\n</parameter>\n</function>\n</tool_call>"
+        ));
+        let idx_tokyo_res = rendered.find("{\"temp\":16}").unwrap();
+        let idx_osaka_res = rendered.find("{\"temp\":18}").unwrap();
+        assert!(idx_tokyo_res < idx_osaka_res, "tool results must be reordered to match assistant.tool_calls order");
+    }
+
+    #[test]
+    fn qwen4_tool_stream_parser_handles_schema_types_nested_tags_and_parallel_calls() {
+        let tools = extract_tools(&json!({
+            "tools": [{
+                "type": "function",
+                "function": {
+                    "name": "edit_code",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "id": {"type": "string"},
+                            "line": {"type": "integer"},
+                            "apply": {"type": "boolean"},
+                            "tags": {"type": "array"},
+                            "snippet": {"type": "string"}
+                        }
+                    }
+                }
+            }]
+        }))
+        .unwrap();
+
+        let mut parser = ToolStreamParser::new(true, &tools);
+        let mut reasoning = String::new();
+        let mut content = String::new();
+        let mut calls: Vec<ParsedToolCall> = Vec::new();
+
+        // Streamed chunks: reasoning -> leading newline -> 2 parallel tool calls (including literal `</parameter>` inside snippet!)
+        let chunks = [
+            (true, "編集プランを考える"),
+            (false, "\n"),
+            (false, "<tool_"),
+            (false, "call>\n<function=edit_code>\n<parameter=id>\n0042\n</parameter>\n"),
+            (false, "<parameter=line>\n15\n</parameter>\n<parameter=apply>\ntrue\n</parameter>\n"),
+            (false, "<parameter=tags>\n[\"rust\", \"cuda\"]\n</parameter>\n"),
+            (false, "<parameter=snippet>\n    let x = \"</parameter> inside code\";\n</parameter>\n</function>\n</tool_call>"),
+            (false, "\n<tool_call>{\"name\":\"edit_code\",\"arguments\":{\"id\":\"99\",\"line\":3}}</tool_call>\n"),
+        ];
+        for (is_r, piece) in chunks {
+            assert!(parser.push(is_r, piece, &[], |ev, _| {
+                match ev {
+                    StreamEvent::Reasoning(s) => reasoning.push_str(s),
+                    StreamEvent::Content(s) => content.push_str(s),
+                    StreamEvent::ToolCall(tc) => calls.push(tc),
+                }
+                true
+            }));
+        }
+        parser.finish(|ev, _| {
+            match ev {
+                StreamEvent::Reasoning(s) => reasoning.push_str(s),
+                StreamEvent::Content(s) => content.push_str(s),
+                StreamEvent::ToolCall(tc) => calls.push(tc),
+            }
+            true
+        });
+
+        assert_eq!(reasoning, "編集プランを考える");
+        assert_eq!(content, "", "pure tool-call turn must not leak surrounding whitespace into content");
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].name, "edit_code");
+        let a0: Value = serde_json::from_str(&calls[0].arguments_json).unwrap();
+        // `"id"` is schema-typed as string, so `"0042"` MUST remain a JSON string, while line/apply/tags are typed JSON!
+        assert_eq!(a0["id"], json!("0042"));
+        assert_eq!(a0["line"], json!(15));
+        assert_eq!(a0["apply"], json!(true));
+        assert_eq!(a0["tags"], json!(["rust", "cuda"]));
+        assert_eq!(a0["snippet"], json!("    let x = \"</parameter> inside code\";"));
+
+        assert_eq!(calls[1].name, "edit_code");
+        let a1: Value = serde_json::from_str(&calls[1].arguments_json).unwrap();
+        assert_eq!(a1["id"], json!("99"));
+        assert_eq!(a1["line"], json!(3));
     }
 }
