@@ -8,10 +8,17 @@ on:
 jobs:
   test:
     runs-on: ubuntu-latest
+    # GitHub Actions の ubuntu-latest は Zen 3 (AVX2) と Zen 4 (AVX-512) が混在するため、
+    # rust-cache 共有時に Zen 4 ビルド成果物が Zen 3 ランナーで SIGILL を起こさないよう x86-64-v3 (AVX2/F16C/BMI2) に固定する
+    env:
+      RUSTFLAGS: "-C target-cpu=x86-64-v3"
+      RUSTDOCFLAGS: "-C target-cpu=x86-64-v3"
     steps:
       - uses: actions/checkout@v5
       - uses: cachix/install-nix-action@v31
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "x86-64-v3"
       - name: Format
         run: nix develop -c cargo fmt --check
       - name: Clippy
