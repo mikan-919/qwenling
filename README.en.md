@@ -11,7 +11,7 @@ High-throughput Rust + CUDA inference engine for **Qwen4-35B-A3B** (Strata `.str
 - **Custom Blackwell (`sm_120`) CUDA Kernels**: NVRTC compilation with persistent SASS CUBIN / PTX disk caching, Tensor Core MMA, register-resident GDN state updates, Chunked WY Prefill (`PF=1024`), Coarse-to-Fine `lm_head`, and Programmatic Dependent Launch (PDL) + CUDA Graph replay.
 - **Probabilistic Sampling & Exact Speculative Rejection Sampling**: Defaults to `temperature=1.0, top_k=20, top_p=0.95` matching Qwen4's `generation_config.json` (plus `min_p`, `seed`, and `--temp 0` / `--greedy`). With DFly2 enabled, draft sampling runs inside CUDA Graphs and verifies via mathematically unbiased Speculative Rejection Sampling (Leviathan / Chen 2023).
 - **DFly2 Speculative Decoding**: Shares full-attention KV caches and QSA selected blocks (layers 27/31/35/39) directly with the 7-token draft model, verifying 8 rows in one target pass and overlapping asynchronous `commit+draft` execution.
-- **Zero-Dependency OpenAI-Compatible HTTP Server (`--serve`)**: Serves `/v1/chat/completions`, `/v1/completions`, `/v1/models`, and `/health` using only `std::net` + `serde_json` — supporting SSE streaming, `reasoning_content` separation, Function Calling (`tools` / `tool_choice`), multi-candidate generation (`n`), `presence_penalty` / `frequency_penalty` / `logit_bias`, `response_format` (`text` / `json_object` with deferred SSE validation), `logprobs` / `top_logprobs`, `stop` sequences, and automatic 63.1 MiB host-RAM KV/GDN prefix checkpoint reuse.
+- **Zero-Dependency OpenAI-Compatible HTTP Server & Built-In Web Chat UI (`--serve`)**: Serves a single-file browser Chat UI at `GET /` (`src/chat.html` embedded in the binary) alongside `/v1/chat/completions`, `/v1/completions`, `/v1/models`, and `/health` using only `std::net` + `serde_json` — supporting SSE streaming, `reasoning_content` separation, Function Calling (`tools` / `tool_choice`), Structured Outputs `response_format` (`text` / `json_object` / `json_schema` with deferred SSE validation), multi-candidate generation (`n`), `presence_penalty` / `frequency_penalty` / `logit_bias`, `logprobs` / `top_logprobs`, `stop` sequences, and automatic 63.1 MiB host-RAM KV/GDN prefix checkpoint reuse.
 
 ## Requirements & Model Files
 
@@ -86,12 +86,15 @@ QWENLING_DFLY=models/dfly2/model.safetensors \
 
 #### Endpoints
 
+Open `http://127.0.0.1:8080/` in a browser to use the built-in Web Chat UI (`src/chat.html` embedded in the binary, with collapsible reasoning, Markdown rendering, sampling controls, and `localStorage` chat history).
+
 | Method & Path | Description |
 | :--- | :--- |
+| `GET /` | Built-in single-file Web Chat UI (SSE streaming, collapsible reasoning, sampling settings, browser history) |
 | `GET /health` | Readiness, active engine, `max_ctx`, and default sampling config (responds immediately even during inference) |
 | `GET /v1/models` | OpenAI-compatible model list (`qwen4-35b-a3b`) |
-| `POST /v1/chat/completions` | Chat completions (`stream: true` SSE, `tools` / `tool_choice`, `n`, `temperature`/`top_k`/`top_p`/`min_p`/`seed`, `presence_penalty`/`frequency_penalty`/`logit_bias`, `response_format` (`text` / `json_object`), `logprobs`/`top_logprobs`, `reasoning_effort`/`enable_thinking`/`reasoning_content`, `max_tokens`/`max_completion_tokens`, `stop`, `stream_options.include_usage`) |
-| `POST /v1/completions` | Raw text completions (`stream`, `n`, `stop`, `presence_penalty`, `frequency_penalty`, `logit_bias`, `response_format`, `logprobs`, sampling parameters) |
+| `POST /v1/chat/completions` | Chat completions (`stream: true` SSE, `tools` / `tool_choice`, `response_format` (`text` / `json_object` / `json_schema`), `n`, `temperature`/`top_k`/`top_p`/`min_p`/`seed`, `presence_penalty`/`frequency_penalty`/`logit_bias`, `logprobs`/`top_logprobs`, `reasoning_effort`/`enable_thinking`/`reasoning_content`, `max_tokens`/`max_completion_tokens`, `stop`, `stream_options.include_usage`) |
+| `POST /v1/completions` | Raw text completions (`stream`, `n`, `stop`, `presence_penalty`, `frequency_penalty`, `logit_bias`, `response_format` (`text` / `json_object` / `json_schema`), `logprobs`, sampling parameters) |
 
 ```bash
 # Non-streaming chat completion
@@ -155,7 +158,7 @@ QWENLING_CPU=1 nix develop -c ./target/release/qwenling models/compact "1+1?" of
 
 - Context length defaults to `65,536` tokens and scales up to `1,048,576`. On a 16 GB RTX 5060 Ti, VRAM-resident KV supports up to ~128K in `bf16` and ~256K in `q8`; longer contexts automatically spill to pinned host memory (`q8-host`).
 - Standard sampling (`1 <= top_k <= 64`, default `top_k=20`) uses 576-candidate Coarse-to-Fine + exact S8_K rescoring, and automatically switches to full 248,320-vocab exact S8_K logits when `top_k=0`, `top_k > 64`, `presence_penalty` / `frequency_penalty` / `logit_bias` / `logprobs`, or `QWENLING_LM=exact` is active.
-- Server `response_format` supports `{"type": "text"}` and `{"type": "json_object"}` (`json_schema` is explicitly rejected with HTTP `400 Bad Request`).
+- Server `response_format` supports `{"type": "text"}`, `{"type": "json_object"}`, and `{"type": "json_schema", "json_schema": ...}` (injects prefix-cached JSON Schema instructions on `/v1/chat/completions`, validates generated JSON recursively against Draft-07 / Draft 2020-12 keywords with deferred SSE streaming validation, and returns HTTP `400 Bad Request` on mismatch).
 
 ## License
 

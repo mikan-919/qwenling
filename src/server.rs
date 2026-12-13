@@ -1,10 +1,11 @@
 //! OpenAI 互換 HTTP API サーバーモード (外部クレート追加なし・std::net + serde_json のみ)。
 //!
 //! 対応エンドポイント:
+//!   GET  /                     ブラウザ用 Web チャット UI (単一ファイル内蔵)
 //!   GET  /health               稼働確認・エンジン情報
 //!   GET  /v1/models            モデル一覧
-//!   POST /v1/chat/completions  OpenAI 互換チャット補完 (SSE / reasoning_content / stop / penalties / logit_bias / response_format / logprobs 対応)
-//!   POST /v1/completions       テキスト補完 (SSE / stop / penalties / logit_bias / response_format / logprobs 対応)
+//!   POST /v1/chat/completions  OpenAI 互換チャット補完 (SSE / reasoning_content / tools / n / stop / penalties / logit_bias / response_format / logprobs 対応)
+//!   POST /v1/completions       テキスト補完 (SSE / n / stop / penalties / logit_bias / response_format / logprobs 対応)
 //!
 //! 連続ターンでプロンプト先頭が直前の KV/GDN 状態と一致する場合は自動的に増分 Prefill のみ実行し、
 //! 再計算を省く (不一致時のみ Gpu::reset() で即時リセット)。
@@ -21,6 +22,7 @@ use std::sync::{Arc, LazyLock, mpsc};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const DEFAULT_MODEL_ID: &str = "qwen4-35b-a3b";
+const CHAT_HTML: &str = include_str!("chat.html");
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
@@ -155,6 +157,23 @@ fn send_cors_preflight(stream: &mut TcpStream) {
         "Connection: close\r\n\r\n"
     );
     let _ = stream.write_all(resp.as_bytes());
+    let _ = stream.flush();
+}
+
+fn send_html(stream: &mut TcpStream, html: &str) {
+    let payload = html.as_bytes();
+    let header = format!(
+        "HTTP/1.1 200 OK\r\n\
+         Content-Type: text/html; charset=utf-8\r\n\
+         Content-Length: {}\r\n\
+         Access-Control-Allow-Origin: *\r\n\
+         Access-Control-Allow-Headers: Content-Type, Authorization\r\n\
+         Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n\
+         Connection: close\r\n\r\n",
+        payload.len()
+    );
+    let _ = stream.write_all(header.as_bytes());
+    let _ = stream.write_all(payload);
     let _ = stream.flush();
 }
 
@@ -858,10 +877,159 @@ impl<'a> ToolStreamParser<'a> {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
+struct JsonSchemaSpec {
+    name: String,
+    description: Option<String>,
+    strict: bool,
+    schema: Value,
+    compact_schema: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 enum ResponseFormat {
     Text,
     JsonObject,
+    JsonSchema(Arc<JsonSchemaSpec>),
+}
+
+impl ResponseFormat {
+    fn requires_validation(&self) -> bool {
+        matches!(self, Self::JsonObject | Self::JsonSchema(_))
+    }
+
+    fn validate_output(&self, text: &str) -> Result<(), String> {
+        match self {
+            Self::Text => Ok(()),
+            Self::JsonObject => validate_json_object(text),
+            Self::JsonSchema(spec) => validate_json_schema(text, spec),
+        }
+    }
+}
+
+const VALID_JSON_TYPES: [&str; 7] = ["object", "array", "string", "number", "integer", "boolean", "null"];
+const MAX_SCHEMA_REF_HOPS: usize = 32;
+const MAX_SCHEMA_VAL_DEPTH: usize = 128;
+
+fn resolve_json_pointer<'a>(root: &'a Value, reference: &str) -> Result<&'a Value, String> {
+    if reference == "#" {
+        return Ok(root);
+    }
+    let Some(ptr) = reference.strip_prefix("#/") else {
+        return Err(format!("未対応の $ref 形式です (ローカル参照 #/... のみ対応): {reference}"));
+    };
+    let mut cur = root;
+    for raw_seg in ptr.split('/') {
+        let seg = raw_seg.replace("~1", "/").replace("~0", "~");
+        cur = match cur {
+            Value::Object(map) => map.get(&seg).ok_or_else(|| format!("$ref の参照先が見つかりません: {reference}"))?,
+            Value::Array(arr) => {
+                let idx: usize = seg.parse().map_err(|_| format!("$ref の配列インデックスが不正です: {reference}"))?;
+                arr.get(idx).ok_or_else(|| format!("$ref の配列参照先が範囲外です: {reference}"))?
+            }
+            _ => return Err(format!("$ref の参照先を辿れません: {reference}")),
+        };
+    }
+    Ok(cur)
+}
+
+fn validate_schema_node(node: &Value, root: &Value, depth: usize) -> Result<(), String> {
+    if depth > MAX_SCHEMA_VAL_DEPTH {
+        return Err("json_schema のネストが深すぎます".into());
+    }
+    match node {
+        Value::Bool(_) => Ok(()),
+        Value::Object(map) => {
+            if let Some(r) = map.get("$ref") {
+                let ref_str = r.as_str().ok_or_else(|| "json_schema の $ref は文字列で指定してください".to_string())?;
+                let _ = resolve_json_pointer(root, ref_str)?;
+            }
+            if let Some(t) = map.get("type") {
+                match t {
+                    Value::String(s) => {
+                        if !VALID_JSON_TYPES.contains(&s.as_str()) {
+                            return Err(format!("json_schema の不正な type: {s}"));
+                        }
+                    }
+                    Value::Array(arr) => {
+                        if arr.is_empty() {
+                            return Err("json_schema の type 配列は空にできません".into());
+                        }
+                        for item in arr {
+                            let s = item.as_str().ok_or_else(|| "json_schema の type 配列要素は文字列で指定してください".to_string())?;
+                            if !VALID_JSON_TYPES.contains(&s) {
+                                return Err(format!("json_schema の不正な type: {s}"));
+                            }
+                        }
+                    }
+                    _ => return Err("json_schema の type は文字列または文字列配列で指定してください".into()),
+                }
+            }
+            if let Some(req) = map.get("required") {
+                let arr = req.as_array().ok_or_else(|| "json_schema の required は文字列配列で指定してください".to_string())?;
+                for item in arr {
+                    if !item.is_string() {
+                        return Err("json_schema の required の各要素は文字列で指定してください".into());
+                    }
+                }
+            }
+            if let Some(en) = map.get("enum") {
+                let arr = en.as_array().ok_or_else(|| "json_schema の enum は配列で指定してください".to_string())?;
+                if arr.is_empty() {
+                    return Err("json_schema の enum は 1 件以上の要素が必要です".into());
+                }
+            }
+            if let Some(props) = map.get("properties") {
+                let pmap = props.as_object().ok_or_else(|| "json_schema の properties はオブジェクトで指定してください".to_string())?;
+                for sub in pmap.values() {
+                    validate_schema_node(sub, root, depth + 1)?;
+                }
+            }
+            if let Some(ap) = map.get("additionalProperties") {
+                validate_schema_node(ap, root, depth + 1)?;
+            }
+            if let Some(items) = map.get("items") {
+                match items {
+                    Value::Array(arr) => {
+                        for sub in arr {
+                            validate_schema_node(sub, root, depth + 1)?;
+                        }
+                    }
+                    other => validate_schema_node(other, root, depth + 1)?,
+                }
+            }
+            if let Some(pitems) = map.get("prefixItems") {
+                let arr = pitems.as_array().ok_or_else(|| "json_schema の prefixItems は配列で指定してください".to_string())?;
+                for sub in arr {
+                    validate_schema_node(sub, root, depth + 1)?;
+                }
+            }
+            for comb in ["allOf", "anyOf", "oneOf"] {
+                if let Some(c) = map.get(comb) {
+                    let arr = c.as_array().ok_or_else(|| format!("json_schema の {comb} は配列で指定してください"))?;
+                    if arr.is_empty() {
+                        return Err(format!("json_schema の {comb} は空にできません"));
+                    }
+                    for sub in arr {
+                        validate_schema_node(sub, root, depth + 1)?;
+                    }
+                }
+            }
+            if let Some(not_s) = map.get("not") {
+                validate_schema_node(not_s, root, depth + 1)?;
+            }
+            for defs_key in ["$defs", "definitions"] {
+                if let Some(defs) = map.get(defs_key) {
+                    let dmap = defs.as_object().ok_or_else(|| format!("json_schema の {defs_key} はオブジェクトで指定してください"))?;
+                    for sub in dmap.values() {
+                        validate_schema_node(sub, root, depth + 1)?;
+                    }
+                }
+            }
+            Ok(())
+        }
+        _ => Err("json_schema.schema はオブジェクトまたは真偽値で指定してください".into()),
+    }
 }
 
 fn extract_response_format(body: &Value) -> Result<ResponseFormat, String> {
@@ -870,12 +1038,264 @@ fn extract_response_format(body: &Value) -> Result<ResponseFormat, String> {
         Some(Value::Object(map)) => match map.get("type").and_then(Value::as_str) {
             Some("text") => Ok(ResponseFormat::Text),
             Some("json_object") => Ok(ResponseFormat::JsonObject),
-            Some("json_schema") => Err("response_format の json_schema は未対応です (type は text または json_object を指定してください)".into()),
-            Some(other) => Err(format!("未対応の response_format.type: {other} (text または json_object を指定してください)")),
+            Some("json_schema") => {
+                let js = map
+                    .get("json_schema")
+                    .and_then(Value::as_object)
+                    .ok_or_else(|| "response_format.type=\"json_schema\" には json_schema オブジェクトが必要です".to_string())?;
+                let name = js
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "response_format.json_schema.name に空でない文字列を指定してください".to_string())?
+                    .to_string();
+                let description = match js.get("description") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(s)) if !s.trim().is_empty() => Some(s.clone()),
+                    Some(Value::String(_)) => None,
+                    _ => return Err("response_format.json_schema.description は文字列で指定してください".into()),
+                };
+                let strict = match js.get("strict") {
+                    None | Some(Value::Null) => false,
+                    Some(Value::Bool(b)) => *b,
+                    _ => return Err("response_format.json_schema.strict は真偽値で指定してください".into()),
+                };
+                let schema = js.get("schema").filter(|v| !v.is_null()).ok_or_else(|| "response_format.json_schema.schema が必要です".to_string())?.clone();
+                validate_schema_node(&schema, &schema, 0)?;
+                let compact_schema = serde_json::to_string(&schema).map_err(|e| format!("json_schema のシリアライズに失敗しました: {e}"))?;
+                Ok(ResponseFormat::JsonSchema(Arc::new(JsonSchemaSpec { name, description, strict, schema, compact_schema })))
+            }
+            Some(other) => Err(format!("未対応の response_format.type: {other} (text / json_object / json_schema を指定してください)")),
             None => Err("response_format に type がありません".into()),
         },
         _ => Err("response_format はオブジェクトで指定してください".into()),
     }
+}
+
+fn matches_json_type(val: &Value, ty: &str) -> bool {
+    match ty {
+        "null" => val.is_null(),
+        "boolean" => val.is_boolean(),
+        "string" => val.is_string(),
+        "array" => val.is_array(),
+        "object" => val.is_object(),
+        "number" => val.is_number(),
+        "integer" => val.is_i64() || val.is_u64() || val.as_f64().is_some_and(|f| f.is_finite() && f.fract() == 0.0),
+        _ => false,
+    }
+}
+
+fn check_value_against_schema(val: &Value, schema: &Value, root: &Value, path: &str, val_depth: usize, ref_hops: usize) -> Result<(), String> {
+    if val_depth > MAX_SCHEMA_VAL_DEPTH {
+        return Err(format!("{path}: JSON の階層が深すぎます"));
+    }
+    if ref_hops > MAX_SCHEMA_REF_HOPS {
+        return Err(format!("{path}: JSON Schema の $ref 参照が循環しています"));
+    }
+    match schema {
+        Value::Bool(true) => return Ok(()),
+        Value::Bool(false) => return Err(format!("{path}: スキーマ false により許可されていません")),
+        Value::Object(_) => {}
+        _ => return Err(format!("{path}: 不正なスキーマ定義です")),
+    }
+    let map = schema.as_object().unwrap();
+
+    if let Some(ref_str) = map.get("$ref").and_then(Value::as_str) {
+        let target = resolve_json_pointer(root, ref_str)?;
+        check_value_against_schema(val, target, root, path, val_depth, ref_hops + 1)?;
+    }
+
+    if let Some(t) = map.get("type") {
+        let ok = match t {
+            Value::String(s) => matches_json_type(val, s),
+            Value::Array(arr) => arr.iter().filter_map(Value::as_str).any(|s| matches_json_type(val, s)),
+            _ => false,
+        };
+        if !ok {
+            return Err(format!("{path}: 型がスキーマ ({t}) と一致しません"));
+        }
+    }
+
+    if let Some(expected) = map.get("const")
+        && val != expected
+    {
+        return Err(format!("{path}: const 値 ({expected}) と一致しません"));
+    }
+
+    if let Some(arr) = map.get("enum").and_then(Value::as_array)
+        && !arr.iter().any(|item| item == val)
+    {
+        return Err(format!("{path}: enum の許可値に含まれていません"));
+    }
+
+    if let Some(all_of) = map.get("allOf").and_then(Value::as_array) {
+        for sub in all_of {
+            check_value_against_schema(val, sub, root, path, val_depth, ref_hops + 1)?;
+        }
+    }
+    if let Some(any_of) = map.get("anyOf").and_then(Value::as_array)
+        && !any_of.iter().any(|sub| check_value_against_schema(val, sub, root, path, val_depth, ref_hops + 1).is_ok())
+    {
+        return Err(format!("{path}: anyOf のいずれの条件も満たしません"));
+    }
+    if let Some(one_of) = map.get("oneOf").and_then(Value::as_array) {
+        let matched = one_of.iter().filter(|sub| check_value_against_schema(val, sub, root, path, val_depth, ref_hops + 1).is_ok()).count();
+        if matched != 1 {
+            return Err(format!("{path}: oneOf の一致数が 1 ではありません (一致: {matched})"));
+        }
+    }
+    if let Some(not_s) = map.get("not")
+        && check_value_against_schema(val, not_s, root, path, val_depth, ref_hops + 1).is_ok()
+    {
+        return Err(format!("{path}: not 条件に違反しています"));
+    }
+
+    match val {
+        Value::Object(obj) => {
+            if let Some(min_p) = map.get("minProperties").and_then(Value::as_u64)
+                && (obj.len() as u64) < min_p
+            {
+                return Err(format!("{path}: プロパティ数 ({}) が minProperties ({min_p}) 未満です", obj.len()));
+            }
+            if let Some(max_p) = map.get("maxProperties").and_then(Value::as_u64)
+                && (obj.len() as u64) > max_p
+            {
+                return Err(format!("{path}: プロパティ数 ({}) が maxProperties ({max_p}) を超えています", obj.len()));
+            }
+            if let Some(req) = map.get("required").and_then(Value::as_array) {
+                for r in req.iter().filter_map(Value::as_str) {
+                    if !obj.contains_key(r) {
+                        return Err(format!("{path}: 必須プロパティ `{r}` がありません"));
+                    }
+                }
+            }
+            let props = map.get("properties").and_then(Value::as_object);
+            let add_props = map.get("additionalProperties");
+            for (k, v) in obj {
+                let child_path = format!("{path}.{k}");
+                if let Some(prop_schema) = props.and_then(|p| p.get(k)) {
+                    check_value_against_schema(v, prop_schema, root, &child_path, val_depth + 1, 0)?;
+                } else if let Some(ap) = add_props {
+                    if ap == &Value::Bool(false) {
+                        return Err(format!("{path}: 未定義の追加プロパティ `{k}` は許可されていません"));
+                    }
+                    check_value_against_schema(v, ap, root, &child_path, val_depth + 1, 0)?;
+                }
+            }
+        }
+        Value::Array(arr) => {
+            if let Some(min_i) = map.get("minItems").and_then(Value::as_u64)
+                && (arr.len() as u64) < min_i
+            {
+                return Err(format!("{path}: 要素数 ({}) が minItems ({min_i}) 未満です", arr.len()));
+            }
+            if let Some(max_i) = map.get("maxItems").and_then(Value::as_u64)
+                && (arr.len() as u64) > max_i
+            {
+                return Err(format!("{path}: 要素数 ({}) が maxItems ({max_i}) を超えています", arr.len()));
+            }
+            if map.get("uniqueItems").and_then(Value::as_bool) == Some(true) {
+                for i in 0..arr.len() {
+                    if arr[i + 1..].iter().any(|x| x == &arr[i]) {
+                        return Err(format!("{path}: uniqueItems 違反 (インデックス {i} が重複しています)"));
+                    }
+                }
+            }
+            if let Some(prefix) = map.get("prefixItems").and_then(Value::as_array) {
+                for (i, item) in arr.iter().enumerate() {
+                    let item_path = format!("{path}[{i}]");
+                    if let Some(sub) = prefix.get(i) {
+                        check_value_against_schema(item, sub, root, &item_path, val_depth + 1, 0)?;
+                    } else if let Some(rest_schema) = map.get("items") {
+                        if rest_schema == &Value::Bool(false) {
+                            return Err(format!("{item_path}: prefixItems を超える要素は許可されていません"));
+                        }
+                        check_value_against_schema(item, rest_schema, root, &item_path, val_depth + 1, 0)?;
+                    }
+                }
+            } else if let Some(items) = map.get("items") {
+                match items {
+                    Value::Array(tuple_schemas) => {
+                        let add_items = map.get("additionalItems");
+                        for (i, item) in arr.iter().enumerate() {
+                            let item_path = format!("{path}[{i}]");
+                            if let Some(sub) = tuple_schemas.get(i) {
+                                check_value_against_schema(item, sub, root, &item_path, val_depth + 1, 0)?;
+                            } else if let Some(ai) = add_items {
+                                if ai == &Value::Bool(false) {
+                                    return Err(format!("{item_path}: タプル長を超える要素は許可されていません"));
+                                }
+                                check_value_against_schema(item, ai, root, &item_path, val_depth + 1, 0)?;
+                            }
+                        }
+                    }
+                    sub => {
+                        for (i, item) in arr.iter().enumerate() {
+                            check_value_against_schema(item, sub, root, &format!("{path}[{i}]"), val_depth + 1, 0)?;
+                        }
+                    }
+                }
+            }
+        }
+        Value::String(s) => {
+            let char_len = s.chars().count() as u64;
+            if let Some(min_l) = map.get("minLength").and_then(Value::as_u64)
+                && char_len < min_l
+            {
+                return Err(format!("{path}: 文字数 ({char_len}) が minLength ({min_l}) 未満です"));
+            }
+            if let Some(max_l) = map.get("maxLength").and_then(Value::as_u64)
+                && char_len > max_l
+            {
+                return Err(format!("{path}: 文字数 ({char_len}) が maxLength ({max_l}) を超えています"));
+            }
+        }
+        Value::Number(num) => {
+            if let Some(x) = num.as_f64() {
+                let excl_min_bool = map.get("exclusiveMinimum").and_then(Value::as_bool) == Some(true);
+                let excl_max_bool = map.get("exclusiveMaximum").and_then(Value::as_bool) == Some(true);
+                if let Some(min_v) = map.get("minimum").and_then(Value::as_f64) {
+                    if excl_min_bool {
+                        if x <= min_v {
+                            return Err(format!("{path}: 値 ({x}) は {min_v} より大きい必要があります"));
+                        }
+                    } else if x < min_v {
+                        return Err(format!("{path}: 値 ({x}) が minimum ({min_v}) 未満です"));
+                    }
+                }
+                if let Some(excl_min) = map.get("exclusiveMinimum").and_then(Value::as_f64)
+                    && x <= excl_min
+                {
+                    return Err(format!("{path}: 値 ({x}) は exclusiveMinimum ({excl_min}) より大きい必要があります"));
+                }
+                if let Some(max_v) = map.get("maximum").and_then(Value::as_f64) {
+                    if excl_max_bool {
+                        if x >= max_v {
+                            return Err(format!("{path}: 値 ({x}) は {max_v} 未満である必要があります"));
+                        }
+                    } else if x > max_v {
+                        return Err(format!("{path}: 値 ({x}) が maximum ({max_v}) を超えています"));
+                    }
+                }
+                if let Some(excl_max) = map.get("exclusiveMaximum").and_then(Value::as_f64)
+                    && x >= excl_max
+                {
+                    return Err(format!("{path}: 値 ({x}) は exclusiveMaximum ({excl_max}) 未満である必要があります"));
+                }
+                if let Some(mult) = map.get("multipleOf").and_then(Value::as_f64)
+                    && mult > 0.0
+                {
+                    let q = x / mult;
+                    if (q - q.round()).abs() > 1e-9 {
+                        return Err(format!("{path}: 値 ({x}) が multipleOf ({mult}) の倍数ではありません"));
+                    }
+                }
+            }
+        }
+        Value::Bool(_) | Value::Null => {}
+    }
+    Ok(())
 }
 
 fn validate_json_object(text: &str) -> Result<(), String> {
@@ -884,6 +1304,27 @@ fn validate_json_object(text: &str) -> Result<(), String> {
         Ok(_) => Err("response_format=json_object が指定されましたが、出力が JSON オブジェクトではありません".into()),
         Err(e) => Err(format!("response_format=json_object が指定されましたが、出力が有効な JSON ではありません: {e}")),
     }
+}
+
+fn validate_json_schema(text: &str, spec: &JsonSchemaSpec) -> Result<(), String> {
+    let val: Value = serde_json::from_str(text.trim())
+        .map_err(|e| format!("response_format=json_schema ({}) が指定されましたが、出力が有効な JSON ではありません: {e}", spec.name))?;
+    check_value_against_schema(&val, &spec.schema, &spec.schema, "$", 0, 0)
+        .map_err(|e| format!("response_format=json_schema ({}) のスキーマ検証に失敗しました: {e}", spec.name))
+}
+
+fn render_qwen4_json_schema_block(response_format: &ResponseFormat) -> String {
+    let ResponseFormat::JsonSchema(spec) = response_format else {
+        return String::new();
+    };
+    let mut s = format!("\n\n# Response Format\n\nOutput only valid JSON conforming strictly to the `{}` JSON Schema", spec.name);
+    if let Some(desc) = &spec.description {
+        s.push_str(&format!(" ({desc})"));
+    }
+    s.push_str(". Do not wrap the JSON in markdown code fences or add surrounding text.\n<json_schema>\n");
+    s.push_str(&spec.compact_schema);
+    s.push_str("\n</json_schema>");
+    s
 }
 
 fn extract_penalty(body: &Value, name: &str) -> Result<f32, String> {
@@ -1140,12 +1581,19 @@ fn extract_text_content(val: Option<&Value>) -> Result<String, String> {
 
 /// OpenAI messages 配列を Qwen4 のチャットテンプレート (chat_template.jinja 準拠) に変換する。
 /// 戻り値は `(レンダリング済み全文, 先頭 system/developer ブロック終端のバイト位置)`。
-fn render_chat_messages_with_sys_end(messages: &[Value], effort: &str, tools: &[NormalizedTool], tool_choice: &ToolChoice) -> Result<(String, usize), String> {
+fn render_chat_messages_with_sys_end(
+    messages: &[Value],
+    effort: &str,
+    tools: &[NormalizedTool],
+    tool_choice: &ToolChoice,
+    response_format: &ResponseFormat,
+) -> Result<(String, usize), String> {
     if messages.is_empty() {
         return Err("messages は 1 件以上必要です".into());
     }
     let tools_block = render_qwen4_tools_block(tools, tool_choice);
-    let mut s = format!("<|im_start|>system\nReasoning effort is set to {effort}.{tools_block}<|im_end|>\n");
+    let schema_block = render_qwen4_json_schema_block(response_format);
+    let mut s = format!("<|im_start|>system\nReasoning effort is set to {effort}.{tools_block}{schema_block}<|im_end|>\n");
     let mut sys_end = s.len();
     let mut in_leading_sys = true;
     let ordered = reorder_tool_messages(messages);
@@ -1191,7 +1639,7 @@ fn render_chat_messages_with_sys_end(messages: &[Value], effort: &str, tools: &[
 
 #[cfg(test)]
 fn render_chat_messages(messages: &[Value], effort: &str) -> Result<String, String> {
-    render_chat_messages_with_sys_end(messages, effort, &[], &ToolChoice::None).map(|(s, _)| s)
+    render_chat_messages_with_sys_end(messages, effort, &[], &ToolChoice::None, &ResponseFormat::Text).map(|(s, _)| s)
 }
 
 #[derive(Clone, Copy)]
@@ -1246,7 +1694,7 @@ fn parse_chat_request(body: &[u8], default_effort: &str, default_max: usize, max
     let stream = v.get("stream").and_then(Value::as_bool).unwrap_or(false);
     let include_usage = v.get("stream_options").and_then(|o| o.get("include_usage")).and_then(Value::as_bool).unwrap_or(false);
     let stop_seqs = extract_stop_seqs(&v)?;
-    let (prompt_text, sys_prefix_bytes) = render_chat_messages_with_sys_end(messages, &effort, &tools, &tool_choice)?;
+    let (prompt_text, sys_prefix_bytes) = render_chat_messages_with_sys_end(messages, &effort, &tools, &tool_choice, &response_format)?;
     Ok(InferenceRequest {
         kind: EndpointKind::Chat,
         model_id,
@@ -1696,7 +2144,7 @@ impl ServerState {
         let in_think = matches!(req.kind, EndpointKind::Chat) && req.effort != "off";
         let tools_active = matches!(req.kind, EndpointKind::Chat) && !req.tools.is_empty() && !matches!(req.tool_choice, ToolChoice::None);
         let want_logprobs = req.top_logprobs.is_some();
-        let defer_sse = req.stream && req.response_format == ResponseFormat::JsonObject;
+        let defer_sse = req.stream && req.response_format.requires_validation();
         let mut deferred_chunks: Vec<Value> = Vec::new();
 
         if req.stream && !defer_sse && start_sse(&mut stream).is_err() {
@@ -1994,10 +2442,10 @@ impl ServerState {
             let finish_reason = if !tool_calls_json.is_empty() && base_finish == "stop" { "tool_calls" } else { base_finish };
             last_finish_reason = finish_reason;
 
-            if req.response_format == ResponseFormat::JsonObject
+            if req.response_format.requires_validation()
                 && (!req.stream || !aborted)
                 && (tool_calls_json.is_empty() || !final_content.trim().is_empty())
-                && let Err(msg) = validate_json_object(&final_content)
+                && let Err(msg) = req.response_format.validate_output(&final_content)
             {
                 if let Some(c) = multi_gpu_ckpt
                     && self.ckpt_pool.len() < MAX_CHECKPOINTS
@@ -2198,6 +2646,7 @@ pub(crate) fn run_server(
         "サーバー起動: http://{actual_addr} ({engine_label}, kv={kv_label}, sample={}, effort={default_effort}, max_new={default_max_new}, max_ctx={max_ctx})",
         default_sample.summary()
     );
+    eprintln!("  GET  /                     (Web チャット UI)");
     eprintln!("  GET  /health");
     eprintln!("  GET  /v1/models");
     eprintln!("  POST /v1/chat/completions");
@@ -2233,7 +2682,10 @@ pub(crate) fn run_server(
                     return;
                 }
                 match (req.method.as_str(), req.path.as_str()) {
-                    ("GET", "/health" | "/") => {
+                    ("GET", "/" | "/index.html") => {
+                        send_html(&mut stream, CHAT_HTML);
+                    }
+                    ("GET", "/health") => {
                         let round6 = |x: f32| ((x as f64) * 1e6).round() / 1e6;
                         send_json(
                             &mut stream,
@@ -2294,7 +2746,7 @@ pub(crate) fn run_server(
                         }
                         Err(msg) => send_error(&mut stream, 400, "Bad Request", "invalid_request_error", &msg),
                     },
-                    (_, "/health" | "/" | "/v1/models" | "/v1/chat/completions" | "/v1/completions") => {
+                    (_, "/" | "/index.html" | "/health" | "/v1/models" | "/v1/chat/completions" | "/v1/completions") => {
                         send_error(&mut stream, 405, "Method Not Allowed", "invalid_request_error", "許可されていない HTTP メソッドです");
                     }
                     _ => {
@@ -2463,12 +2915,16 @@ mod tests {
         assert!(extract_logit_bias(&json!({"logit_bias": {"10": 100.1}})).is_err());
         assert!(extract_logit_bias(&json!({"logit_bias": [1, 2]})).is_err());
 
-        // 3. response_format (text / json_object, explicit HTTP 400 error on json_schema)
+        // 3. response_format (text / json_object / json_schema)
         assert_eq!(extract_response_format(&json!({})).unwrap(), ResponseFormat::Text);
         assert_eq!(extract_response_format(&json!({"response_format": {"type": "text"}})).unwrap(), ResponseFormat::Text);
         assert_eq!(extract_response_format(&json!({"response_format": {"type": "json_object"}})).unwrap(), ResponseFormat::JsonObject);
-        let schema_err = extract_response_format(&json!({"response_format": {"type": "json_schema", "json_schema": {"name": "x"}}}));
-        assert!(schema_err.is_err());
+        // Missing schema or missing name on json_schema -> HTTP 400 error
+        assert!(extract_response_format(&json!({"response_format": {"type": "json_schema", "json_schema": {"name": "x"}}})).is_err());
+        assert!(
+            extract_response_format(&json!({"response_format": {"type": "json_schema", "json_schema": {"name": "", "schema": {"type": "object"}}}})).is_err()
+        );
+        assert!(extract_response_format(&json!({"response_format": {"type": "json_schema"}})).is_err());
         assert!(extract_response_format(&json!({"response_format": "json_object"})).is_err());
 
         // 4. validate_json_object
@@ -2725,7 +3181,7 @@ mod tests {
             json!({"role": "tool", "tool_call_id": "c_osaka", "content": "{\"temp\":18}"}),
             json!({"role": "tool", "tool_call_id": "c_tokyo", "content": "{\"temp\":16}"}),
         ];
-        let (rendered, sys_end) = render_chat_messages_with_sys_end(&messages, "low", &tools, &ToolChoice::Auto).unwrap();
+        let (rendered, sys_end) = render_chat_messages_with_sys_end(&messages, "low", &tools, &ToolChoice::Auto, &ResponseFormat::Text).unwrap();
         assert!(rendered[..sys_end].contains("# Tools\n\nYou may call one or more functions"));
         assert!(rendered[..sys_end].contains("<tools>\n"));
         assert!(rendered.contains(
@@ -2809,5 +3265,136 @@ mod tests {
         let a1: Value = serde_json::from_str(&calls[1].arguments_json).unwrap();
         assert_eq!(a1["id"], json!("99"));
         assert_eq!(a1["line"], json!(3));
+    }
+
+    #[test]
+    fn json_schema_structured_outputs_validation_and_template_injection() {
+        let rf = extract_response_format(&json!({
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "research_summary",
+                    "description": "Structured research metadata",
+                    "strict": true,
+                    "schema": {
+                        "type": "object",
+                        "properties": {
+                            "title": {"type": "string", "minLength": 2, "maxLength": 10},
+                            "score": {"type": "number", "minimum": 0.0, "maximum": 1.0, "multipleOf": 0.25},
+                            "count": {"type": "integer", "exclusiveMinimum": 0},
+                            "status": {"type": "string", "enum": ["draft", "published"]},
+                            "note": {"type": ["string", "null"]},
+                            "tags": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 3, "uniqueItems": true},
+                            "root": {"$ref": "#/$defs/Node"}
+                        },
+                        "required": ["title", "score", "count", "status", "note", "tags"],
+                        "additionalProperties": false,
+                        "$defs": {
+                            "Node": {
+                                "type": "object",
+                                "properties": {
+                                    "label": {"type": "string"},
+                                    "next": {"anyOf": [{"$ref": "#/$defs/Node"}, {"type": "null"}]}
+                                },
+                                "required": ["label", "next"],
+                                "additionalProperties": false
+                            }
+                        }
+                    }
+                }
+            }
+        }))
+        .unwrap();
+        assert!(rf.requires_validation());
+
+        // Valid instance (including Unicode char length, nullable union, and recursive $defs/$ref!)
+        let valid = r#"{
+            "title": "量子化実験",
+            "score": 0.75,
+            "count": 3,
+            "status": "published",
+            "note": null,
+            "tags": ["cuda", "sm_120"],
+            "root": {"label": "head", "next": {"label": "tail", "next": null}}
+        }"#;
+        assert!(rf.validate_output(valid).is_ok());
+
+        // Rejects extra property when additionalProperties == false
+        let extra_prop = r#"{"title":"実験","score":0.5,"count":1,"status":"draft","note":"ok","tags":["a"],"extra":1}"#;
+        assert!(rf.validate_output(extra_prop).is_err());
+
+        // Rejects missing required property
+        let missing_req = r#"{"title":"実験","score":0.5,"count":1,"status":"draft","tags":["a"]}"#;
+        assert!(rf.validate_output(missing_req).is_err());
+
+        // Rejects enum mismatch, duplicate uniqueItems, and non-multiple score
+        assert!(rf.validate_output(r#"{"title":"実験","score":0.5,"count":1,"status":"archived","note":null,"tags":["a"]}"#).is_err());
+        assert!(rf.validate_output(r#"{"title":"実験","score":0.5,"count":1,"status":"draft","note":null,"tags":["a","a"]}"#).is_err());
+        assert!(rf.validate_output(r#"{"title":"実験","score":0.3,"count":1,"status":"draft","note":null,"tags":["a"]}"#).is_err());
+
+        // Rejects broken $ref or invalid schema type at request parse time
+        assert!(
+            extract_response_format(&json!({
+                "response_format": {"type": "json_schema", "json_schema": {"name": "bad", "schema": {"$ref": "#/$defs/Missing"}}}
+            }))
+            .is_err()
+        );
+        assert!(
+            extract_response_format(&json!({
+                "response_format": {"type": "json_schema", "json_schema": {"name": "bad_type", "schema": {"type": "float"}}}
+            }))
+            .is_err()
+        );
+
+        // Guard against direct self-referential $ref cycles (`A -> B -> A`) without stack overflow
+        let cyclic = extract_response_format(&json!({
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "cycle",
+                    "schema": {
+                        "$ref": "#/$defs/A",
+                        "$defs": {
+                            "A": {"$ref": "#/$defs/B"},
+                            "B": {"$ref": "#/$defs/A"}
+                        }
+                    }
+                }
+            }
+        }))
+        .unwrap();
+        assert!(cyclic.validate_output("{}").is_err());
+
+        // Prompt template injects `# Response Format` inside sys_end boundary for prefix checkpoint reuse
+        let msgs = vec![json!({"role": "user", "content": "要約を返して"})];
+        let (prompt, sys_end) = render_chat_messages_with_sys_end(&msgs, "low", &[], &ToolChoice::None, &rf).unwrap();
+        assert!(prompt[..sys_end].contains("# Response Format"));
+        assert!(prompt[..sys_end].contains("<json_schema>"));
+        assert!(prompt[..sys_end].contains("research_summary"));
+    }
+
+    #[test]
+    fn embedded_chat_html_serves_valid_ui_over_http() {
+        assert!(CHAT_HTML.contains("<!doctype html>"));
+        assert!(CHAT_HTML.contains("<title>qwenling</title>"));
+        assert!(CHAT_HTML.contains("/v1/chat/completions"));
+        assert!(CHAT_HTML.contains("Qwen4-35B-A3B"));
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let req = read_http_request(&mut s).unwrap();
+            assert_eq!(req.method, "GET");
+            assert_eq!(req.path, "/");
+            send_html(&mut s, CHAT_HTML);
+        });
+        let mut cli = TcpStream::connect(addr).unwrap();
+        cli.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
+        let mut resp = String::new();
+        cli.read_to_string(&mut resp).unwrap();
+        srv.join().unwrap();
+        assert!(resp.starts_with("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n"));
+        assert!(resp.contains("<title>qwenling</title>"));
     }
 }
