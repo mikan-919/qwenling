@@ -1,0 +1,21 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: cachix/install-nix-action@v31
+      - uses: Swatinem/rust-cache@v2
+      - name: Format
+        run: nix develop -c cargo fmt --check
+      - name: Clippy
+        run: nix develop -c cargo clippy --release --all-targets -- -D warnings
+      # GPU は無いが、単体テストは CPU だけで動き、sm_120 カーネル群の NVRTC PTX コンパイルも検証する
+      - name: Test
+        run: nix develop -c cargo test --release -- --test-threads=1
