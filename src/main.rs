@@ -393,6 +393,7 @@ pub(crate) struct GenOpts<'a> {
     pub(crate) stops: &'a [u32; 2],
     pub(crate) max_new: usize,
     pub(crate) sample: sampling::SampleConfig,
+    pub(crate) extras: sampling::SamplingExtras<'a>,
     /// No-DFly2 単発ステップで `on_token` (デコード/出力) を次トークンの GPU 計算とオーバーラップする (カスタム stop 文字列未使用時)
     pub(crate) overlap_single: bool,
 }
@@ -416,13 +417,16 @@ fn generate_gpu(
     opts: GenOpts<'_>,
     rng: &mut sampling::Rng,
     mut on_prefill: impl FnMut(&gpu::Gpu),
-    mut on_token: impl FnMut(u32) -> bool,
+    mut on_token: impl FnMut(u32, Option<sampling::RawTokenLogprob>) -> bool,
 ) -> GenResult {
-    let GenOpts { stops, max_new, sample, overlap_single } = opts;
+    let GenOpts { stops, max_new, sample, extras, overlap_single } = opts;
+    let overlap_single = overlap_single && !extras.needs_exact_logits();
+    let has_penalties = extras.has_penalties();
+    let mut gen_counts: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
     let start_pos = g.pos;
     let mut committed = Vec::with_capacity(ids.len() + max_new);
     let t1 = Instant::now();
-    let first = g.prefill_prompt(ids, sample, rng);
+    let (first, first_lp) = g.prefill_prompt(ids, sample, extras, &gen_counts, rng);
     let prefill_dur = t1.elapsed();
     committed.extend_from_slice(ids);
     on_prefill(g);
@@ -440,13 +444,17 @@ fn generate_gpu(
         hit_stop_tok = true;
     } else if !g.has_dfly() {
         let mut next = first;
+        let mut next_lp = first_lp;
         loop {
             n += 1;
+            if has_penalties {
+                *gen_counts.entry(next).or_insert(0) += 1;
+            }
             if overlap_single && n < max_new && g.pos < g.max_ctx {
                 // GPU の次ステップを先に非同期起動し、その 7 ms の裏で CPU のトークンデコード・出力を重ねる!
                 committed.push(next);
                 let pending = g.start_step_single(next, sample);
-                let keep_going = on_token(next);
+                let keep_going = on_token(next, None);
                 let after = g.finish_step_single(pending, sample, rng);
                 if !keep_going {
                     break;
@@ -458,7 +466,7 @@ fn generate_gpu(
                 next = after;
                 continue;
             }
-            if !on_token(next) || n >= max_new {
+            if !on_token(next, next_lp.take()) || n >= max_new {
                 unfed.push(next);
                 break;
             }
@@ -468,7 +476,7 @@ fn generate_gpu(
                 break;
             }
             committed.push(next);
-            next = g.step_single(next, sample, rng);
+            (next, next_lp) = g.step_single_with_extras(next, sample, extras, &gen_counts, rng);
             if stops.contains(&next) {
                 hit_stop_tok = true;
                 break;
@@ -476,6 +484,9 @@ fn generate_gpu(
         }
     } else {
         let mut anchor = first;
+        if has_penalties {
+            *gen_counts.entry(anchor).or_insert(0) += 1;
+        }
         let mut draft_running = false;
         if max_new > 1 && g.pos + gpu::NB <= g.max_ctx {
             // 初回の草稿を GPU で非同期起動しながら、最初の 1 トークンを表示する
@@ -483,12 +494,12 @@ fn generate_gpu(
             draft_running = true;
         }
         n += 1;
-        if !on_token(anchor) || n >= max_new {
+        if !on_token(anchor, first_lp) || n >= max_new {
             unfed.push(anchor);
         } else {
             loop {
                 if draft_running {
-                    let (toks, accepted, keep) = if sample.is_greedy() {
+                    let (toks, accepted, mut accepted_lps, keep) = if sample.is_greedy() && !extras.needs_exact_logits() {
                         let drafts = g.wait_draft();
                         draft_running = false;
                         let mut toks = [0u32; gpu::NB];
@@ -497,16 +508,20 @@ fn generate_gpu(
                         let am = g.verify_step(&toks);
                         let keep = 1 + (0..gpu::NB - 1).take_while(|&j| am[j] == toks[j + 1]).count();
                         let accepted: Vec<u32> = toks[1..keep].iter().copied().chain([am[keep - 1]]).collect();
-                        (toks, accepted, keep)
+                        (toks, accepted, Vec::new(), keep)
                     } else {
                         let drafts = g.wait_draft();
                         draft_running = false;
                         let mut toks = [0u32; gpu::NB];
                         toks[0] = anchor;
                         toks[1..].copy_from_slice(&drafts);
-                        let (accepted, keep) = g.verify_and_sample_speculative(&toks, sample, rng);
-                        (toks, accepted, keep)
+                        let (accepted, lps, keep) = g.verify_and_sample_speculative(&toks, sample, extras, &gen_counts, rng);
+                        (toks, accepted, lps, keep)
                     };
+                    let mut lps_iter = (!accepted_lps.is_empty()).then(|| {
+                        accepted_lps.truncate(keep);
+                        accepted_lps.into_iter()
+                    });
 
                     let mut emit_cnt = 0usize;
                     let mut hit_stop = false;
@@ -529,7 +544,11 @@ fn generate_gpu(
                         turn_rounds += 1;
                         for &tk in &accepted[..emit_cnt] {
                             n += 1;
-                            if !on_token(tk) {
+                            if has_penalties {
+                                *gen_counts.entry(tk).or_insert(0) += 1;
+                            }
+                            let lp = lps_iter.as_mut().and_then(Iterator::next);
+                            if !on_token(tk, lp) {
                                 break;
                             }
                         }
@@ -549,7 +568,11 @@ fn generate_gpu(
                         turn_rounds += 1;
                         for &tk in &accepted[..emit_cnt] {
                             n += 1;
-                            if !on_token(tk) {
+                            if has_penalties {
+                                *gen_counts.entry(tk).or_insert(0) += 1;
+                            }
+                            let lp = lps_iter.as_mut().and_then(Iterator::next);
+                            if !on_token(tk, lp) {
                                 break;
                             }
                         }
@@ -569,7 +592,11 @@ fn generate_gpu(
                         let mut aborted = false;
                         for &tk in &accepted {
                             n += 1;
-                            if !on_token(tk) {
+                            if has_penalties {
+                                *gen_counts.entry(tk).or_insert(0) += 1;
+                            }
+                            let lp = lps_iter.as_mut().and_then(Iterator::next);
+                            if !on_token(tk, lp) {
                                 aborted = true;
                                 break;
                             }
@@ -592,14 +619,17 @@ fn generate_gpu(
                         break;
                     }
                     committed.push(anchor);
-                    let next = g.step_single(anchor, sample, rng);
+                    let (next, next_lp) = g.step_single_with_extras(anchor, sample, extras, &gen_counts, rng);
                     if stops.contains(&next) {
                         hit_stop_tok = true;
                         break;
                     }
                     n += 1;
                     anchor = next;
-                    if !on_token(next) || n >= max_new {
+                    if has_penalties {
+                        *gen_counts.entry(anchor).or_insert(0) += 1;
+                    }
+                    if !on_token(next, next_lp) || n >= max_new {
                         unfed.push(anchor);
                         break;
                     }
@@ -622,9 +652,11 @@ fn generate_cpu(
     ids: &[u32],
     opts: GenOpts<'_>,
     rng: &mut sampling::Rng,
-    mut on_token: impl FnMut(u32) -> bool,
+    mut on_token: impl FnMut(u32, Option<sampling::RawTokenLogprob>) -> bool,
 ) -> GenResult {
-    let GenOpts { stops, max_new, sample, .. } = opts;
+    let GenOpts { stops, max_new, sample, extras, .. } = opts;
+    let has_penalties = extras.has_penalties();
+    let mut gen_counts: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
     let start_pos = st.pos;
     let mut committed = Vec::with_capacity(ids.len() + max_new);
     let t1 = Instant::now();
@@ -633,7 +665,11 @@ fn generate_cpu(
         logits = w.forward(st, t);
         committed.push(t);
     }
+    if extras.has_logit_mods() {
+        sampling::apply_logit_mods_with_extra(&mut logits, extras, &gen_counts, &[]);
+    }
     let first = sampling::sample_from_logits(&logits, sample, rng);
+    let first_lp = extras.top_logprobs.map(|k| sampling::compute_raw_logprob(&logits, first, k));
     let prefill_dur = t1.elapsed();
 
     let t2 = Instant::now();
@@ -647,9 +683,13 @@ fn generate_cpu(
         hit_stop_tok = true;
     } else {
         let mut next = first;
+        let mut next_lp = first_lp;
         loop {
             n += 1;
-            if !on_token(next) || n >= max_new {
+            if has_penalties {
+                *gen_counts.entry(next).or_insert(0) += 1;
+            }
+            if !on_token(next, next_lp.take()) || n >= max_new {
                 unfed.push(next);
                 break;
             }
@@ -659,7 +699,12 @@ fn generate_cpu(
                 break;
             }
             committed.push(next);
-            next = sampling::sample_from_logits(&w.forward(st, next), sample, rng);
+            let mut step_logits = w.forward(st, next);
+            if extras.has_logit_mods() {
+                sampling::apply_logit_mods_with_extra(&mut step_logits, extras, &gen_counts, &[]);
+            }
+            next = sampling::sample_from_logits(&step_logits, sample, rng);
+            next_lp = extras.top_logprobs.map(|k| sampling::compute_raw_logprob(&step_logits, next, k));
             if stops.contains(&next) {
                 hit_stop_tok = true;
                 break;
@@ -766,7 +811,7 @@ impl Engine {
         opts: GenOpts<'_>,
         rng: &mut sampling::Rng,
         on_prefill: impl FnMut(&gpu::Gpu),
-        on_token: impl FnMut(u32) -> bool,
+        on_token: impl FnMut(u32, Option<sampling::RawTokenLogprob>) -> bool,
     ) -> GenResult {
         match self {
             Engine::Gpu(g) => generate_gpu(g, ids, opts, rng, on_prefill, on_token),
@@ -777,10 +822,10 @@ impl Engine {
         let mut printer = StreamPrinter::new(opts.tok, opts.effort, opts.dim_think);
         let res = self.generate_with_hook(
             ids,
-            GenOpts { stops: opts.stops, max_new: opts.max_new, sample: opts.sample, overlap_single: true },
+            GenOpts { stops: opts.stops, max_new: opts.max_new, sample: opts.sample, extras: sampling::SamplingExtras::default(), overlap_single: true },
             rng,
             |_| {},
-            |tk| {
+            |tk, _| {
                 printer.push(tk);
                 true
             },

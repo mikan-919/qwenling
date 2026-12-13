@@ -3,21 +3,21 @@
 //! 対応エンドポイント:
 //!   GET  /health               稼働確認・エンジン情報
 //!   GET  /v1/models            モデル一覧
-//!   POST /v1/chat/completions  OpenAI 互換チャット補完 (stream: true の SSE / reasoning_content / stop 対応)
-//!   POST /v1/completions       テキスト補完 (stream: true の SSE / stop 対応)
+//!   POST /v1/chat/completions  OpenAI 互換チャット補完 (SSE / reasoning_content / stop / penalties / logit_bias / response_format / logprobs 対応)
+//!   POST /v1/completions       テキスト補完 (SSE / stop / penalties / logit_bias / response_format / logprobs 対応)
 //!
 //! 連続ターンでプロンプト先頭が直前の KV/GDN 状態と一致する場合は自動的に増分 Prefill のみ実行し、
 //! 再計算を省く (不一致時のみ Gpu::reset() で即時リセット)。
 
 use crate::gpu::StateCheckpoint;
-use crate::sampling::{Rng, SampleConfig};
+use crate::sampling::{RawTokenLogprob, Rng, SampleConfig, SamplingExtras};
 use crate::{Engine, GenOpts, IncrementalDecoder, valid_effort};
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc;
+use std::sync::{Arc, LazyLock, mpsc};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const DEFAULT_MODEL_ID: &str = "qwen4-35b-a3b";
@@ -369,6 +369,267 @@ fn extract_stop_seqs(body: &Value) -> Result<Vec<String>, String> {
     }
 }
 
+const MAX_TOP_LOGPROBS: u64 = 20;
+const MAX_PENALTY: f64 = 2.0;
+const MAX_LOGIT_BIAS: f64 = 100.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResponseFormat {
+    Text,
+    JsonObject,
+}
+
+fn extract_response_format(body: &Value) -> Result<ResponseFormat, String> {
+    match body.get("response_format") {
+        None | Some(Value::Null) => Ok(ResponseFormat::Text),
+        Some(Value::Object(map)) => match map.get("type").and_then(Value::as_str) {
+            Some("text") => Ok(ResponseFormat::Text),
+            Some("json_object") => Ok(ResponseFormat::JsonObject),
+            Some("json_schema") => Err("response_format の json_schema は未対応です (type は text または json_object を指定してください)".into()),
+            Some(other) => Err(format!("未対応の response_format.type: {other} (text または json_object を指定してください)")),
+            None => Err("response_format に type がありません".into()),
+        },
+        _ => Err("response_format はオブジェクトで指定してください".into()),
+    }
+}
+
+fn validate_json_object(text: &str) -> Result<(), String> {
+    match serde_json::from_str::<Value>(text.trim()) {
+        Ok(Value::Object(_)) => Ok(()),
+        Ok(_) => Err("response_format=json_object が指定されましたが、出力が JSON オブジェクトではありません".into()),
+        Err(e) => Err(format!("response_format=json_object が指定されましたが、出力が有効な JSON ではありません: {e}")),
+    }
+}
+
+fn extract_penalty(body: &Value, name: &str) -> Result<f32, String> {
+    match body.get(name) {
+        None | Some(Value::Null) => Ok(0.0),
+        Some(v) => {
+            let x = v
+                .as_f64()
+                .filter(|x| x.is_finite() && (-MAX_PENALTY..=MAX_PENALTY).contains(x))
+                .ok_or_else(|| format!("{name} は -{MAX_PENALTY:.1}〜{MAX_PENALTY:.1} の数値で指定してください"))?;
+            Ok(x as f32)
+        }
+    }
+}
+
+fn extract_logit_bias(body: &Value) -> Result<Vec<(u32, f32)>, String> {
+    match body.get("logit_bias") {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Object(map)) => {
+            let mut out = Vec::with_capacity(map.len());
+            for (k, val) in map {
+                let id: u32 = k.parse().map_err(|_| format!("logit_bias のトークン ID {k} は 0〜{} の整数で指定してください", crate::model::VOCAB - 1))?;
+                if (id as usize) >= crate::model::VOCAB {
+                    return Err(format!("logit_bias のトークン ID {id} が語彙数 ({}) を超えています", crate::model::VOCAB));
+                }
+                let bias = val
+                    .as_f64()
+                    .filter(|x| x.is_finite() && (-MAX_LOGIT_BIAS..=MAX_LOGIT_BIAS).contains(x))
+                    .ok_or_else(|| format!("logit_bias[{k}] は -{MAX_LOGIT_BIAS:.1}〜{MAX_LOGIT_BIAS:.1} の数値で指定してください"))?
+                    as f32;
+                if bias != 0.0 {
+                    out.push((id, bias));
+                }
+            }
+            out.sort_unstable_by_key(|&(id, _)| id);
+            Ok(out)
+        }
+        _ => Err("logit_bias はオブジェクトで指定してください".into()),
+    }
+}
+
+fn extract_chat_logprobs(body: &Value) -> Result<Option<usize>, String> {
+    let logprobs = match body.get("logprobs") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        _ => return Err("logprobs は真偽値で指定してください".into()),
+    };
+    let top_k = match body.get("top_logprobs") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let k = v.as_u64().filter(|&k| k <= MAX_TOP_LOGPROBS).ok_or_else(|| format!("top_logprobs は 0〜{MAX_TOP_LOGPROBS} の整数で指定してください"))?;
+            if !logprobs {
+                return Err("top_logprobs を使うには logprobs: true を指定してください".into());
+            }
+            Some(k as usize)
+        }
+    };
+    Ok(logprobs.then(|| top_k.unwrap_or(0)))
+}
+
+fn extract_completion_logprobs(body: &Value) -> Result<Option<usize>, String> {
+    let opt_top = match body.get("top_logprobs") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            Some(v.as_u64().filter(|&k| k <= MAX_TOP_LOGPROBS).ok_or_else(|| format!("top_logprobs は 0〜{MAX_TOP_LOGPROBS} の整数で指定してください"))?
+                as usize)
+        }
+    };
+    match body.get("logprobs") {
+        None | Some(Value::Null) | Some(Value::Bool(false)) => {
+            if opt_top.is_some() {
+                return Err("top_logprobs を使うには logprobs を有効にしてください".into());
+            }
+            Ok(None)
+        }
+        Some(Value::Bool(true)) => Ok(Some(opt_top.unwrap_or(0))),
+        Some(v) => {
+            let k = v
+                .as_u64()
+                .filter(|&k| k <= MAX_TOP_LOGPROBS)
+                .ok_or_else(|| format!("logprobs は 0〜{MAX_TOP_LOGPROBS} の整数または真偽値で指定してください"))? as usize;
+            Ok(Some(opt_top.unwrap_or(k)))
+        }
+    }
+}
+
+/// GPT-2 ByteLevel BPE の文字 → 元バイト逆引き表
+static GPT2_CHAR_TO_BYTE: LazyLock<HashMap<char, u8>> = LazyLock::new(|| {
+    let mut map = HashMap::with_capacity(256);
+    let mut extra = 0u32;
+    for b in 0u8..=255 {
+        let direct = (b'!'..=b'~').contains(&b) || (0xA1..=0xAC).contains(&b) || b >= 0xAE;
+        let ch = if direct {
+            char::from(b)
+        } else {
+            let c = char::from_u32(256 + extra).unwrap();
+            extra += 1;
+            c
+        };
+        map.insert(ch, b);
+    }
+    map
+});
+
+fn decode_token_repr(tok: &tokenizers::Tokenizer, id: u32) -> (String, Option<Vec<u8>>) {
+    if id >= crate::model::EOS {
+        let s = tok.id_to_token(id).unwrap_or_else(|| format!("<|{id}|>"));
+        return (s, None);
+    }
+    if let Some(piece) = tok.id_to_token(id) {
+        let mut raw = Vec::with_capacity(piece.len());
+        let mut all_mapped = true;
+        for ch in piece.chars() {
+            if let Some(&b) = GPT2_CHAR_TO_BYTE.get(&ch) {
+                raw.push(b);
+            } else {
+                all_mapped = false;
+                break;
+            }
+        }
+        if all_mapped {
+            let text = match std::str::from_utf8(&raw) {
+                Ok(s) => s.to_string(),
+                Err(_) => raw.iter().map(|b| format!("\\x{b:02x}")).collect(),
+            };
+            return (text, Some(raw));
+        }
+    }
+    let s = tok.decode(&[id], false).unwrap_or_default();
+    let bytes = s.as_bytes().to_vec();
+    (s, Some(bytes))
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct TokenCandidate {
+    id: u32,
+    token: String,
+    bytes: Option<Vec<u8>>,
+    logprob: f64,
+}
+
+impl TokenCandidate {
+    fn from_id(tok: &tokenizers::Tokenizer, id: u32, logprob: f64) -> Self {
+        let (token, bytes) = decode_token_repr(tok, id);
+        Self { id, token, bytes, logprob }
+    }
+
+    fn to_json(&self) -> Value {
+        json!({
+            "token": self.token,
+            "logprob": self.logprob,
+            "bytes": self.bytes,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct TokenLogprob {
+    chosen: TokenCandidate,
+    top: Vec<TokenCandidate>,
+}
+
+impl TokenLogprob {
+    fn from_raw(tok: &tokenizers::Tokenizer, raw: RawTokenLogprob) -> Self {
+        let chosen = TokenCandidate::from_id(tok, raw.token_id, raw.logprob);
+        let top = raw.top_candidates.into_iter().map(|(id, lp)| TokenCandidate::from_id(tok, id, lp)).collect();
+        Self { chosen, top }
+    }
+
+    fn to_json(&self) -> Value {
+        let top: Vec<Value> = self.top.iter().map(TokenCandidate::to_json).collect();
+        json!({
+            "token": self.chosen.token,
+            "logprob": self.chosen.logprob,
+            "bytes": self.chosen.bytes,
+            "top_logprobs": top,
+        })
+    }
+}
+
+fn format_chat_choice_logprobs(content: &[TokenLogprob], reasoning: &[TokenLogprob]) -> Value {
+    let mut obj = json!({
+        "content": content.iter().map(TokenLogprob::to_json).collect::<Vec<_>>(),
+    });
+    if !reasoning.is_empty() {
+        obj["reasoning_content"] = json!(reasoning.iter().map(TokenLogprob::to_json).collect::<Vec<_>>());
+    }
+    obj
+}
+
+fn format_chat_stream_logprobs(is_reasoning: bool, lps: &[TokenLogprob]) -> Value {
+    if is_reasoning {
+        json!({
+            "content": Value::Null,
+            "reasoning_content": lps.iter().map(TokenLogprob::to_json).collect::<Vec<_>>(),
+        })
+    } else {
+        json!({
+            "content": lps.iter().map(TokenLogprob::to_json).collect::<Vec<_>>(),
+        })
+    }
+}
+
+fn format_completion_logprobs(lps: &[TokenLogprob], text_offset: &mut usize) -> Value {
+    let mut tokens = Vec::with_capacity(lps.len());
+    let mut token_logprobs = Vec::with_capacity(lps.len());
+    let mut top_logprobs = Vec::with_capacity(lps.len());
+    let mut offsets = Vec::with_capacity(lps.len());
+    for lp in lps {
+        offsets.push(*text_offset);
+        *text_offset += lp.chosen.token.chars().count();
+        tokens.push(lp.chosen.token.clone());
+        token_logprobs.push(lp.chosen.logprob);
+        let mut map = serde_json::Map::with_capacity(lp.top.len().max(1));
+        if lp.top.is_empty() {
+            map.insert(lp.chosen.token.clone(), json!(lp.chosen.logprob));
+        } else {
+            for c in &lp.top {
+                map.entry(c.token.clone()).or_insert_with(|| json!(c.logprob));
+            }
+        }
+        top_logprobs.push(Value::Object(map));
+    }
+    json!({
+        "tokens": tokens,
+        "token_logprobs": token_logprobs,
+        "top_logprobs": top_logprobs,
+        "text_offset": offsets,
+    })
+}
+
 fn extract_text_content(val: Option<&Value>) -> Result<String, String> {
     match val {
         None | Some(Value::Null) => Ok(String::new()),
@@ -459,6 +720,11 @@ struct InferenceRequest {
     effort: String,
     max_tokens: usize,
     sample: SampleConfig,
+    presence_penalty: f32,
+    frequency_penalty: f32,
+    logit_bias: Vec<(u32, f32)>,
+    response_format: ResponseFormat,
+    top_logprobs: Option<usize>,
     stream: bool,
     include_usage: bool,
     stop_seqs: Vec<String>,
@@ -478,11 +744,32 @@ fn parse_chat_request(body: &[u8], default_effort: &str, default_max: usize, max
     let effort = extract_effort(&v, default_effort)?;
     let max_tokens = extract_max_tokens(&v, default_max, max_ctx)?;
     let sample = extract_sampling(&v, default_sample)?;
+    let presence_penalty = extract_penalty(&v, "presence_penalty")?;
+    let frequency_penalty = extract_penalty(&v, "frequency_penalty")?;
+    let logit_bias = extract_logit_bias(&v)?;
+    let response_format = extract_response_format(&v)?;
+    let top_logprobs = extract_chat_logprobs(&v)?;
     let stream = v.get("stream").and_then(Value::as_bool).unwrap_or(false);
     let include_usage = v.get("stream_options").and_then(|o| o.get("include_usage")).and_then(Value::as_bool).unwrap_or(false);
     let stop_seqs = extract_stop_seqs(&v)?;
     let (prompt_text, sys_prefix_bytes) = render_chat_messages_with_sys_end(messages, &effort)?;
-    Ok(InferenceRequest { kind: EndpointKind::Chat, model_id, prompt_text, sys_prefix_bytes, effort, max_tokens, sample, stream, include_usage, stop_seqs })
+    Ok(InferenceRequest {
+        kind: EndpointKind::Chat,
+        model_id,
+        prompt_text,
+        sys_prefix_bytes,
+        effort,
+        max_tokens,
+        sample,
+        presence_penalty,
+        frequency_penalty,
+        logit_bias,
+        response_format,
+        top_logprobs,
+        stream,
+        include_usage,
+        stop_seqs,
+    })
 }
 
 fn parse_completion_request(body: &[u8], default_max: usize, max_ctx: usize, default_sample: SampleConfig) -> Result<InferenceRequest, String> {
@@ -498,6 +785,11 @@ fn parse_completion_request(body: &[u8], default_max: usize, max_ctx: usize, def
     }
     let max_tokens = extract_max_tokens(&v, default_max, max_ctx)?;
     let sample = extract_sampling(&v, default_sample)?;
+    let presence_penalty = extract_penalty(&v, "presence_penalty")?;
+    let frequency_penalty = extract_penalty(&v, "frequency_penalty")?;
+    let logit_bias = extract_logit_bias(&v)?;
+    let response_format = extract_response_format(&v)?;
+    let top_logprobs = extract_completion_logprobs(&v)?;
     let stream = v.get("stream").and_then(Value::as_bool).unwrap_or(false);
     let include_usage = v.get("stream_options").and_then(|o| o.get("include_usage")).and_then(Value::as_bool).unwrap_or(false);
     let stop_seqs = extract_stop_seqs(&v)?;
@@ -509,6 +801,11 @@ fn parse_completion_request(body: &[u8], default_max: usize, max_ctx: usize, def
         effort: "off".into(),
         max_tokens,
         sample,
+        presence_penalty,
+        frequency_penalty,
+        logit_bias,
+        response_format,
+        top_logprobs,
         stream,
         include_usage,
         stop_seqs,
@@ -556,7 +853,17 @@ fn floor_char_boundary(s: &str, mut idx: usize) -> usize {
     idx
 }
 
+struct EmitterOutput {
+    reasoning: String,
+    content: String,
+    reasoning_lps: Vec<TokenLogprob>,
+    content_lps: Vec<TokenLogprob>,
+    stopped_by_seq: bool,
+    aborted: bool,
+}
+
 struct EmitterState<'a> {
+    tok: &'a tokenizers::Tokenizer,
     dec: IncrementalDecoder<'a>,
     in_think: bool,
     think_buf: String,
@@ -565,21 +872,27 @@ struct EmitterState<'a> {
     content_sent: usize,
     stop_seqs: &'a [String],
     max_stop_len: usize,
+    pending_lps: Vec<TokenLogprob>,
+    held_think_lps: Vec<(usize, usize, TokenLogprob)>,
+    held_content_lps: Vec<(usize, TokenLogprob)>,
+    reasoning_lps: Vec<TokenLogprob>,
+    content_lps: Vec<TokenLogprob>,
     stopped_by_seq: bool,
     aborted: bool,
 }
 
-/// 生成トークン列を O(1) 増分デコード・UTF-8 境界・`</think>` 分離・カスタム stop 文字列を守りながらゼロコピー送出する。
+/// 生成トークン列を O(1) 増分デコード・UTF-8 境界・`</think>` 分離・カスタム stop 文字列・トークン別 logprobs を守りながら送出する。
 struct TokenEmitter<'a, F> {
     st: EmitterState<'a>,
     on_delta: F,
 }
 
-impl<'a, F: FnMut(bool, &str) -> bool> TokenEmitter<'a, F> {
+impl<'a, F: FnMut(bool, &str, &[TokenLogprob]) -> bool> TokenEmitter<'a, F> {
     fn new(tok: &'a tokenizers::Tokenizer, in_think: bool, stop_seqs: &'a [String], on_delta: F) -> Self {
         let max_stop_len = stop_seqs.iter().map(String::len).max().unwrap_or(0);
         Self {
             st: EmitterState {
+                tok,
                 dec: IncrementalDecoder::new(tok),
                 in_think,
                 think_buf: String::new(),
@@ -588,6 +901,11 @@ impl<'a, F: FnMut(bool, &str) -> bool> TokenEmitter<'a, F> {
                 content_sent: 0,
                 stop_seqs,
                 max_stop_len,
+                pending_lps: Vec::new(),
+                held_think_lps: Vec::new(),
+                held_content_lps: Vec::new(),
+                reasoning_lps: Vec::new(),
+                content_lps: Vec::new(),
                 stopped_by_seq: false,
                 aborted: false,
             },
@@ -595,65 +913,103 @@ impl<'a, F: FnMut(bool, &str) -> bool> TokenEmitter<'a, F> {
         }
     }
 
-    fn push(&mut self, id: u32) -> bool {
+    fn push_with_lp(&mut self, id: u32, raw_lp: Option<RawTokenLogprob>) -> bool {
+        if let Some(raw) = raw_lp {
+            self.st.pending_lps.push(TokenLogprob::from_raw(self.st.tok, raw));
+        }
         let Some(delta) = self.st.dec.push(id) else {
             return true;
         };
-        self.push_text(&delta)
+        let batch = std::mem::take(&mut self.st.pending_lps);
+        self.push_text_with_lps(&delta, batch)
     }
 
+    #[cfg(test)]
+    fn push(&mut self, id: u32) -> bool {
+        self.push_with_lp(id, None)
+    }
+
+    #[cfg(test)]
     fn push_text(&mut self, delta: &str) -> bool {
+        self.push_text_with_lps(delta, Vec::new())
+    }
+
+    fn push_text_with_lps(&mut self, delta: &str, batch_lps: Vec<TokenLogprob>) -> bool {
         if delta.is_empty() {
             return true;
         }
         if self.st.in_think {
+            let start = self.st.think_buf.len();
             self.st.think_buf.push_str(delta);
+            let end = self.st.think_buf.len();
+            for lp in batch_lps {
+                self.st.held_think_lps.push((start, end, lp));
+            }
             const CLOSE: &str = "</think>";
             let search_from = floor_char_boundary(&self.st.think_buf, self.st.think_sent.saturating_sub(CLOSE.len()));
             if let Some(rel) = self.st.think_buf[search_from..].find(CLOSE) {
                 let close_pos = search_from + rel;
-                if close_pos > self.st.think_sent {
+                let close_end = close_pos + CLOSE.len();
+                let mut pre_lps = Vec::new();
+                let mut post_lps = Vec::new();
+                for (s, e, lp) in std::mem::take(&mut self.st.held_think_lps) {
+                    if s < close_pos {
+                        pre_lps.push(lp);
+                    } else if e > close_end {
+                        post_lps.push(lp);
+                    }
+                }
+                if close_pos > self.st.think_sent || !pre_lps.is_empty() {
                     let tail = &self.st.think_buf[self.st.think_sent..close_pos];
                     self.st.think_sent = close_pos;
-                    if !(self.on_delta)(true, tail) {
+                    self.st.reasoning_lps.extend(pre_lps.iter().cloned());
+                    if (!tail.is_empty() || !pre_lps.is_empty()) && !(self.on_delta)(true, tail, &pre_lps) {
                         self.st.aborted = true;
                         return false;
                     }
                 }
                 self.st.in_think = false;
-                let after = self.st.think_buf[close_pos + CLOSE.len()..].to_string();
+                let after = self.st.think_buf[close_end..].to_string();
                 self.st.think_buf.truncate(close_pos);
-                return self.push_content(&after);
+                return self.push_content_with_lps(&after, post_lps);
             }
             let hold = partial_suffix_match(&self.st.think_buf, CLOSE);
             let safe_end = floor_char_boundary(&self.st.think_buf, self.st.think_buf.len().saturating_sub(hold));
             if safe_end > self.st.think_sent {
+                let split = self.st.held_think_lps.partition_point(|&(s, _, _)| s < safe_end);
+                let emit_lps: Vec<TokenLogprob> = self.st.held_think_lps.drain(..split).map(|(_, _, lp)| lp).collect();
+                self.st.reasoning_lps.extend(emit_lps.iter().cloned());
                 let piece = &self.st.think_buf[self.st.think_sent..safe_end];
                 self.st.think_sent = safe_end;
-                if !(self.on_delta)(true, piece) {
+                if !(self.on_delta)(true, piece, &emit_lps) {
                     self.st.aborted = true;
                     return false;
                 }
             }
             true
         } else {
-            self.push_content(delta)
+            self.push_content_with_lps(delta, batch_lps)
         }
     }
 
-    fn push_content(&mut self, delta: &str) -> bool {
+    fn push_content_with_lps(&mut self, delta: &str, batch_lps: Vec<TokenLogprob>) -> bool {
         if delta.is_empty() {
             return true;
         }
+        let start = self.st.content_buf.len();
         self.st.content_buf.push_str(delta);
         if self.st.stop_seqs.is_empty() {
+            self.st.content_lps.extend(batch_lps.iter().cloned());
             let piece = &self.st.content_buf[self.st.content_sent..];
             self.st.content_sent = self.st.content_buf.len();
-            if !(self.on_delta)(false, piece) {
+            if !(self.on_delta)(false, piece, &batch_lps) {
                 self.st.aborted = true;
                 return false;
             }
             return true;
+        }
+        for lp in batch_lps {
+            self.st.held_content_lps.push((start, lp));
         }
         let search_from = floor_char_boundary(&self.st.content_buf, self.st.content_sent.saturating_sub(self.st.max_stop_len));
         let mut earliest: Option<usize> = None;
@@ -664,10 +1020,14 @@ impl<'a, F: FnMut(bool, &str) -> bool> TokenEmitter<'a, F> {
             }
         }
         if let Some(hit) = earliest {
-            if hit > self.st.content_sent {
+            let split = self.st.held_content_lps.partition_point(|&(s, _)| s < hit);
+            let emit_lps: Vec<TokenLogprob> = self.st.held_content_lps.drain(..split).map(|(_, lp)| lp).collect();
+            self.st.held_content_lps.clear();
+            self.st.content_lps.extend(emit_lps.iter().cloned());
+            if hit > self.st.content_sent || !emit_lps.is_empty() {
                 let piece = &self.st.content_buf[self.st.content_sent..hit];
                 self.st.content_sent = hit;
-                if !(self.on_delta)(false, piece) {
+                if (!piece.is_empty() || !emit_lps.is_empty()) && !(self.on_delta)(false, piece, &emit_lps) {
                     self.st.aborted = true;
                 }
             }
@@ -677,9 +1037,12 @@ impl<'a, F: FnMut(bool, &str) -> bool> TokenEmitter<'a, F> {
         }
         let safe_end = floor_char_boundary(&self.st.content_buf, self.st.content_buf.len().saturating_sub(self.st.max_stop_len - 1));
         if safe_end > self.st.content_sent {
+            let split = self.st.held_content_lps.partition_point(|&(s, _)| s < safe_end);
+            let emit_lps: Vec<TokenLogprob> = self.st.held_content_lps.drain(..split).map(|(_, lp)| lp).collect();
+            self.st.content_lps.extend(emit_lps.iter().cloned());
             let piece = &self.st.content_buf[self.st.content_sent..safe_end];
             self.st.content_sent = safe_end;
-            if !(self.on_delta)(false, piece) {
+            if !(self.on_delta)(false, piece, &emit_lps) {
                 self.st.aborted = true;
                 return false;
             }
@@ -687,29 +1050,46 @@ impl<'a, F: FnMut(bool, &str) -> bool> TokenEmitter<'a, F> {
         true
     }
 
-    fn finish(mut self) -> (String, String, bool, bool) {
-        if !self.st.aborted
-            && !self.st.stopped_by_seq
-            && let Some(tail) = self.st.dec.finish()
-        {
-            let _ = self.push_text(&tail);
+    fn finish_output(mut self) -> EmitterOutput {
+        if !self.st.aborted && !self.st.stopped_by_seq {
+            let pending = std::mem::take(&mut self.st.pending_lps);
+            if let Some(tail) = self.st.dec.finish() {
+                let _ = self.push_text_with_lps(&tail, pending);
+            }
         }
         if !self.st.aborted && !self.st.stopped_by_seq {
-            if self.st.in_think && self.st.think_sent < self.st.think_buf.len() {
+            if self.st.in_think && (self.st.think_sent < self.st.think_buf.len() || !self.st.held_think_lps.is_empty()) {
+                let emit_lps: Vec<TokenLogprob> = self.st.held_think_lps.drain(..).map(|(_, _, lp)| lp).collect();
+                self.st.reasoning_lps.extend(emit_lps.iter().cloned());
                 let rest = &self.st.think_buf[self.st.think_sent..];
                 self.st.think_sent = self.st.think_buf.len();
-                if !(self.on_delta)(true, rest) {
+                if (!rest.is_empty() || !emit_lps.is_empty()) && !(self.on_delta)(true, rest, &emit_lps) {
                     self.st.aborted = true;
                 }
-            } else if !self.st.in_think && self.st.content_sent < self.st.content_buf.len() {
+            } else if !self.st.in_think && (self.st.content_sent < self.st.content_buf.len() || !self.st.held_content_lps.is_empty()) {
+                let emit_lps: Vec<TokenLogprob> = self.st.held_content_lps.drain(..).map(|(_, lp)| lp).collect();
+                self.st.content_lps.extend(emit_lps.iter().cloned());
                 let rest = &self.st.content_buf[self.st.content_sent..];
                 self.st.content_sent = self.st.content_buf.len();
-                if !(self.on_delta)(false, rest) {
+                if (!rest.is_empty() || !emit_lps.is_empty()) && !(self.on_delta)(false, rest, &emit_lps) {
                     self.st.aborted = true;
                 }
             }
         }
-        (self.st.think_buf, self.st.content_buf, self.st.stopped_by_seq, self.st.aborted)
+        EmitterOutput {
+            reasoning: self.st.think_buf,
+            content: self.st.content_buf,
+            reasoning_lps: self.st.reasoning_lps,
+            content_lps: self.st.content_lps,
+            stopped_by_seq: self.st.stopped_by_seq,
+            aborted: self.st.aborted,
+        }
+    }
+
+    #[cfg(test)]
+    fn finish(self) -> (String, String, bool, bool) {
+        let out = self.finish_output();
+        (out.reasoning, out.content, out.stopped_by_seq, out.aborted)
     }
 }
 
@@ -813,32 +1193,80 @@ impl ServerState {
             EndpointKind::Completion => format!("cmpl-{seq}"),
         };
         let in_think = matches!(req.kind, EndpointKind::Chat) && req.effort != "off";
+        let want_logprobs = req.top_logprobs.is_some();
+        let defer_sse = req.stream && req.response_format == ResponseFormat::JsonObject;
+        let mut deferred_chunks: Vec<Value> = Vec::new();
 
         if req.stream {
-            if start_sse(&mut stream).is_err() {
+            if !defer_sse && start_sse(&mut stream).is_err() {
                 return;
             }
             if matches!(req.kind, EndpointKind::Chat) {
+                let mut first_choice = json!({"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": Value::Null});
+                if want_logprobs {
+                    first_choice["logprobs"] = Value::Null;
+                }
                 let first_chunk = json!({
                     "id": &req_id,
                     "object": "chat.completion.chunk",
                     "created": created,
                     "model": &req.model_id,
-                    "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": Value::Null}]
+                    "choices": [first_choice]
                 });
-                if send_sse_json(&mut stream, &first_chunk).is_err() {
+                if defer_sse {
+                    deferred_chunks.push(first_chunk);
+                } else if send_sse_json(&mut stream, &first_chunk).is_err() {
                     return;
                 }
             }
         }
 
         let streaming = req.stream;
-        let mut sse_writer = streaming.then(|| SseDeltaWriter::new(req.kind, &req_id, created, &req.model_id));
-        let mut emitter = TokenEmitter::new(&self.tok, in_think, &req.stop_seqs, |is_reasoning, piece| {
-            if !streaming || piece.is_empty() {
+        let use_fast_sse = streaming && !defer_sse && !want_logprobs;
+        let mut sse_writer = use_fast_sse.then(|| SseDeltaWriter::new(req.kind, &req_id, created, &req.model_id));
+        let mut stream_text_offset = 0usize;
+        let mut emitter = TokenEmitter::new(&self.tok, in_think, &req.stop_seqs, |is_reasoning, piece, lps| {
+            if !streaming || (piece.is_empty() && (!want_logprobs || lps.is_empty())) {
                 return true;
             }
-            sse_writer.as_mut().unwrap().write_delta(&mut stream, is_reasoning, piece).is_ok()
+            if let Some(sw) = sse_writer.as_mut() {
+                return sw.write_delta(&mut stream, is_reasoning, piece).is_ok();
+            }
+            let chunk = match req.kind {
+                EndpointKind::Chat => {
+                    let delta = if is_reasoning { json!({"reasoning_content": piece}) } else { json!({"content": piece}) };
+                    let mut choice = json!({"index": 0, "delta": delta, "finish_reason": Value::Null});
+                    if want_logprobs {
+                        choice["logprobs"] = format_chat_stream_logprobs(is_reasoning, lps);
+                    }
+                    json!({
+                        "id": &req_id,
+                        "object": "chat.completion.chunk",
+                        "created": created,
+                        "model": &req.model_id,
+                        "choices": [choice]
+                    })
+                }
+                EndpointKind::Completion => {
+                    let mut choice = json!({"index": 0, "text": piece, "finish_reason": Value::Null});
+                    if want_logprobs {
+                        choice["logprobs"] = format_completion_logprobs(lps, &mut stream_text_offset);
+                    }
+                    json!({
+                        "id": &req_id,
+                        "object": "text_completion",
+                        "created": created,
+                        "model": &req.model_id,
+                        "choices": [choice]
+                    })
+                }
+            };
+            if defer_sse {
+                deferred_chunks.push(chunk);
+                true
+            } else {
+                send_sse_json(&mut stream, &chunk).is_ok()
+            }
         });
 
         // Prefill 直後 (生成トークン確定前) にプロンプト末尾チェックポイントを保存するためのスロットを事前確保
@@ -858,18 +1286,24 @@ impl ServerState {
         };
         let mut saved_ckpt: Option<StateCheckpoint> = None;
 
+        let extras = SamplingExtras {
+            presence_penalty: req.presence_penalty,
+            frequency_penalty: req.frequency_penalty,
+            logit_bias: &req.logit_bias,
+            top_logprobs: req.top_logprobs,
+        };
         let mut rng = Rng::new(req.sample.seed);
-        let overlap_single = req.stop_seqs.is_empty();
+        let overlap_single = req.stop_seqs.is_empty() && !extras.needs_exact_logits();
         let res = self.eng.generate_with_hook(
             feed_ids,
-            GenOpts { stops: &self.stops, max_new: req.max_tokens, sample: req.sample, overlap_single },
+            GenOpts { stops: &self.stops, max_new: req.max_tokens, sample: req.sample, extras, overlap_single },
             &mut rng,
             |g| {
                 if want_prompt_ckpt {
                     saved_ckpt = Some(g.save_checkpoint(prompt_ids.clone(), pending_reuse.take()));
                 }
             },
-            |tk| emitter.push(tk),
+            |tk, lp| emitter.push_with_lp(tk, lp),
         );
         self.cached_ids.extend_from_slice(&res.committed);
         debug_assert_eq!(self.cached_ids.len(), self.eng.pos());
@@ -882,7 +1316,7 @@ impl ServerState {
             self.ckpt_pool.push(unused);
         }
 
-        let (reasoning, content, stopped_by_seq, aborted) = emitter.finish();
+        let EmitterOutput { reasoning, content, reasoning_lps, content_lps, stopped_by_seq, aborted } = emitter.finish_output();
         let finish_reason = if stopped_by_seq || res.hit_stop_tok {
             "stop"
         } else if res.gen_toks >= req.max_tokens || res.hit_ctx_limit {
@@ -890,6 +1324,14 @@ impl ServerState {
         } else {
             "stop"
         };
+
+        if req.response_format == ResponseFormat::JsonObject
+            && (!req.stream || !aborted)
+            && let Err(msg) = validate_json_object(&content)
+        {
+            send_error(&mut stream, 400, "Bad Request", "invalid_request_error", &msg);
+            return;
+        }
 
         let prompt_tokens = prompt_ids.len();
         let completion_tokens = res.gen_toks;
@@ -901,21 +1343,43 @@ impl ServerState {
 
         if req.stream {
             if !aborted {
+                if defer_sse {
+                    if start_sse(&mut stream).is_err() {
+                        return;
+                    }
+                    for chunk in &deferred_chunks {
+                        if send_sse_json(&mut stream, chunk).is_err() {
+                            return;
+                        }
+                    }
+                }
                 let end_chunk = match req.kind {
-                    EndpointKind::Chat => json!({
-                        "id": &req_id,
-                        "object": "chat.completion.chunk",
-                        "created": created,
-                        "model": &req.model_id,
-                        "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}]
-                    }),
-                    EndpointKind::Completion => json!({
-                        "id": &req_id,
-                        "object": "text_completion",
-                        "created": created,
-                        "model": &req.model_id,
-                        "choices": [{"index": 0, "text": "", "finish_reason": finish_reason}]
-                    }),
+                    EndpointKind::Chat => {
+                        let mut choice = json!({"index": 0, "delta": {}, "finish_reason": finish_reason});
+                        if want_logprobs {
+                            choice["logprobs"] = Value::Null;
+                        }
+                        json!({
+                            "id": &req_id,
+                            "object": "chat.completion.chunk",
+                            "created": created,
+                            "model": &req.model_id,
+                            "choices": [choice]
+                        })
+                    }
+                    EndpointKind::Completion => {
+                        let mut choice = json!({"index": 0, "text": "", "finish_reason": finish_reason});
+                        if want_logprobs {
+                            choice["logprobs"] = Value::Null;
+                        }
+                        json!({
+                            "id": &req_id,
+                            "object": "text_completion",
+                            "created": created,
+                            "model": &req.model_id,
+                            "choices": [choice]
+                        })
+                    }
                 };
                 if send_sse_json(&mut stream, &end_chunk).is_ok() {
                     if req.include_usage {
@@ -945,23 +1409,33 @@ impl ServerState {
                     if !reasoning.is_empty() {
                         msg["reasoning_content"] = Value::String(reasoning);
                     }
+                    let mut choice = json!({"index": 0, "message": msg, "finish_reason": finish_reason});
+                    if want_logprobs {
+                        choice["logprobs"] = format_chat_choice_logprobs(&content_lps, &reasoning_lps);
+                    }
                     json!({
                         "id": &req_id,
                         "object": "chat.completion",
                         "created": created,
                         "model": &req.model_id,
-                        "choices": [{"index": 0, "message": msg, "finish_reason": finish_reason}],
+                        "choices": [choice],
                         "usage": usage
                     })
                 }
-                EndpointKind::Completion => json!({
-                    "id": &req_id,
-                    "object": "text_completion",
-                    "created": created,
-                    "model": &req.model_id,
-                    "choices": [{"index": 0, "text": content, "finish_reason": finish_reason}],
-                    "usage": usage
-                }),
+                EndpointKind::Completion => {
+                    let mut choice = json!({"index": 0, "text": content, "finish_reason": finish_reason});
+                    if want_logprobs {
+                        choice["logprobs"] = format_completion_logprobs(&content_lps, &mut 0);
+                    }
+                    json!({
+                        "id": &req_id,
+                        "object": "text_completion",
+                        "created": created,
+                        "model": &req.model_id,
+                        "choices": [choice],
+                        "usage": usage
+                    })
+                }
             };
             send_json(&mut stream, 200, "OK", &resp);
         }
@@ -1201,7 +1675,7 @@ mod tests {
         let stops = vec!["END".to_string()];
         let mut streamed_r = String::new();
         let mut streamed_c = String::new();
-        let mut emitter = TokenEmitter::new(&tok, true, &stops, |is_r, piece| {
+        let mut emitter = TokenEmitter::new(&tok, true, &stops, |is_r, piece, _| {
             if is_r {
                 streamed_r.push_str(piece);
             } else {
@@ -1233,7 +1707,7 @@ mod tests {
         let tok = tokenizers::Tokenizer::from_file(path).unwrap();
         let mut streamed_r = String::new();
         let mut streamed_c = String::new();
-        let mut emitter = TokenEmitter::new(&tok, true, &[], |is_r, piece| {
+        let mut emitter = TokenEmitter::new(&tok, true, &[], |is_r, piece, _| {
             if is_r {
                 streamed_r.push_str(piece);
             } else {
@@ -1249,6 +1723,110 @@ mod tests {
         assert_eq!(c, "最終回答です");
         assert_eq!(streamed_r, "日本語の思考");
         assert_eq!(streamed_c, "最終回答です");
+    }
+
+    #[test]
+    fn openai_penalties_logit_bias_response_format_and_logprobs_validation() {
+        // 1. presence_penalty / frequency_penalty (-2.0..=2.0)
+        assert_eq!(extract_penalty(&json!({}), "presence_penalty").unwrap(), 0.0);
+        assert_eq!(extract_penalty(&json!({"presence_penalty": -2.0}), "presence_penalty").unwrap(), -2.0);
+        assert_eq!(extract_penalty(&json!({"frequency_penalty": 1.25}), "frequency_penalty").unwrap(), 1.25);
+        assert!(extract_penalty(&json!({"presence_penalty": 2.01}), "presence_penalty").is_err());
+        assert!(extract_penalty(&json!({"frequency_penalty": -2.5}), "frequency_penalty").is_err());
+        assert!(extract_penalty(&json!({"presence_penalty": "0.5"}), "presence_penalty").is_err());
+
+        // 2. logit_bias (0..VOCAB, -100.0..=100.0, zero filtered, sorted by id)
+        let lb = extract_logit_bias(&json!({"logit_bias": {"248044": -100.0, "10": 12.5, "5": 0.0}})).unwrap();
+        assert_eq!(lb, vec![(10, 12.5), (248044, -100.0)]);
+        assert!(extract_logit_bias(&json!({"logit_bias": {"248320": 1.0}})).is_err());
+        assert!(extract_logit_bias(&json!({"logit_bias": {"-1": 1.0}})).is_err());
+        assert!(extract_logit_bias(&json!({"logit_bias": {"10": 100.1}})).is_err());
+        assert!(extract_logit_bias(&json!({"logit_bias": [1, 2]})).is_err());
+
+        // 3. response_format (text / json_object, explicit HTTP 400 error on json_schema)
+        assert_eq!(extract_response_format(&json!({})).unwrap(), ResponseFormat::Text);
+        assert_eq!(extract_response_format(&json!({"response_format": {"type": "text"}})).unwrap(), ResponseFormat::Text);
+        assert_eq!(extract_response_format(&json!({"response_format": {"type": "json_object"}})).unwrap(), ResponseFormat::JsonObject);
+        let schema_err = extract_response_format(&json!({"response_format": {"type": "json_schema", "json_schema": {"name": "x"}}}));
+        assert!(schema_err.is_err());
+        assert!(extract_response_format(&json!({"response_format": "json_object"})).is_err());
+
+        // 4. validate_json_object
+        assert!(validate_json_object("  {\"answer\": 42, \"ok\": true}\n").is_ok());
+        assert!(validate_json_object("[1, 2, 3]").is_err());
+        assert!(validate_json_object("\"hello\"").is_err());
+        assert!(validate_json_object("{broken").is_err());
+
+        // 5. chat & completion logprobs / top_logprobs (0..=20)
+        assert_eq!(extract_chat_logprobs(&json!({})).unwrap(), None);
+        assert_eq!(extract_chat_logprobs(&json!({"logprobs": false})).unwrap(), None);
+        assert_eq!(extract_chat_logprobs(&json!({"logprobs": true})).unwrap(), Some(0));
+        assert_eq!(extract_chat_logprobs(&json!({"logprobs": true, "top_logprobs": 20})).unwrap(), Some(20));
+        assert!(extract_chat_logprobs(&json!({"logprobs": false, "top_logprobs": 2})).is_err());
+        assert!(extract_chat_logprobs(&json!({"top_logprobs": 1})).is_err());
+        assert!(extract_chat_logprobs(&json!({"logprobs": true, "top_logprobs": 21})).is_err());
+
+        assert_eq!(extract_completion_logprobs(&json!({})).unwrap(), None);
+        assert_eq!(extract_completion_logprobs(&json!({"logprobs": 5})).unwrap(), Some(5));
+        assert_eq!(extract_completion_logprobs(&json!({"logprobs": true, "top_logprobs": 3})).unwrap(), Some(3));
+        assert!(extract_completion_logprobs(&json!({"logprobs": 25})).is_err());
+    }
+
+    #[test]
+    fn bytelevel_decode_token_repr_and_emitter_logprobs_split_cleanly() {
+        let path = Path::new("models/compact/tokenizer.json");
+        if !path.exists() {
+            return;
+        }
+        let tok = tokenizers::Tokenizer::from_file(path).unwrap();
+
+        // Special tokens >= EOS (248044) return (token_str, None)
+        assert_eq!(decode_token_repr(&tok, 248044), ("<|endoftext|>".into(), None));
+        assert_eq!(decode_token_repr(&tok, 248068), ("<think>".into(), None));
+        assert_eq!(decode_token_repr(&tok, 248069), ("</think>".into(), None));
+
+        // Round-trip raw bytes of arbitrary Japanese + emoji text across ByteLevel BPE tokens
+        let sample_text = "日本語と🦀Rust!";
+        let enc = tok.encode(sample_text, false).unwrap();
+        let mut reconstructed = Vec::new();
+        for &id in enc.get_ids() {
+            let (repr, bytes) = decode_token_repr(&tok, id);
+            assert!(!repr.is_empty());
+            reconstructed.extend_from_slice(&bytes.expect("base vocab token must carry bytes"));
+        }
+        assert_eq!(std::str::from_utf8(&reconstructed).unwrap(), sample_text);
+
+        // TokenEmitter separates reasoning_lps vs content_lps, drops </think> (248069) & stop ("END残り") logprobs
+        let stops = vec!["END".to_string()];
+        let mut stream_r_lps = Vec::new();
+        let mut stream_c_lps = Vec::new();
+        let mut emitter = TokenEmitter::new(&tok, true, &stops, |is_r, _piece, lps| {
+            if is_r {
+                stream_r_lps.extend_from_slice(lps);
+            } else {
+                stream_c_lps.extend_from_slice(lps);
+            }
+            true
+        });
+        let ids = tok.encode("思考中</think>答えは42ですEND残り", false).unwrap();
+        for (step, &id) in ids.get_ids().iter().enumerate() {
+            let raw = RawTokenLogprob { token_id: id, logprob: -(step as f64) * 0.1 - 0.05, top_candidates: vec![(id, -(step as f64) * 0.1 - 0.05)] };
+            if !emitter.push_with_lp(id, Some(raw)) {
+                break;
+            }
+        }
+        let out = emitter.finish_output();
+        assert!(out.stopped_by_seq && !out.aborted);
+        assert_eq!(out.reasoning, "思考中");
+        assert_eq!(out.content, "答えは42です");
+        assert_eq!(out.reasoning_lps, stream_r_lps);
+        assert_eq!(out.content_lps, stream_c_lps);
+        // Reconstruct reasoning & content bytes purely from emitted logprobs!
+        let r_bytes: Vec<u8> = out.reasoning_lps.iter().flat_map(|lp| lp.chosen.bytes.clone().unwrap_or_default()).collect();
+        let c_bytes: Vec<u8> = out.content_lps.iter().flat_map(|lp| lp.chosen.bytes.clone().unwrap_or_default()).collect();
+        assert_eq!(std::str::from_utf8(&r_bytes).unwrap(), "思考中");
+        assert_eq!(std::str::from_utf8(&c_bytes).unwrap(), "答えは42です");
+        assert!(!out.reasoning_lps.iter().chain(&out.content_lps).any(|lp| lp.chosen.id == 248069));
     }
 
     #[test]

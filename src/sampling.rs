@@ -1,6 +1,7 @@
 //! 確率サンプリング (temperature / top-k / top-p / min-p) と厳密な投機的デコード検証 (Speculative Sampling)。
 //! Qwen4-35B-A3B の generation_config.json に合わせ、既定値は temperature=1.0, top_k=20, top_p=0.95。
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -387,15 +388,120 @@ pub fn sample_from_logits(logits: &[f32], cfg: SampleConfig, rng: &mut Rng) -> u
     sample_from_probs(&probs, rng)
 }
 
+/// OpenAI API 拡張サンプリング指定 (`presence_penalty` / `frequency_penalty` / `logit_bias` / `logprobs`)。
+/// いずれも無効 (`Default`) の場合は既存の 576 候補 Coarse-to-Fine / Greedy argmax 高速パスをそのまま使用する。
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SamplingExtras<'a> {
+    pub presence_penalty: f32,
+    pub frequency_penalty: f32,
+    pub logit_bias: &'a [(u32, f32)],
+    pub top_logprobs: Option<usize>,
+}
+
+impl<'a> SamplingExtras<'a> {
+    #[inline]
+    pub fn has_penalties(self) -> bool {
+        self.presence_penalty != 0.0 || self.frequency_penalty != 0.0
+    }
+
+    #[inline]
+    pub fn has_logit_mods(self) -> bool {
+        self.has_penalties() || !self.logit_bias.is_empty()
+    }
+
+    #[inline]
+    pub fn needs_exact_logits(self) -> bool {
+        self.has_logit_mods() || self.top_logprobs.is_some()
+    }
+}
+
+/// 1 トークン位置の修飾後 full-vocab `log_softmax` 対数確率と上位候補 (トークナイザ非依存の ID + logprob)。
+#[derive(Clone, Debug, PartialEq)]
+pub struct RawTokenLogprob {
+    pub token_id: u32,
+    pub logprob: f64,
+    pub top_candidates: Vec<(u32, f64)>,
+}
+
+/// 生成済みトークン出現回数 `counts` + 投機的検証中の追加プレフィックス `extra_prefix` に応じた反復ペナルティと
+/// `logit_bias` を有限ロジットへ in-place 適用する (`-inf` 等にマスクされた非有限ロジットは変更しない)。
+pub fn apply_logit_mods_with_extra(logits: &mut [f32], extras: SamplingExtras<'_>, counts: &HashMap<u32, u32>, extra_prefix: &[u32]) {
+    if extras.has_penalties() {
+        for (&id, &cnt) in counts {
+            if cnt > 0
+                && let Some(l) = logits.get_mut(id as usize)
+                && l.is_finite()
+            {
+                *l -= (cnt as f32) * extras.frequency_penalty + extras.presence_penalty;
+            }
+        }
+        for (idx, &id) in extra_prefix.iter().enumerate() {
+            if let Some(l) = logits.get_mut(id as usize)
+                && l.is_finite()
+            {
+                let first_occurrence = counts.get(&id).copied().unwrap_or(0) == 0 && !extra_prefix[..idx].contains(&id);
+                *l -= extras.frequency_penalty + if first_occurrence { extras.presence_penalty } else { 0.0 };
+            }
+        }
+    }
+    for &(id, bias) in extras.logit_bias {
+        if let Some(l) = logits.get_mut(id as usize)
+            && l.is_finite()
+        {
+            *l += bias;
+        }
+    }
+}
+
+/// 修飾後の全語彙 logits から `f64` 精度で厳密な `log_softmax` を計算し、選択トークンと上位 `top_k` 個の対数確率を返す。
+pub fn compute_raw_logprob(logits: &[f32], chosen_id: u32, top_k: usize) -> RawTokenLogprob {
+    let max_l = logits.iter().copied().filter(|v| v.is_finite()).fold(f32::NEG_INFINITY, f32::max);
+    let log_z = if max_l.is_finite() {
+        let max_d = max_l as f64;
+        let sum_exp: f64 = logits.iter().map(|&x| if x.is_finite() { (x as f64 - max_d).exp() } else { 0.0 }).sum();
+        max_d + sum_exp.ln()
+    } else {
+        f64::NAN
+    };
+    let lp_of = |id: u32| -> f64 {
+        let v = logits.get(id as usize).copied().unwrap_or(f32::NEG_INFINITY);
+        if v.is_finite() && log_z.is_finite() {
+            let lp = (v as f64) - log_z;
+            if lp.is_finite() { lp } else { -9999.0 }
+        } else {
+            -9999.0
+        }
+    };
+    let k = top_k.min(logits.len());
+    let mut best: Vec<(u32, f32)> = Vec::with_capacity(k + 1);
+    if k > 0 {
+        for (i, &x) in logits.iter().enumerate() {
+            if !x.is_finite() && best.len() == k {
+                continue;
+            }
+            if best.len() < k || x.total_cmp(&best[best.len() - 1].1).is_gt() {
+                let pos = best.iter().position(|&(bid, bx)| x.total_cmp(&bx).then_with(|| bid.cmp(&(i as u32))).is_gt()).unwrap_or(best.len());
+                best.insert(pos, (i as u32, x));
+                if best.len() > k {
+                    best.pop();
+                }
+            }
+        }
+    }
+    let top_candidates = best.into_iter().map(|(id, _)| (id, lp_of(id))).collect();
+    RawTokenLogprob { token_id: chosen_id, logprob: lp_of(chosen_id), top_candidates }
+}
+
 #[inline]
 fn prob_of(dist: &[(u32, f32)], tok: u32) -> f32 {
     dist.iter().find_map(|&(id, p)| (id == tok).then_some(p)).unwrap_or(0.0)
 }
 
-/// 遅延評価・ゼロアロケーション版 Speculative Rejection Sampling。
-/// 各スロット j のターゲット分布 `p_buf` と草稿分布 `q_buf` を必要になった時点で初めて計算するため、
-/// 途中棄却時に後続スロット (`j+1..=gamma`) の分布計算・D2H 転送を完全にスキップする。
-pub fn verify_speculative_lazy(
+/// 遅延評価・ゼロアロケーション版 Speculative Rejection Sampling (スロット採択フック付き)。
+/// `fill_target_dist(j, p_buf)` 直後にそのスロットの確定トークン `chosen` が決まった時点で `on_chosen(j, chosen)` を呼ぶため、
+/// 呼び出し側は現在ピン留めバッファ上にあるスロット `j` の修飾済み logits から追加 D2H なしで `RawTokenLogprob` を算出できる。
+#[allow(clippy::too_many_arguments)]
+pub fn verify_speculative_lazy_with_hook(
     drafts: &[u32],
     mut fill_draft_dist: impl FnMut(usize, &mut Vec<(u32, f32)>),
     mut fill_target_dist: impl FnMut(usize, &mut Vec<(u32, f32)>),
@@ -403,6 +509,7 @@ pub fn verify_speculative_lazy(
     p_buf: &mut Vec<(u32, f32)>,
     res_buf: &mut Vec<(u32, f32)>,
     rng: &mut Rng,
+    mut on_chosen: impl FnMut(usize, u32),
 ) -> (Vec<u32>, usize) {
     let gamma = drafts.len();
     let mut accepted = Vec::with_capacity(gamma + 1);
@@ -421,6 +528,7 @@ pub fn verify_speculative_lazy(
         };
         if accept {
             accepted.push(d);
+            on_chosen(j, d);
         } else {
             // 残差分布 p'(x) = norm(max(0, p(x) - q(x))) から 1 トークン再サンプリング
             res_buf.clear();
@@ -455,6 +563,7 @@ pub fn verify_speculative_lazy(
                 sample_from_probs(p_buf, rng)
             };
             accepted.push(next_tok);
+            on_chosen(j, next_tok);
             return (accepted, j + 1);
         }
     }
@@ -463,7 +572,24 @@ pub fn verify_speculative_lazy(
     fill_target_dist(gamma, p_buf);
     let bonus = sample_from_probs(p_buf, rng);
     accepted.push(bonus);
+    on_chosen(gamma, bonus);
     (accepted, gamma + 1)
+}
+
+/// 遅延評価・ゼロアロケーション版 Speculative Rejection Sampling。
+/// 各スロット j のターゲット分布 `p_buf` と草稿分布 `q_buf` を必要になった時点で初めて計算するため、
+/// 途中棄却時に後続スロット (`j+1..=gamma`) の分布計算・D2H 転送を完全にスキップする。
+#[cfg(test)]
+pub fn verify_speculative_lazy(
+    drafts: &[u32],
+    fill_draft_dist: impl FnMut(usize, &mut Vec<(u32, f32)>),
+    fill_target_dist: impl FnMut(usize, &mut Vec<(u32, f32)>),
+    q_buf: &mut Vec<(u32, f32)>,
+    p_buf: &mut Vec<(u32, f32)>,
+    res_buf: &mut Vec<(u32, f32)>,
+    rng: &mut Rng,
+) -> (Vec<u32>, usize) {
+    verify_speculative_lazy_with_hook(drafts, fill_draft_dist, fill_target_dist, q_buf, p_buf, res_buf, rng, |_, _| {})
 }
 
 /// 厳密 Speculative Rejection Sampling (Leviathan et al. 2023 / Chen et al. 2023)。
@@ -608,5 +734,44 @@ mod tests {
         assert_eq!(target_evals, 2); // slots 2..=7 NEVER evaluated!
         assert_eq!(draft_evals, 2);
         assert_eq!(rng_lazy.next_u64(), rng_eager.next_u64());
+    }
+
+    #[test]
+    fn logit_mods_apply_presence_once_frequency_linearly_and_preserve_non_finite() {
+        let mut logits = vec![10.0f32, 10.0, 10.0, 10.0, f32::NEG_INFINITY];
+        let mut counts = HashMap::new();
+        counts.insert(0u32, 2); // base count = 2
+        counts.insert(4u32, 3); // masked -inf token must stay -inf
+        let bias = [(1u32, -100.0f32), (2u32, 5.5f32), (4u32, 50.0f32)];
+        let extras = SamplingExtras { presence_penalty: 1.5, frequency_penalty: 0.5, logit_bias: &bias, top_logprobs: None };
+        // extra_prefix has token 0 once (total count = 3, presence applied ONCE!) and token 3 twice (total count = 2, presence applied ONCE!)
+        apply_logit_mods_with_extra(&mut logits, extras, &counts, &[0, 3, 3]);
+        // token 0: 10.0 - (3 * 0.5 + 1.5) = 7.0
+        assert!((logits[0] - 7.0).abs() < 1e-6);
+        // token 1: 10.0 + (-100.0) = -90.0
+        assert!((logits[1] - (-90.0)).abs() < 1e-6);
+        // token 2: 10.0 + 5.5 = 15.5
+        assert!((logits[2] - 15.5).abs() < 1e-6);
+        // token 3: 10.0 - (2 * 0.5 + 1.5) = 7.5
+        assert!((logits[3] - 7.5).abs() < 1e-6);
+        // token 4: stays -inf
+        assert!(logits[4].is_infinite() && logits[4].is_sign_negative());
+    }
+
+    #[test]
+    fn compute_raw_logprob_exact_log_softmax_and_tie_break() {
+        let logits = [2.0f32, 4.0, 4.0, 1.0, f32::NEG_INFINITY];
+        let lp = compute_raw_logprob(&logits, 3, 3);
+        assert_eq!(lp.token_id, 3);
+        assert_eq!(lp.top_candidates.len(), 3);
+        // Tie between id=1 and id=2 at 4.0 broken by lowest token ID first
+        assert_eq!(lp.top_candidates[0].0, 1);
+        assert_eq!(lp.top_candidates[1].0, 2);
+        assert_eq!(lp.top_candidates[2].0, 0);
+        // Sum of exp(logprob) over all finite tokens == 1.0
+        let all = compute_raw_logprob(&logits, 4, 5);
+        assert_eq!(all.logprob, -9999.0);
+        let prob_sum: f64 = (0..4).map(|id| compute_raw_logprob(&logits, id, 0).logprob.exp()).sum();
+        assert!((prob_sum - 1.0).abs() < 1e-12);
     }
 }
