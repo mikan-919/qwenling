@@ -3011,6 +3011,11 @@ impl From<(usize, usize, usize)> for Grid {
 mod tests {
     use super::*;
 
+    /// GPU ドライバ (`libcuda.so`) が存在しない CI ランナーでも panic せず安全にスキップする
+    fn try_cuda() -> Option<Arc<CudaContext>> {
+        std::panic::catch_unwind(|| CudaContext::new(0)).ok()?.ok()
+    }
+
     /// Pure-CPU NVRTC 構文・シンボル検証 (GPU コンテキストを一切作らず sm_120 PTX を生成確認)
     #[test]
     fn nvrtc_compile_sm120_ptx_only() {
@@ -3025,7 +3030,7 @@ mod tests {
     /// CUBIN リンク・ロード + VramArena / Up 連続バッチ転送 + PinnedHostBuf ラウンドトリップ検証
     #[test]
     fn cubin_link_and_arena_batch_upload() {
-        let Ok(ctx) = CudaContext::new(0) else { return };
+        let Some(ctx) = try_cuda() else { return };
         ctx.bind_to_thread().unwrap();
         let stream = ctx.new_stream().unwrap();
 
@@ -3090,7 +3095,7 @@ mod tests {
         for &k in KERNELS {
             assert!(text.contains(k), "カーネル {k} が PTX に見つからない");
         }
-        if let Ok(ctx) = CudaContext::new(0) {
+        if let Some(ctx) = try_cuda() {
             ctx.bind_to_thread().unwrap();
             let module = ctx.load_module(ptx).unwrap();
             for name in [
@@ -3214,7 +3219,7 @@ mod tests {
 
     #[test]
     fn prefill_kernels_match_tc_reference() {
-        let Ok(ctx) = CudaContext::new(0) else { return };
+        let Some(ctx) = try_cuda() else { return };
         ctx.bind_to_thread().unwrap();
         let stream = ctx.new_stream().unwrap();
         let ptx = compile_ptx_with_opts(include_str!("gpu.cu"), CompileOptions { arch: Some("sm_120"), ..Default::default() }).unwrap();
@@ -4608,7 +4613,7 @@ mod tests {
 
     #[test]
     fn decode_and_dfly2_opt_kernels_match_reference() {
-        let Ok(ctx) = CudaContext::new(0) else { return };
+        let Some(ctx) = try_cuda() else { return };
         ctx.bind_to_thread().unwrap();
         let stream = ctx.new_stream().unwrap();
         let ptx = compile_ptx_with_opts(include_str!("gpu.cu"), CompileOptions { arch: Some("sm_120"), ..Default::default() }).unwrap();

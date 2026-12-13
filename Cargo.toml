@@ -3,8 +3,17 @@ name = "qwenling"
 version = "0.1.0"
 license = "MIT"
 edition = "2024"
-description = "Inference engine for Qwen4-35B-A3B (Strata .strata packs)"
+description = "Inference engine for Qwen4-35B-A3B (Strata packs + GGUF PLE + DFly2 speculative decoding) on NVIDIA GPUs"
+repository = "https://github.com/mikan-919/qwenling"
+homepage = "https://github.com/mikan-919/qwenling"
+documentation = "https://docs.rs/qwenling"
+keywords = ["inference", "llm", "cuda", "gpu", "qwen"]
+categories = ["artificial-intelligence", "command-line-utilities"]
+readme = "README.md"
 authors = ["mikan-919"]
+# 開発のみに使うファイル。重み (models/) も .gitignore にあるため自動で除外される
+# .cargo/config.toml は配布する (target-cpu=native)
+exclude = [".github/**", "rustfmt.toml", "flake.nix", "flake.lock"]
 
 [dependencies]
 cudarc = { version = "0.19.10", default-features = false, features = ["std", "driver", "nvrtc", "cuda-13030", "dynamic-loading"] }
