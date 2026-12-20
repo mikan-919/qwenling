@@ -42,10 +42,11 @@ pub const IX_HD: usize = 128;
 pub const IX_BLK: usize = 4;
 pub const IX_BUDGET: usize = 2048;
 pub const IX_TOPK: usize = IX_BUDGET / IX_BLK;
-/// 既定の最大コンテキスト長 (QWENLING_CTX / --ctx で 2048..=1048576 の範囲で変更可能)
+/// 既定の最大コンテキスト長 (QWENLING_CTX / --ctx で 2048..=1048576 の範囲で変更可能; MES-KV 定数メモリ時は 16M まで指定可能)
 pub const DEFAULT_MAX_CTX: usize = 65_536;
 pub const MIN_CTX: usize = IX_BUDGET;
 pub const MODEL_MAX_CTX: usize = 1_048_576;
+pub const MES_MAX_CTX: usize = 16_777_216;
 
 pub fn parse_ctx_len(raw: &str) -> Result<usize, String> {
     let s = raw.trim();
@@ -59,20 +60,22 @@ pub fn parse_ctx_len(raw: &str) -> Result<usize, String> {
     } else {
         (s, 1usize)
     };
-    let base = num_str.trim().parse::<usize>().map_err(|_| format!("不正なコンテキスト長: {raw} (例: 32768, 64k, 128k, 256k)"))?;
+    let base = num_str.trim().parse::<usize>().map_err(|_| format!("不正なコンテキスト長: {raw} (例: 32768, 64k, 128k, 1m, 16m)"))?;
     let val = base.checked_mul(mult).ok_or_else(|| format!("コンテキスト長が大きすぎます: {raw}"))?;
-    if !(MIN_CTX..=MODEL_MAX_CTX).contains(&val) {
-        return Err(format!("コンテキスト長は {MIN_CTX}..={MODEL_MAX_CTX} の範囲で指定してください (指定値: {val})"));
+    if !(MIN_CTX..=MES_MAX_CTX).contains(&val) {
+        return Err(format!("コンテキスト長は {MIN_CTX}..={MES_MAX_CTX} の範囲で指定してください (指定値: {val})"));
     }
-    Ok(val.next_multiple_of(IX_BLK).min(MODEL_MAX_CTX))
+    Ok(val.next_multiple_of(IX_BLK).min(MES_MAX_CTX))
 }
 
-pub fn resolve_max_ctx(cli_ctx: Option<usize>) -> usize {
+pub fn resolve_max_ctx_for(cli_ctx: Option<usize>, is_mes: bool) -> usize {
+    let cap = if is_mes { MES_MAX_CTX } else { MODEL_MAX_CTX };
     if let Some(v) = cli_ctx {
-        return v.clamp(MIN_CTX, MODEL_MAX_CTX).next_multiple_of(IX_BLK).min(MODEL_MAX_CTX);
+        return v.clamp(MIN_CTX, cap).next_multiple_of(IX_BLK).min(cap);
     }
     match std::env::var("QWENLING_CTX") {
-        Ok(raw) if !raw.trim().is_empty() => parse_ctx_len(&raw).unwrap_or_else(|e| panic!("QWENLING_CTX: {e}")),
+        Ok(raw) if !raw.trim().is_empty() => parse_ctx_len(&raw).unwrap_or_else(|e| panic!("QWENLING_CTX: {e}")).min(cap),
+        _ if is_mes => MODEL_MAX_CTX,
         _ => DEFAULT_MAX_CTX,
     }
 }
@@ -700,8 +703,9 @@ mod tests {
         assert_eq!(parse_ctx_len("64k").unwrap(), 65_536);
         assert_eq!(parse_ctx_len("128K").unwrap(), 131_072);
         assert_eq!(parse_ctx_len("1m").unwrap(), 1_048_576);
+        assert_eq!(parse_ctx_len("16m").unwrap(), 16_777_216);
         assert!(parse_ctx_len("1024").is_err());
-        assert!(parse_ctx_len("2m").is_err());
+        assert!(parse_ctx_len("32m").is_err());
         assert!(parse_ctx_len("abc").is_err());
     }
 

@@ -62,14 +62,18 @@ fn print_usage() {
     eprintln!("  対話:     qwenling <重みのディレクトリ> [オプション] [--chat|-i] [xhigh|high|low|off] [最大トークン数]");
     eprintln!("  サーバー: qwenling <重みのディレクトリ> [オプション] --serve|-s [host:port|port] [xhigh|high|low|off] [最大トークン数]");
     eprintln!("  オプション:");
-    eprintln!("    --ctx <N|64k|128k|256k|1m>    最大コンテキスト長 (既定 {})", model::DEFAULT_MAX_CTX);
+    eprintln!("    --ctx <N|64k|128k|256k|1m|16m> 最大コンテキスト長 (既定 {}, MES-KV 時は既定 1048576)", model::DEFAULT_MAX_CTX);
+    eprintln!("    --kv <auto|bf16|q8|mes>       KV 方式 (mes で O(1) 定数メモリ MES-KV)");
+    eprintln!("    --mes <mes_kv.safetensors>    MES-KV サイドカー重みパス (省略時は <dir>/mes_kv.safetensors を自動検出)");
+    eprintln!("    --train-mes                   10 層 QSA -> O(1) MES-KV カスケード蒸留を実行");
+    eprintln!("    --bench-mes                   5 軸非劣化 + DFly2 + O(1) VRAM 対照ベンチマーク & HF パッケージ出力");
     eprintln!("    --temp <F> / --greedy         temperature (既定 {:.1}, 0 で貪欲法)", sampling::DEFAULT_TEMPERATURE);
     eprintln!("    --top-k <N>                   top-k (既定 {}, 0 で無効)", sampling::DEFAULT_TOP_K);
     eprintln!("    --top-p <F>                   top-p (既定 {:.2}, 1.0 で無効)", sampling::DEFAULT_TOP_P);
     eprintln!("    --min-p <F>                   min-p (既定 {:.1}, 0 で無効)", sampling::DEFAULT_MIN_P);
     eprintln!("    --seed <N|random>             乱数シード (既定 random)");
     eprintln!(
-        "  環境変数: QWENLING_CTX, QWENLING_KV=<auto|bf16|q8|bf16-host|q8-host>, QWENLING_TEMP, QWENLING_TOP_K, QWENLING_TOP_P, QWENLING_MIN_P, QWENLING_SEED"
+        "  環境変数: QWENLING_CTX, QWENLING_KV=<auto|bf16|q8|bf16-host|q8-host|mes>, QWENLING_MES, QWENLING_TEMP, QWENLING_TOP_K, QWENLING_TOP_P, QWENLING_MIN_P, QWENLING_SEED"
     );
 }
 
@@ -90,14 +94,29 @@ fn print_chat_help() {
     eprintln!("入力ヒント: 行末に \\ で改行継続、単独行 \"\"\" で複数行ブロック入力");
 }
 
+#[derive(Default)]
+struct MesCliOpts {
+    kv: Option<String>,
+    mes_path: Option<std::path::PathBuf>,
+    train_mes: bool,
+    bench_mes: bool,
+    steps: Option<usize>,
+    lr: Option<f32>,
+    train_data: Option<std::path::PathBuf>,
+    val_data: Option<std::path::PathBuf>,
+    out_mes: Option<std::path::PathBuf>,
+    hf_out: Option<std::path::PathBuf>,
+}
+
 struct CliFlags {
     ctx: Option<usize>,
     sample: sampling::SampleConfig,
+    mes: MesCliOpts,
 }
 
 fn extract_flags_with_base(args: &[String], base_sample: sampling::SampleConfig) -> Result<(Vec<String>, CliFlags), String> {
     let mut rest = Vec::with_capacity(args.len());
-    let mut flags = CliFlags { ctx: None, sample: base_sample };
+    let mut flags = CliFlags { ctx: None, sample: base_sample, mes: MesCliOpts::default() };
     let mut i = 0;
     let mut end_opts = false;
     while i < args.len() {
@@ -110,6 +129,16 @@ fn extract_flags_with_base(args: &[String], base_sample: sampling::SampleConfig)
             }
             if a == "--greedy" {
                 flags.sample.temperature = 0.0;
+                i += 1;
+                continue;
+            }
+            if a == "--train-mes" {
+                flags.mes.train_mes = true;
+                i += 1;
+                continue;
+            }
+            if a == "--bench-mes" {
+                flags.mes.bench_mes = true;
                 i += 1;
                 continue;
             }
@@ -130,6 +159,54 @@ fn extract_flags_with_base(args: &[String], base_sample: sampling::SampleConfig)
                 "--ctx" => {
                     let (v, step) = take_val("--ctx", i)?;
                     flags.ctx = Some(model::parse_ctx_len(v).map_err(|e| format!("--ctx: {e}"))?);
+                    i += step;
+                    continue;
+                }
+                "--kv" => {
+                    let (v, step) = take_val("--kv", i)?;
+                    flags.mes.kv = Some(v.to_string());
+                    i += step;
+                    continue;
+                }
+                "--mes" => {
+                    let (v, step) = take_val("--mes", i)?;
+                    flags.mes.mes_path = Some(std::path::PathBuf::from(v));
+                    i += step;
+                    continue;
+                }
+                "--steps" => {
+                    let (v, step) = take_val("--steps", i)?;
+                    flags.mes.steps = Some(v.parse().map_err(|_| format!("--steps: 不正な整数 {v}"))?);
+                    i += step;
+                    continue;
+                }
+                "--lr" => {
+                    let (v, step) = take_val("--lr", i)?;
+                    flags.mes.lr = Some(v.parse().map_err(|_| format!("--lr: 不正な数値 {v}"))?);
+                    i += step;
+                    continue;
+                }
+                "--train-data" => {
+                    let (v, step) = take_val("--train-data", i)?;
+                    flags.mes.train_data = Some(std::path::PathBuf::from(v));
+                    i += step;
+                    continue;
+                }
+                "--val-data" => {
+                    let (v, step) = take_val("--val-data", i)?;
+                    flags.mes.val_data = Some(std::path::PathBuf::from(v));
+                    i += step;
+                    continue;
+                }
+                "--out-mes" => {
+                    let (v, step) = take_val("--out-mes", i)?;
+                    flags.mes.out_mes = Some(std::path::PathBuf::from(v));
+                    i += step;
+                    continue;
+                }
+                "--hf-out" => {
+                    let (v, step) = take_val("--hf-out", i)?;
+                    flags.mes.hf_out = Some(std::path::PathBuf::from(v));
                     i += step;
                     continue;
                 }
@@ -1047,10 +1124,17 @@ fn run_chat(mut eng: Engine, tok: &tokenizers::Tokenizer, stops: &[u32; 2], mut 
 fn main() {
     let raw_args: Vec<String> = std::env::args().collect();
     let (args, flags) = extract_flags(&raw_args);
-    let mode = parse_args(&args);
-    let max_ctx = model::resolve_max_ctx(flags.ctx);
-    let sample = flags.sample;
+    let special_mes_mode = flags.mes.train_mes || flags.mes.bench_mes;
+    if special_mes_mode && args.len() < 2 {
+        print_usage();
+        std::process::exit(2);
+    }
+    let mode = if special_mes_mode { Mode::Chat { effort: "low".into(), max_new: 512 } } else { parse_args(&args) };
     let dir = Path::new(&args[1]);
+
+    let want_mes = flags.mes.mes_path.is_some() || gpu::is_mes_kv_spec(flags.mes.kv.as_deref());
+    let max_ctx = model::resolve_max_ctx_for(flags.ctx, want_mes);
+    let sample = flags.sample;
 
     let t0 = Instant::now();
     let tok_path = dir.join("tokenizer.json");
@@ -1058,6 +1142,39 @@ fn main() {
     let pack = strata::Pack::open(&find(dir, |n| n.ends_with(".strata") && !n.contains("MTP") && !n.contains("Vision"))).unwrap();
     let ple = gguf::PleTable::open(&find(dir, |n| n.contains("PLE") && n.ends_with(".gguf"))).unwrap();
     let w = model::Weights::load(pack, ple);
+
+    if flags.mes.train_mes {
+        let tok = tok_handle.join().unwrap();
+        let cfg =
+            gpu::mes_kv::TrainMesConfig {
+                steps: flags.mes.steps.unwrap_or(60),
+                lr_muon: flags.mes.lr.unwrap_or(3.0e-4),
+                lr_adam: flags.mes.lr.unwrap_or(3.0e-4) * 5.0,
+                train_data: flags.mes.train_data.unwrap_or_else(|| {
+                    std::path::PathBuf::from("/home/nixos/ghq/github.com/mikan-919/galois/data/flagship/galois02_high_density_mix_train.utf8")
+                }),
+                val_data: flags.mes.val_data.unwrap_or_else(|| {
+                    std::path::PathBuf::from("/home/nixos/ghq/github.com/mikan-919/galois/data/flagship/galois02_high_density_mix_val.utf8")
+                }),
+                out_mes: flags.mes.out_mes.unwrap_or_else(|| dir.join("mes_kv.safetensors")),
+            };
+        gpu::mes_kv::run_train_mes(w, &tok, &cfg);
+        return;
+    }
+
+    if flags.mes.bench_mes {
+        let tok = tok_handle.join().unwrap();
+        let stops = [tok.token_to_id("<|im_end|>").unwrap(), model::EOS];
+        let mes_path =
+            flags.mes.mes_path.or_else(|| std::env::var_os("QWENLING_MES").map(std::path::PathBuf::from)).unwrap_or_else(|| dir.join("mes_kv.safetensors"));
+        let val_data = flags
+            .mes
+            .val_data
+            .unwrap_or_else(|| std::path::PathBuf::from("/home/nixos/ghq/github.com/mikan-919/galois/data/flagship/galois02_high_density_mix_val.utf8"));
+        let hf_out = flags.mes.hf_out.unwrap_or_else(|| std::path::PathBuf::from("/tmp/qwen4_35b_a3b_meskv_hf"));
+        gpu::mes_kv::run_bench_mes(w, &tok, &stops, dir, &mes_path, &val_data, &hf_out);
+        return;
+    }
 
     if let Ok(v) = std::env::var("QWENLING_IDS") {
         let Mode::OneShot { prompt, effort, .. } = mode else {
@@ -1075,7 +1192,23 @@ fn main() {
     let mut eng = if cpu_mode {
         Engine::Cpu(Box::new(w), model::State::new_with_ctx(max_ctx))
     } else {
-        let mut g = gpu::Gpu::new(w, max_ctx);
+        let resolved_mes_path = if want_mes {
+            flags.mes.mes_path.clone().or_else(|| std::env::var_os("QWENLING_MES").map(std::path::PathBuf::from)).or_else(|| {
+                let cand = dir.join("mes_kv.safetensors");
+                cand.exists().then_some(cand)
+            })
+        } else {
+            None
+        };
+        let mes_adapter = resolved_mes_path.as_ref().map(|p| {
+            let ad = gpu::mes_kv::MesKvAdapter::load_safetensors(p).unwrap_or_else(|e| panic!("MES-KV アダプタ ({}) の読み込みに失敗: {e}", p.display()));
+            eprintln!("MES-KV アダプタを読み込んだ: {}", p.display());
+            ad
+        });
+        if want_mes && mes_adapter.is_none() {
+            eprintln!("MES-KV アダプタ未指定のため Stage-0 (ゼロ初期化 Union-LSE) で起動します");
+        }
+        let mut g = gpu::Gpu::new_with_opts(w, max_ctx, flags.mes.kv.as_deref(), mes_adapter.as_ref(), None);
         if let Some(p) = std::env::var_os("QWENLING_DFLY") {
             g.load_dfly(Path::new(&p));
         }

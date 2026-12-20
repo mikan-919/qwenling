@@ -579,11 +579,17 @@ impl Gpu {
         let dr_cattn_name = if is_q8 { "dr_cattn_q8" } else { "dr_cattn_bf16" };
 
         for (l, &tl) in d.layers.iter().zip(&LAYERS) {
-            let GMixer::Attn { kc, vc, ks, vs, last_sel, .. } = &self.layers[tl].mixer else { unreachable!("層 {tl} は全注意ではない") };
+            let GMixer::Attn { kc, vc, ks, vs, last_sel, mes, .. } = &self.layers[tl].mixer else { unreachable!("層 {tl} は全注意ではない") };
             k!(self, "rms_group", n, 256, 0; d.x, l.in_norm, d.hn, D as i32, 1i32);
             self.mv_dmat_tc16(&l.qkv, d.hn, d.qkv_out, n, 0);
-            k!(self, qk_name, (18, n), 256, 0; d.qkv_out, l.q_norm, l.k_norm, 0u64, d.qs, *kc, *vc, *ks, *vs, 0u64, pos_ptr, 9216i32);
-            k!(self, dr_attn_name, (16, n), 256, 0; d.qs, *kc, *vc, *ks, *vs, d.qkv_out, *last_sel, keep_ptr, d.ao, pos_ptr, n as i32);
+            if self.kv_mode.is_mes() {
+                let m = mes.as_ref().expect("MES-KV 未初期化");
+                k!(self, "mes_qk_prep", (18, n), 256, 0; d.qkv_out, l.q_norm, l.k_norm, d.qs, 0u64, m.kc, m.vc, pos_ptr, 0i32, 9216i32);
+                k!(self, "dr_attn_mes", (16, n), 256, 0; d.qs, m.kc, m.vc, d.qkv_out, m.log_bmass, m.meta, pos_ptr, n as i32, d.ao);
+            } else {
+                k!(self, qk_name, (18, n), 256, 0; d.qkv_out, l.q_norm, l.k_norm, 0u64, d.qs, *kc, *vc, *ks, *vs, 0u64, pos_ptr, 9216i32);
+                k!(self, dr_attn_name, (16, n), 256, 0; d.qs, *kc, *vc, *ks, *vs, d.qkv_out, *last_sel, keep_ptr, d.ao, pos_ptr, n as i32);
+            }
             self.mv_dmat_tc16(&l.o, d.ao, d.x, n, 1);
             k!(self, "rms_group", n, 256, 0; d.x, l.post_norm, d.hn, D as i32, 1i32);
             self.mv_dmat_tc16(&l.gu, d.hn, d.act6, n, 2);
@@ -609,7 +615,7 @@ impl Gpu {
         let lm_q2_l2 = Some((d.lm_q, VOCAB * (D / 16) * 4, stream_prop));
         let cd_l2 = Some((d.c_down.w, d.c_down.rows * d.c_down.cols, persist_prop));
 
-        let GMixer::Attn { kc, vc, ks, vs, last_sel, .. } = &self.layers[LAYERS[3]].mixer else { unreachable!() };
+        let GMixer::Attn { kc, vc, ks, vs, last_sel, mes, .. } = &self.layers[LAYERS[3]].mixer else { unreachable!() };
         for slot in 0..n {
             let hk = d.hf + (slot * D * 4) as u64;
             let ch_slot = d.call_h + (slot * CALL_ROWS * 4) as u64;
@@ -628,7 +634,12 @@ impl Gpu {
             self.fork_join(
                 |s| {
                     k!(s, "dr_qk", 18, 256, 0; d.call_out, d.cq, d.kbc, d.vbc, d.c_qnorm, d.c_kbnorm, slot as i32, pos_ptr);
-                    k!(s, dr_cattn_name, 16, 256, 0; d.cq, *kc, *vc, *ks, *vs, *last_sel, keep_ptr, pos_ptr, d.kbc, d.vbc, slot as i32, d.c_sink, d.c_relb, d.call_out + 9216 * 4, d.c_gbias, d.co);
+                    if s.kv_mode.is_mes() {
+                        let m = mes.as_ref().expect("MES-KV 未初期化");
+                        k!(s, "dr_cattn_mes", 16, 256, 0; d.cq, m.kc, m.vc, m.log_bmass, m.meta, pos_ptr, d.kbc, d.vbc, slot as i32, d.c_sink, d.c_relb, d.call_out + 9216 * 4, d.c_gbias, d.co);
+                    } else {
+                        k!(s, dr_cattn_name, 16, 256, 0; d.cq, *kc, *vc, *ks, *vs, *last_sel, keep_ptr, pos_ptr, d.kbc, d.vbc, slot as i32, d.c_sink, d.c_relb, d.call_out + 9216 * 4, d.c_gbias, d.co);
+                    }
                 },
                 |s, s2| {
                     if d.c_down.is_q4 {

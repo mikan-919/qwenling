@@ -23,13 +23,14 @@ pub(crate) type P = u64; // デバイスのポインタ
 /// Target Full Attention の qkv + index_qk 結合出力ストライド (8192 + 512 + 512 + 640)
 const QKV_IX_STRIDE: usize = 9856;
 
-/// KV キャッシュの保存形式・配置先 (QWENLING_KV=auto|bf16|q8|bf16-host|q8-host)
+/// KV キャッシュの保存形式・配置先 (QWENLING_KV=auto|bf16|q8|bf16-host|q8-host|mes)
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KvMode {
     Bf16,
     Q8,
     Bf16Host,
     Q8Host,
+    MesKv,
 }
 
 impl KvMode {
@@ -41,25 +42,38 @@ impl KvMode {
         matches!(self, Self::Bf16Host | Self::Q8Host)
     }
 
+    pub fn is_mes(self) -> bool {
+        matches!(self, Self::MesKv)
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Bf16 => "bf16",
             Self::Q8 => "q8",
             Self::Bf16Host => "bf16-host",
             Self::Q8Host => "q8-host",
+            Self::MesKv => "mes",
         }
     }
 }
 
-fn resolve_kv_mode(max_ctx: usize, free_vram: usize, reserve_vram: usize) -> KvMode {
+pub fn is_mes_kv_spec(kv_override: Option<&str>) -> bool {
+    let env_kv = std::env::var("QWENLING_KV").ok();
+    let spec = kv_override.or(env_kv.as_deref()).map(str::trim);
+    matches!(spec, Some("mes" | "mes-kv" | "meskv" | "mes_kv")) || std::env::var_os("QWENLING_MES").is_some()
+}
+
+fn resolve_kv_mode(kv_override: Option<&str>, max_ctx: usize, free_vram: usize, reserve_vram: usize) -> KvMode {
     let env = std::env::var("QWENLING_KV").ok();
-    match env.as_deref().map(str::trim) {
+    let spec = kv_override.or(env.as_deref()).map(str::trim);
+    match spec {
+        Some("mes" | "mes-kv" | "meskv" | "mes_kv") => return KvMode::MesKv,
         Some("bf16") => return KvMode::Bf16,
         Some("q8") | Some("int8") => return KvMode::Q8,
         Some("bf16-host") | Some("bf16_host") => return KvMode::Bf16Host,
         Some("q8-host") | Some("q8_host") | Some("int8-host") | Some("host") => return KvMode::Q8Host,
         Some("auto") | Some("") | None => {}
-        Some(other) => panic!("不正な QWENLING_KV: {other} (auto|bf16|q8|bf16-host|q8-host を指定してください)"),
+        Some(other) => panic!("不正な KV モード: {other} (auto|bf16|q8|bf16-host|q8-host|mes を指定してください)"),
     }
     let n_full = (0..model::N_LAYER).filter(|&il| model::is_full(il)).count();
     let bf16_bytes = n_full * max_ctx * 512 * 2 * 2;
@@ -263,6 +277,22 @@ const KERNELS: &[&str] = &[
     "lm_s8k_rescore_write",
     "gpu_sample_cands",
     "dfly_write_greedy_q",
+    "mes_qk_prep",
+    "mes_gate_proj",
+    "mes_attn_fwht",
+    "mes_attn_fwht_f16",
+    "dr_attn_mes",
+    "dr_cattn_mes",
+    "mes_lora_o_inj",
+    "mes_commit_one",
+    "mes_commit_batch",
+    "mes_train_hc_target_grad",
+    "mes_train_bwd_o_proj",
+    "mes_train_bwd_lora_ob",
+    "mes_train_bwd_union_and_bank",
+    "mes_train_save_tape",
+    "mes_train_bwd_kv_gates",
+    "mes_eval_nll_rows",
 ];
 
 pub(crate) trait Arg {
@@ -314,6 +344,76 @@ macro_rules! k_l2 {
 
 #[path = "dfly.rs"]
 mod dfly;
+#[path = "mes_kv.rs"]
+pub(crate) mod mes_kv;
+
+pub const MES_W_LOC: usize = 2048;
+pub const MES_CHUNK: usize = 256;
+pub const MES_RING_CAP: usize = 2560;
+pub const MES_BANK_CAP: usize = 4096;
+pub const MES_KC_ROWS: usize = 7680;
+pub const MES_RANK: usize = 32;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct MesLayerDesc {
+    pub kc: P,
+    pub vc: P,
+    pub qs_save: P,
+    pub gate_stage: P,
+    pub k_ev_ring: P,
+    pub v_ev_ring: P,
+    pub beta_ring: P,
+    pub bk_f32: P,
+    pub bv_f32: P,
+    pub bmass: P,
+    pub log_bmass: P,
+    pub butil: P,
+    pub udelta: P,
+    pub bpos: P,
+    pub prev_q_grp: P,
+    pub meta: P,
+    pub lora_k_a: P,
+    pub lora_k_b: P,
+    pub lora_v_a: P,
+    pub lora_v_b: P,
+    pub lora_q_a: P,
+    pub lora_q_b: P,
+    pub slot_epoch: P,
+    pub tok_slot: P,
+    pub tok_epoch: P,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct GMes {
+    pub attn_idx: usize,
+    pub kc: P,
+    pub vc: P,
+    pub k_ev_ring: P,
+    pub v_ev_ring: P,
+    pub beta_ring: P,
+    pub bk_f32: P,
+    pub bv_f32: P,
+    pub bmass: P,
+    pub log_bmass: P,
+    pub butil: P,
+    pub udelta: P,
+    pub bpos: P,
+    pub prev_q_grp: P,
+    pub meta: P,
+    pub qs_save: P,
+    pub gate_stage: P,
+    pub w_gates: P,
+    pub b_gates: P,
+    pub lora_q_a: P,
+    pub lora_q_b: P,
+    pub lora_k_a: P,
+    pub lora_k_b: P,
+    pub lora_v_a: P,
+    pub lora_v_b: P,
+    pub lora_o_a: P,
+    pub lora_o_b: P,
+}
 
 /// コアレスド再配置済み S8_K 行列
 #[derive(Clone, Copy)]
@@ -339,6 +439,7 @@ struct GHyper {
     has_inj: bool,
 }
 
+#[allow(clippy::large_enum_variant)]
 enum GMixer {
     Gdn {
         qkvz: MatS6, // [12288, 2048] (qkv 8192 + z 4096)
@@ -369,6 +470,7 @@ enum GMixer {
         ix_tail: P,   // [3][128] f32
         ix_raw: P,    // [NB][128] f32 (verify -> commit 用)
         last_sel: P,  // [NB][512] i32 (直近の QSA 選択ブロック ID; DFly2 共有)
+        mes: Option<GMes>,
     },
 }
 
@@ -403,36 +505,37 @@ pub(super) struct Bufs {
     t3: P, // [PF][D] (sh_dn 専用; ple query は hn, attn qs は t2 を共用)
     pub(super) xin: P,
     inj: P,
-    inj_part: P, // [4][PF][HC]
-    big: P,      // [PF][9216] (Attn qkv & Prefill GDN raw 共用)
-    z: P,        // [PF][4096]
-    xq: P,       // [PF][D/4] u32
-    xss: P,      // [PF][D/64] float2
-    act: P,      // [PF*8][512] f32
-    aq: P,       // [PF*8][FF/4] u32
-    ass: P,      // [PF*8][FF/64] float2
-    yd: P,       // [PF*8][D] f32
-    ids: P,      // [PF*8] i32
-    wts: P,      // [PF*8] f32
-    sg: P,       // [PF] f32
-    order: P,    // [PF*8] i32
-    off: P,      // [257] i32
-    act_list: P, // [NB*8] i32 (Decode 専用)
-    act_cnt: P,  // [1] i32
-    task_e: P,   // [MAX_PF_TASKS] i32 (Prefill MoE 負荷分散タスクリスト)
-    task_beg: P, // [MAX_PF_TASKS] i32
-    task_cnt: P, // [MAX_PF_TASKS] i32
-    ntasks: P,   // [1] i32
-    done: P,     // [1] u32
-    gdn_done: P, // [40][16] u32 (gdn_commit_reg の hk ごと完了カウンタ)
-    part: P,     // [4 * NB * 257] f32 (Decode router 専用)
-    best: P,     // [NB] u64
-    lm_xq: P,    // [NB][D/4] u32 (Target lm_head 量子化入力)
-    lm_qsum: P,  // [NB] f32
-    cand_v: P,   // [NB][LM_CANDS_SAMPLE] f32
-    cand_i: P,   // [NB][LM_CANDS_SAMPLE] i32
-    logits: P,   // [NB][VOCAB] (QWENLING_TF または SampleExact 時のみ確保)
-    am: P,       // [NB] i32
+    inj_part: P,    // [4][PF][HC]
+    big: P,         // [PF][9216] (Attn qkv & Prefill GDN raw 共用)
+    z: P,           // [PF][4096]
+    xq: P,          // [PF][D/4] u32
+    xss: P,         // [PF][D/64] float2
+    act: P,         // [PF*8][512] f32
+    aq: P,          // [PF*8][FF/4] u32
+    ass: P,         // [PF*8][FF/64] float2
+    yd: P,          // [PF*8][D] f32
+    ids: P,         // [PF*8] i32
+    wts: P,         // [PF*8] f32
+    sg: P,          // [PF] f32
+    order: P,       // [PF*8] i32
+    off: P,         // [257] i32
+    act_list: P,    // [NB*8] i32 (Decode 専用)
+    act_cnt: P,     // [1] i32
+    task_e: P,      // [MAX_PF_TASKS] i32 (Prefill MoE 負荷分散タスクリスト)
+    task_beg: P,    // [MAX_PF_TASKS] i32
+    task_cnt: P,    // [MAX_PF_TASKS] i32
+    ntasks: P,      // [1] i32
+    done: P,        // [1] u32
+    gdn_done: P,    // [40][16] u32 (gdn_commit_reg の hk ごと完了カウンタ)
+    part: P,        // [4 * NB * 257] f32 (Decode router 専用)
+    best: P,        // [NB] u64
+    lm_xq: P,       // [NB][D/4] u32 (Target lm_head 量子化入力)
+    lm_qsum: P,     // [NB] f32
+    cand_v: P,      // [NB][LM_CANDS_SAMPLE] f32
+    cand_i: P,      // [NB][LM_CANDS_SAMPLE] i32
+    logits: P,      // [NB][VOCAB] (QWENLING_TF または SampleExact 時のみ確保)
+    am: P,          // [NB] i32
+    mes_bnk_out: P, // [PF][4096] f32 (MES-KV w_bank*o_bnk*sigm(qg) 用)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -584,8 +687,10 @@ pub struct Gpu {
     ev_cjoin: sys::CUevent,
     gdn_commit_descs: P,
     ix_commit_descs: P,
+    mes_commit_descs: P,
     n_gdn_commit: usize,
     n_ix_commit: usize,
+    n_mes_commit: usize,
     step1_short_graphs: [Option<(CudaGraph, Vec<&'static str>)>; 3],
     verify_short_graphs: [Option<(CudaGraph, Vec<&'static str>)>; 3],
     l2_window_max: usize,
@@ -1025,9 +1130,18 @@ impl Drop for Up {
 }
 
 impl Gpu {
-    pub fn new(w: Weights, max_ctx: usize) -> Self {
-        let max_ctx = max_ctx.clamp(model::MIN_CTX, model::MODEL_MAX_CTX).next_multiple_of(IX_BLK).min(model::MODEL_MAX_CTX);
-        let max_blocks = max_ctx / IX_BLK;
+    pub(crate) fn new_with_opts(
+        w: Weights,
+        max_ctx: usize,
+        kv_override: Option<&str>,
+        mes_adapter: Option<&mes_kv::MesKvAdapter>,
+        train_qsa_ctx: Option<usize>,
+    ) -> Self {
+        let want_mes = mes_adapter.is_some() || train_qsa_ctx.is_some() || is_mes_kv_spec(kv_override);
+        let ctx_cap = if want_mes { model::MES_MAX_CTX } else { model::MODEL_MAX_CTX };
+        let max_ctx = max_ctx.clamp(model::MIN_CTX, ctx_cap).next_multiple_of(IX_BLK).min(ctx_cap);
+        let qsa_ctx = if want_mes { train_qsa_ctx.map_or(0, |c| c.clamp(model::MIN_CTX, model::MODEL_MAX_CTX).next_multiple_of(IX_BLK)) } else { max_ctx };
+        let max_blocks = qsa_ctx / IX_BLK;
         let w: &'static Weights = Box::leak(Box::new(w));
         let ctx = CudaContext::new(0).expect("GPU を開けない");
         ctx.bind_to_thread().unwrap();
@@ -1113,9 +1227,42 @@ impl Gpu {
                     w_sz.add(k_norm.len() * 4);
                     w_sz.add(ix_q_norm.len() * 4);
                     w_sz.add(ix_k_norm.len() * 4);
-                    st_sz.add_f4(3 * IX_HD);
-                    sc_sz.add_f4(NB * IX_HD);
-                    sc_sz.add(NB * IX_TOPK * 4);
+                    if qsa_ctx > 0 {
+                        st_sz.add_f4(3 * IX_HD);
+                        sc_sz.add_f4(NB * IX_HD);
+                        sc_sz.add(NB * IX_TOPK * 4);
+                    }
+                    if want_mes {
+                        // MES-KV adapter weights
+                        w_sz.add(20 * D * 4);
+                        w_sz.add(20 * 4);
+                        w_sz.add(16 * MES_RANK * 256 * 4);
+                        w_sz.add(16 * 256 * MES_RANK * 4);
+                        w_sz.add(2 * MES_RANK * 256 * 4);
+                        w_sz.add(2 * 256 * MES_RANK * 4);
+                        w_sz.add(2 * MES_RANK * 256 * 4);
+                        w_sz.add(2 * 256 * MES_RANK * 4);
+                        w_sz.add(MES_RANK * 4096 * 4);
+                        w_sz.add(D * MES_RANK * 4);
+                        // MES-KV O(1) persistent state (in state_arena -> reset & save/restore_checkpoint!)
+                        st_sz.add(MES_KC_ROWS * 2 * 256 * 2);
+                        st_sz.add(MES_KC_ROWS * 2 * 256 * 2);
+                        st_sz.add(MES_RING_CAP * 2 * 256 * 2);
+                        st_sz.add(MES_RING_CAP * 2 * 256 * 2);
+                        st_sz.add_f4(MES_RING_CAP * 2);
+                        st_sz.add_f4(2 * MES_BANK_CAP * 256);
+                        st_sz.add_f4(2 * MES_BANK_CAP * 256);
+                        st_sz.add_f4(2 * MES_BANK_CAP);
+                        st_sz.add_f4(2 * MES_BANK_CAP);
+                        st_sz.add_f4(2 * MES_BANK_CAP);
+                        st_sz.add_f4(2 * MES_BANK_CAP);
+                        st_sz.add(2 * MES_BANK_CAP * 4);
+                        st_sz.add_f4(2 * 256);
+                        st_sz.add(6 * 4);
+                        // Per-layer staging scratch
+                        sc_sz.add_f4(MES_CHUNK * 16 * 256);
+                        sc_sz.add_f4(MES_CHUNK * 20);
+                    }
                 }
             }
             if let Some(q) = &l.ple {
@@ -1188,6 +1335,9 @@ impl Gpu {
         if need_logits_buf {
             sc_sz.add_f4(NB * VOCAB);
         }
+        if want_mes {
+            sc_sz.add_f4(PF * 4096);
+        }
         if stamp_enabled || stamp_pf_enabled {
             sc_sz.add(MAX_STAMPS * 8);
         }
@@ -1223,6 +1373,13 @@ impl Gpu {
         }
         let exp_meta = up.bytes(as_bytes(&all_metas));
 
+        let default_mes_b_gates: [f32; 20] = {
+            let mut bg = [0.0f32; 20];
+            bg[2] = -4.0;
+            bg[3] = -4.0;
+            bg
+        };
+        let mut attn_counter = 0usize;
         let mut layers: Vec<GLayer> = w
             .layers
             .iter()
@@ -1242,22 +1399,93 @@ impl Gpu {
                         ga: scratch_arena.f4(NB * 32),
                         gb: scratch_arena.f4(NB * 32),
                     },
-                    Mixer::Attn { q, k, v, o, q_norm, k_norm, ix_qk, ix_q_norm, ix_k_norm } => GMixer::Attn {
-                        qkv_ix: up.s8(&[q, k, v, ix_qk], 1),
-                        o: up.s8(&[o], 1),
-                        q_norm: up.f32s(q_norm),
-                        k_norm: up.f32s(k_norm),
-                        ix_q_norm: up.f32s(ix_q_norm),
-                        ix_k_norm: up.f32s(ix_k_norm),
-                        kc: 0,
-                        vc: 0,
-                        ks: 0,
-                        vs: 0,
-                        ix_pooled: 0,
-                        ix_tail: state_arena.f4(3 * IX_HD),
-                        ix_raw: scratch_arena.f4(NB * IX_HD),
-                        last_sel: scratch_arena.alloc(NB * IX_TOPK * 4),
-                    },
+                    Mixer::Attn { q, k, v, o, q_norm, k_norm, ix_qk, ix_q_norm, ix_k_norm } => {
+                        let a_idx = attn_counter;
+                        attn_counter += 1;
+                        let (ix_tail, ix_raw, last_sel) = if qsa_ctx > 0 {
+                            (state_arena.f4(3 * IX_HD), scratch_arena.f4(NB * IX_HD), scratch_arena.alloc(NB * IX_TOPK * 4))
+                        } else {
+                            (0, 0, 0)
+                        };
+                        let mes = if want_mes {
+                            let (w_gates, b_gates, lqa, lqb, lka, lkb, lva, lvb, loa, lob) = if let Some(ad) = mes_adapter {
+                                let lw = &ad.layers[a_idx];
+                                (
+                                    up.f32s(&lw.w_gates),
+                                    up.f32s(&lw.b_gates),
+                                    up.f32s(&lw.lora_q_a),
+                                    up.f32s(&lw.lora_q_b),
+                                    up.f32s(&lw.lora_k_a),
+                                    up.f32s(&lw.lora_k_b),
+                                    up.f32s(&lw.lora_v_a),
+                                    up.f32s(&lw.lora_v_b),
+                                    up.f32s(&lw.lora_o_a),
+                                    up.f32s(&lw.lora_o_b),
+                                )
+                            } else {
+                                (
+                                    up.zeros(20 * D * 4),
+                                    up.f32s(&default_mes_b_gates),
+                                    up.zeros(16 * MES_RANK * 256 * 4),
+                                    up.zeros(16 * 256 * MES_RANK * 4),
+                                    up.zeros(2 * MES_RANK * 256 * 4),
+                                    up.zeros(2 * 256 * MES_RANK * 4),
+                                    up.zeros(2 * MES_RANK * 256 * 4),
+                                    up.zeros(2 * 256 * MES_RANK * 4),
+                                    up.zeros(MES_RANK * 4096 * 4),
+                                    up.zeros(D * MES_RANK * 4),
+                                )
+                            };
+                            Some(GMes {
+                                attn_idx: a_idx,
+                                kc: state_arena.alloc(MES_KC_ROWS * 2 * 256 * 2),
+                                vc: state_arena.alloc(MES_KC_ROWS * 2 * 256 * 2),
+                                k_ev_ring: state_arena.alloc(MES_RING_CAP * 2 * 256 * 2),
+                                v_ev_ring: state_arena.alloc(MES_RING_CAP * 2 * 256 * 2),
+                                beta_ring: state_arena.f4(MES_RING_CAP * 2),
+                                bk_f32: state_arena.f4(2 * MES_BANK_CAP * 256),
+                                bv_f32: state_arena.f4(2 * MES_BANK_CAP * 256),
+                                bmass: state_arena.f4(2 * MES_BANK_CAP),
+                                log_bmass: state_arena.f4(2 * MES_BANK_CAP),
+                                butil: state_arena.f4(2 * MES_BANK_CAP),
+                                udelta: state_arena.f4(2 * MES_BANK_CAP),
+                                bpos: state_arena.alloc(2 * MES_BANK_CAP * 4),
+                                prev_q_grp: state_arena.f4(2 * 256),
+                                meta: state_arena.alloc(6 * 4),
+                                qs_save: scratch_arena.f4(MES_CHUNK * 16 * 256),
+                                gate_stage: scratch_arena.f4(MES_CHUNK * 20),
+                                w_gates,
+                                b_gates,
+                                lora_q_a: lqa,
+                                lora_q_b: lqb,
+                                lora_k_a: lka,
+                                lora_k_b: lkb,
+                                lora_v_a: lva,
+                                lora_v_b: lvb,
+                                lora_o_a: loa,
+                                lora_o_b: lob,
+                            })
+                        } else {
+                            None
+                        };
+                        GMixer::Attn {
+                            qkv_ix: up.s8(&[q, k, v, ix_qk], 1),
+                            o: up.s8(&[o], 1),
+                            q_norm: up.f32s(q_norm),
+                            k_norm: up.f32s(k_norm),
+                            ix_q_norm: up.f32s(ix_q_norm),
+                            ix_k_norm: up.f32s(ix_k_norm),
+                            kc: 0,
+                            vc: 0,
+                            ks: 0,
+                            vs: 0,
+                            ix_pooled: 0,
+                            ix_tail,
+                            ix_raw,
+                            last_sel,
+                            mes,
+                        }
+                    }
                 };
                 let ple = l.ple.as_ref().map(|q| GPle {
                     key: up.s8(&[&q.key], 1),
@@ -1347,10 +1575,11 @@ impl Gpu {
             cand_i: scratch_arena.f4(NB * LM_CANDS_SAMPLE),
             logits: if need_logits_buf { scratch_arena.f4(NB * VOCAB) } else { 0 },
             am: scratch_arena.f4(NB),
+            mes_bnk_out: if want_mes { scratch_arena.f4(PF * 4096) } else { 0 },
         };
         let stamp_buf = if stamp_enabled || stamp_pf_enabled { scratch_arena.alloc(MAX_STAMPS * 8) } else { 0 };
 
-        // 本体重み・作業バッファ確保後の空き VRAM に基づき、QSA Indexer 圧縮キーと KV キャッシュを配置する
+        // 本体重み・作業バッファ確保後の空き VRAM に基づき、QSA Indexer 圧縮キーと KV キャッシュを配置する (MES-KV 推論時は 0 B!)
         let n_full = layers.iter().filter(|l| matches!(l.mixer, GMixer::Attn { .. })).count();
         let ix_pooled_one = max_blocks * IX_HD * 2; // BF16
         let ix_pooled_total = n_full * ix_pooled_one;
@@ -1360,63 +1589,65 @@ impl Gpu {
         let mut _total_vram = 0usize;
         let _ = unsafe { sys::cuMemGetInfo_v2(&mut free_vram, &mut _total_vram) };
         let safety_margin = 384usize << 20;
-        let kv_mode = resolve_kv_mode(max_ctx, free_vram, ix_pooled_total + dfly_reserve + safety_margin);
-        let ix_on_host = kv_mode.is_host() && ix_pooled_total + dfly_reserve + safety_margin > free_vram;
-        // KV / ix_pooled の VRAM 配置分を 1 つの連続アリーナへ集約
-        let mut kv_sz = ArenaSizer::new();
-        for _ in 0..n_full {
-            if !ix_on_host {
-                kv_sz.add(ix_pooled_one);
-            }
-            if !kv_mode.is_host() {
-                if kv_mode.is_q8() {
-                    let data_b = max_ctx * 512;
-                    let sc_b = max_ctx * 8 * 2;
-                    kv_sz.add(data_b);
-                    kv_sz.add(data_b);
-                    kv_sz.add(sc_b);
-                    kv_sz.add(sc_b);
-                } else {
-                    let data_b = max_ctx * 512 * 2;
-                    kv_sz.add(data_b);
-                    kv_sz.add(data_b);
+        let kv_mode = if want_mes { KvMode::MesKv } else { resolve_kv_mode(kv_override, qsa_ctx, free_vram, ix_pooled_total + dfly_reserve + safety_margin) };
+        if qsa_ctx > 0 {
+            let qsa_kv_mode = if kv_mode.is_mes() { KvMode::Bf16 } else { kv_mode };
+            let ix_on_host = qsa_kv_mode.is_host() && ix_pooled_total + dfly_reserve + safety_margin > free_vram;
+            let mut kv_sz = ArenaSizer::new();
+            for _ in 0..n_full {
+                if !ix_on_host {
+                    kv_sz.add(ix_pooled_one);
+                }
+                if !qsa_kv_mode.is_host() {
+                    if qsa_kv_mode.is_q8() {
+                        let data_b = qsa_ctx * 512;
+                        let sc_b = qsa_ctx * 8 * 2;
+                        kv_sz.add(data_b);
+                        kv_sz.add(data_b);
+                        kv_sz.add(sc_b);
+                        kv_sz.add(sc_b);
+                    } else {
+                        let data_b = qsa_ctx * 512 * 2;
+                        kv_sz.add(data_b);
+                        kv_sz.add(data_b);
+                    }
                 }
             }
-        }
-        let mut kv_arena = if kv_sz.off > 0 {
-            let a = VramArena::new_zeroed(kv_sz.total(), &stream);
-            up.total += a.cap;
-            Some(a)
-        } else {
-            None
-        };
-        for l in &mut layers {
-            if let GMixer::Attn { kc, vc, ks, vs, ix_pooled, .. } = &mut l.mixer {
-                *ix_pooled = if ix_on_host { mapped(ix_pooled_one, true).0 } else { kv_arena.as_mut().unwrap().alloc(ix_pooled_one) };
-                if kv_mode.is_q8() {
-                    let data_b = max_ctx * 512;
-                    let sc_b = max_ctx * 8 * 2;
-                    if kv_mode.is_host() {
-                        *kc = mapped(data_b, true).0;
-                        *vc = mapped(data_b, true).0;
-                        *ks = mapped(sc_b, true).0;
-                        *vs = mapped(sc_b, true).0;
+            let mut kv_arena = if kv_sz.off > 0 {
+                let a = VramArena::new_zeroed(kv_sz.total(), &stream);
+                up.total += a.cap;
+                Some(a)
+            } else {
+                None
+            };
+            for l in &mut layers {
+                if let GMixer::Attn { kc, vc, ks, vs, ix_pooled, .. } = &mut l.mixer {
+                    *ix_pooled = if ix_on_host { mapped(ix_pooled_one, true).0 } else { kv_arena.as_mut().unwrap().alloc(ix_pooled_one) };
+                    if qsa_kv_mode.is_q8() {
+                        let data_b = qsa_ctx * 512;
+                        let sc_b = qsa_ctx * 8 * 2;
+                        if qsa_kv_mode.is_host() {
+                            *kc = mapped(data_b, true).0;
+                            *vc = mapped(data_b, true).0;
+                            *ks = mapped(sc_b, true).0;
+                            *vs = mapped(sc_b, true).0;
+                        } else {
+                            let ka = kv_arena.as_mut().unwrap();
+                            *kc = ka.alloc(data_b);
+                            *vc = ka.alloc(data_b);
+                            *ks = ka.alloc(sc_b);
+                            *vs = ka.alloc(sc_b);
+                        }
                     } else {
-                        let ka = kv_arena.as_mut().unwrap();
-                        *kc = ka.alloc(data_b);
-                        *vc = ka.alloc(data_b);
-                        *ks = ka.alloc(sc_b);
-                        *vs = ka.alloc(sc_b);
-                    }
-                } else {
-                    let data_b = max_ctx * 512 * 2;
-                    if kv_mode.is_host() {
-                        *kc = mapped(data_b, true).0;
-                        *vc = mapped(data_b, true).0;
-                    } else {
-                        let ka = kv_arena.as_mut().unwrap();
-                        *kc = ka.alloc(data_b);
-                        *vc = ka.alloc(data_b);
+                        let data_b = qsa_ctx * 512 * 2;
+                        if qsa_kv_mode.is_host() {
+                            *kc = mapped(data_b, true).0;
+                            *vc = mapped(data_b, true).0;
+                        } else {
+                            let ka = kv_arena.as_mut().unwrap();
+                            *kc = ka.alloc(data_b);
+                            *vc = ka.alloc(data_b);
+                        }
                     }
                 }
             }
@@ -1442,14 +1673,46 @@ impl Gpu {
         let (ev_fork, ev_join, ev_cfork, ev_cjoin) = (make_ev(), make_ev(), make_ev(), make_ev());
         let mut gdn_descs: Vec<[u64; 9]> = Vec::new();
         let mut ix_descs: Vec<[u64; 4]> = Vec::new();
+        let mut mes_descs: Vec<MesLayerDesc> = Vec::new();
         for (il, l) in layers.iter().enumerate() {
             match &l.mixer {
                 GMixer::Gdn { raw, conv, hist, ga, gb, a_neg, dt_bias, s, .. } => {
                     let done16 = b.gdn_done + (il * 16 * 4) as u64;
                     gdn_descs.push([*raw, *conv, *hist, *ga, *gb, *a_neg, *dt_bias, *s, done16]);
                 }
-                GMixer::Attn { ix_raw, ix_k_norm, ix_tail, ix_pooled, .. } => {
-                    ix_descs.push([*ix_raw, *ix_k_norm, *ix_tail, *ix_pooled]);
+                GMixer::Attn { ix_raw, ix_k_norm, ix_tail, ix_pooled, mes, .. } => {
+                    if qsa_ctx > 0 {
+                        ix_descs.push([*ix_raw, *ix_k_norm, *ix_tail, *ix_pooled]);
+                    }
+                    if let Some(m) = mes {
+                        mes_descs.push(MesLayerDesc {
+                            kc: m.kc,
+                            vc: m.vc,
+                            qs_save: m.qs_save,
+                            gate_stage: m.gate_stage,
+                            k_ev_ring: m.k_ev_ring,
+                            v_ev_ring: m.v_ev_ring,
+                            beta_ring: m.beta_ring,
+                            bk_f32: m.bk_f32,
+                            bv_f32: m.bv_f32,
+                            bmass: m.bmass,
+                            log_bmass: m.log_bmass,
+                            butil: m.butil,
+                            udelta: m.udelta,
+                            bpos: m.bpos,
+                            prev_q_grp: m.prev_q_grp,
+                            meta: m.meta,
+                            lora_k_a: m.lora_k_a,
+                            lora_k_b: m.lora_k_b,
+                            lora_v_a: m.lora_v_a,
+                            lora_v_b: m.lora_v_b,
+                            lora_q_a: m.lora_q_a,
+                            lora_q_b: m.lora_q_b,
+                            slot_epoch: 0,
+                            tok_slot: 0,
+                            tok_epoch: 0,
+                        });
+                    }
                 }
             }
         }
@@ -1462,8 +1725,10 @@ impl Gpu {
         };
         let n_gdn_commit = gdn_descs.len();
         let n_ix_commit = ix_descs.len();
+        let n_mes_commit = mes_descs.len();
         let gdn_commit_descs = upload_small(as_bytes(&gdn_descs));
         let ix_commit_descs = upload_small(as_bytes(&ix_descs));
+        let mes_commit_descs = upload_small(as_bytes(&mes_descs));
         let (l2_window_max, persist_l2_bytes) = unsafe {
             let mut dev: sys::CUdevice = 0;
             if sys::cuCtxGetDevice(&mut dev) == sys::CUresult::CUDA_SUCCESS {
@@ -1551,8 +1816,10 @@ impl Gpu {
             ev_cjoin,
             gdn_commit_descs,
             ix_commit_descs,
+            mes_commit_descs,
             n_gdn_commit,
             n_ix_commit,
+            n_mes_commit,
             step1_short_graphs: [None, None, None],
             verify_short_graphs: [None, None, None],
             l2_window_max,
@@ -1605,8 +1872,8 @@ impl Gpu {
         l2_window: Option<(P, usize, sys::CUaccessProperty)>,
     ) {
         let g: Grid = grid.into();
-        let mut vals = [0u64; 20];
-        let mut ptrs = [std::ptr::null_mut::<c_void>(); 20];
+        let mut vals = [0u64; 32];
+        let mut ptrs = [std::ptr::null_mut::<c_void>(); 32];
         let argc = args.len();
         debug_assert!(argc <= vals.len());
         vals[..argc].copy_from_slice(args);
@@ -2086,7 +2353,7 @@ impl Gpu {
                         }
                     }
                 }
-                GMixer::Attn { qkv_ix, o, q_norm, k_norm, ix_q_norm, ix_k_norm, kc, vc, ks, vs, ix_pooled, ix_tail, ix_raw, last_sel } => {
+                GMixer::Attn { qkv_ix, o, q_norm, k_norm, ix_q_norm, ix_k_norm, kc, vc, ks, vs, ix_pooled, ix_tail, ix_raw, last_sel, mes } => {
                     if n == 1 {
                         k!(self, "fwht", D / 128, 32, 0; b.xin, b.xr);
                         self.mv_s8(qkv_ix, b.xr, b.big, 1);
@@ -2094,32 +2361,59 @@ impl Gpu {
                         k!(self, "fwht_f16", n * D / 128, 32, 0; b.xin, b.xr);
                         k!(self, "mv_s8k_tc_f16", qkv_ix.padded_rows / 16, 128, 0; qkv_ix.q, qkv_ix.eff, b.xr, b.big, qkv_ix.logical_rows as i32, qkv_ix.padded_rows as i32, qkv_ix.cols as i32, n as i32);
                     }
-                    let qk_name = if self.kv_mode.is_q8() { "qk_prep_q8" } else { "qk_prep_bf16" };
-                    let ix_q = b.t1;
-                    self.fork_join(
-                        |s| k!(s, qk_name, (22usize, n), 256, 0; b.big, *q_norm, *k_norm, *ix_q_norm, b.t2, *kc, *vc, *ks, *vs, ix_q, pos_ptr, QKV_IX_STRIDE as i32),
-                        |s, s2| k_on!(s, s2, "ix_key_append", 1usize, 128, 0; b.big, QKV_IX_STRIDE as i32, (9216 + IX_NH * IX_HD) as i32, *ix_k_norm, *ix_tail, *ix_raw, *ix_pooled, pos_ptr, n as i32, ci),
-                    );
-                    if !skip_qsa {
-                        k!(self, "qsa_score_decode", 72usize, 256, 0; ix_q, *ix_pooled, pos_ptr, n as i32, self.max_blocks as i32, b.xr);
-                        k!(self, "qsa_topk_512", n, 256, 0; b.xr, pos_ptr, 0i32, self.max_blocks as i32, *last_sel);
-                    }
-                    if n == 1 {
-                        let attn_name = if self.kv_mode.is_q8() { "attn_q8_fwht" } else { "attn_bf16_fwht" };
-                        k!(self, attn_name, (16usize, 1usize), 256, 0; b.t2, *kc, *vc, *ks, *vs, b.big, QKV_IX_STRIDE as i32, *last_sel, b.hn, pos_ptr);
-                        k!(self, "mv_s8k_n1_w4_inj", o.logical_rows.div_ceil(4), 128, 0; o.q, o.eff, b.hn, b.h, b.inj, o.logical_rows as i32, o.padded_rows as i32, o.cols as i32);
-                    } else {
-                        let attn_name = if self.kv_mode.is_q8() { "attn_q8_fwht_f16" } else { "attn_bf16_fwht_f16" };
-                        k!(self, attn_name, (16usize, n), 256, 0; b.t2, *kc, *vc, *ks, *vs, b.big, QKV_IX_STRIDE as i32, *last_sel, b.hn, pos_ptr);
-                        if matches!(body_lm, BodyLm::Last(_)) && !skip_qsa {
-                            k!(self, "copy_sel_row", 1usize, 256, 0; *last_sel, (n - 1) as i32, *last_sel);
-                        }
-                        if o.cols.is_multiple_of(1024) {
-                            k!(self, "mv_s8k_tc_sk4_f16", (o.logical_rows.div_ceil(16), 4), 128, 0; o.q, o.eff, b.hn, b.t1, o.logical_rows as i32, o.padded_rows as i32, o.cols as i32, n as i32);
-                            k!(self, "inj_rms_fwht_hc_f16", HC * n, 256, 0; b.t1, b.inj, b.h, l.mlp_hc.norm, b.hn, b.xr, n as i32);
-                            mlp_hc_ready = true;
+                    if self.kv_mode.is_mes() {
+                        let m = mes.as_ref().expect("MES-KV 未初期化");
+                        self.fork_join(
+                            |s| k!(s, "mes_qk_prep", (18usize, n), 256, 0; b.big, *q_norm, *k_norm, b.t2, m.qs_save, m.kc, m.vc, pos_ptr, 0i32, QKV_IX_STRIDE as i32),
+                            |s, s2| k_on!(s, s2, "mes_gate_proj", (20usize, n), 256, 0; b.xin, m.w_gates, m.b_gates, m.gate_stage),
+                        );
+                        if n == 1 {
+                            k!(self, "mes_attn_fwht", (16usize, 1usize), 256, 0; b.t2, m.kc, m.vc, b.big, QKV_IX_STRIDE as i32, m.gate_stage, m.log_bmass, m.lora_q_a, m.lora_q_b, m.meta, pos_ptr, 0i32, b.hn, b.mes_bnk_out);
+                            k!(self, "mv_s8k_n1_w4_inj", o.logical_rows.div_ceil(4), 128, 0; o.q, o.eff, b.hn, b.h, b.inj, o.logical_rows as i32, o.padded_rows as i32, o.cols as i32);
+                            k!(self, "mes_lora_o_inj", 1usize, 256, 0; b.mes_bnk_out, m.lora_o_a, m.lora_o_b, b.inj, m.meta, b.h);
                         } else {
-                            k!(self, "mv_s8k_tc_inj_f16", o.padded_rows / 16, 128, 0; o.q, o.eff, b.hn, b.h, b.inj, o.logical_rows as i32, o.padded_rows as i32, o.cols as i32, n as i32);
+                            k!(self, "mes_attn_fwht_f16", (16usize, n), 256, 0; b.t2, m.kc, m.vc, b.big, QKV_IX_STRIDE as i32, m.gate_stage, m.log_bmass, m.lora_q_a, m.lora_q_b, m.meta, pos_ptr, 0i32, b.hn, b.mes_bnk_out);
+                            if o.cols.is_multiple_of(1024) {
+                                k!(self, "mv_s8k_tc_sk4_f16", (o.logical_rows.div_ceil(16), 4), 128, 0; o.q, o.eff, b.hn, b.t1, o.logical_rows as i32, o.padded_rows as i32, o.cols as i32, n as i32);
+                                k!(self, "mes_lora_o_inj", n, 256, 0; b.mes_bnk_out, m.lora_o_a, m.lora_o_b, 0u64, m.meta, b.t1);
+                                k!(self, "inj_rms_fwht_hc_f16", HC * n, 256, 0; b.t1, b.inj, b.h, l.mlp_hc.norm, b.hn, b.xr, n as i32);
+                                mlp_hc_ready = true;
+                            } else {
+                                k!(self, "mv_s8k_tc_inj_f16", o.padded_rows / 16, 128, 0; o.q, o.eff, b.hn, b.h, b.inj, o.logical_rows as i32, o.padded_rows as i32, o.cols as i32, n as i32);
+                                k!(self, "mes_lora_o_inj", n, 256, 0; b.mes_bnk_out, m.lora_o_a, m.lora_o_b, b.inj, m.meta, b.h);
+                            }
+                        }
+                        if commit_inplace {
+                            k!(self, "mes_commit_one", 2usize, 256, 0; self.mes_commit_descs, m.attn_idx as i32, pos_ptr, 0i32, n as i32);
+                        }
+                    } else {
+                        let qk_name = if self.kv_mode.is_q8() { "qk_prep_q8" } else { "qk_prep_bf16" };
+                        let ix_q = b.t1;
+                        self.fork_join(
+                            |s| k!(s, qk_name, (22usize, n), 256, 0; b.big, *q_norm, *k_norm, *ix_q_norm, b.t2, *kc, *vc, *ks, *vs, ix_q, pos_ptr, QKV_IX_STRIDE as i32),
+                            |s, s2| k_on!(s, s2, "ix_key_append", 1usize, 128, 0; b.big, QKV_IX_STRIDE as i32, (9216 + IX_NH * IX_HD) as i32, *ix_k_norm, *ix_tail, *ix_raw, *ix_pooled, pos_ptr, n as i32, ci),
+                        );
+                        if !skip_qsa {
+                            k!(self, "qsa_score_decode", 72usize, 256, 0; ix_q, *ix_pooled, pos_ptr, n as i32, self.max_blocks as i32, b.xr);
+                            k!(self, "qsa_topk_512", n, 256, 0; b.xr, pos_ptr, 0i32, self.max_blocks as i32, *last_sel);
+                        }
+                        if n == 1 {
+                            let attn_name = if self.kv_mode.is_q8() { "attn_q8_fwht" } else { "attn_bf16_fwht" };
+                            k!(self, attn_name, (16usize, 1usize), 256, 0; b.t2, *kc, *vc, *ks, *vs, b.big, QKV_IX_STRIDE as i32, *last_sel, b.hn, pos_ptr);
+                            k!(self, "mv_s8k_n1_w4_inj", o.logical_rows.div_ceil(4), 128, 0; o.q, o.eff, b.hn, b.h, b.inj, o.logical_rows as i32, o.padded_rows as i32, o.cols as i32);
+                        } else {
+                            let attn_name = if self.kv_mode.is_q8() { "attn_q8_fwht_f16" } else { "attn_bf16_fwht_f16" };
+                            k!(self, attn_name, (16usize, n), 256, 0; b.t2, *kc, *vc, *ks, *vs, b.big, QKV_IX_STRIDE as i32, *last_sel, b.hn, pos_ptr);
+                            if matches!(body_lm, BodyLm::Last(_)) && !skip_qsa {
+                                k!(self, "copy_sel_row", 1usize, 256, 0; *last_sel, (n - 1) as i32, *last_sel);
+                            }
+                            if o.cols.is_multiple_of(1024) {
+                                k!(self, "mv_s8k_tc_sk4_f16", (o.logical_rows.div_ceil(16), 4), 128, 0; o.q, o.eff, b.hn, b.t1, o.logical_rows as i32, o.padded_rows as i32, o.cols as i32, n as i32);
+                                k!(self, "inj_rms_fwht_hc_f16", HC * n, 256, 0; b.t1, b.inj, b.h, l.mlp_hc.norm, b.hn, b.xr, n as i32);
+                                mlp_hc_ready = true;
+                            } else {
+                                k!(self, "mv_s8k_tc_inj_f16", o.padded_rows / 16, 128, 0; o.q, o.eff, b.hn, b.h, b.inj, o.logical_rows as i32, o.padded_rows as i32, o.cols as i32, n as i32);
+                            }
                         }
                     }
                 }
@@ -2377,7 +2671,7 @@ impl Gpu {
         let old_attn = matches!(pf_old.as_deref(), Some("1" | "attn"));
         // QSA スコア領域として b.z + b.hn (連続 50.33 MB = PF * 12288 f32) を共用し、サブバッチ数を最大 4x 削減!
         let qsa_score_floats = if b.hn == b.z + (PF * 4096 * 4) as u64 { PF * (4096 + HCD) } else { PF * 4096 };
-        let sb_cap = (qsa_score_floats / self.max_blocks).clamp(1, 256);
+        let sb_cap = (qsa_score_floats / self.max_blocks.max(1)).clamp(1, 256);
         k!(self, "embed_h_init", (n, D / 128), 32, 0; self.embed_dev, self.hio_dev + HIO_TOKS as u64, b.h);
 
         for (il, l) in self.layers.iter().enumerate() {
@@ -2421,34 +2715,52 @@ impl Gpu {
                         self.mv_s8_pf_inj(out, b.hn, n);
                     }
                 }
-                GMixer::Attn { qkv_ix, o, q_norm, k_norm, ix_q_norm, ix_k_norm, kc, vc, ks, vs, ix_pooled, ix_tail, last_sel, .. } => {
+                GMixer::Attn { qkv_ix, o, q_norm, k_norm, ix_q_norm, ix_k_norm, kc, vc, ks, vs, ix_pooled, ix_tail, last_sel, mes, .. } => {
                     k!(self, "fwht_f16_pf", n * D / 128, 32, 0; b.xin, b.xr);
                     self.mv_s8_pf(qkv_ix, b.xr, b.big, n);
-                    let qk_name = if self.kv_mode.is_q8() { "qk_prep_q8" } else { "qk_prep_bf16" };
-                    let ix_q = b.t1;
-                    let pf_sel = b.t1 + (PF * IX_NH * IX_HD * 4) as u64;
-                    k!(self, qk_name, (22usize, n), 256, 0; b.big, *q_norm, *k_norm, *ix_q_norm, b.t2, *kc, *vc, *ks, *vs, ix_q, pos_ptr, QKV_IX_STRIDE as i32);
-                    k!(self, "ix_key_append_pf", n.div_ceil(4), 128, 0; b.big, QKV_IX_STRIDE as i32, (9216 + IX_NH * IX_HD) as i32, *ix_k_norm, *ix_tail, *ix_pooled, pos_ptr, n as i32);
-                    if use_qsa {
-                        for q_off in (0..n).step_by(sb_cap) {
-                            let sb = (n - q_off).min(sb_cap);
-                            k!(self, "qsa_score_pf", (36usize, sb.div_ceil(32)), 128, 0; ix_q, *ix_pooled, pos_ptr, q_off as i32, sb as i32, self.max_blocks as i32, b.z);
-                            let dst_sel = pf_sel + (q_off * IX_TOPK * 4) as u64;
-                            k!(self, "qsa_topk_512", sb, 256, 0; b.z, pos_ptr, q_off as i32, self.max_blocks as i32, dst_sel);
+                    if self.kv_mode.is_mes() {
+                        let m = mes.as_ref().expect("MES-KV 未初期化");
+                        for off in (0..n).step_by(MES_CHUNK) {
+                            let sb = (n - off).min(MES_CHUNK);
+                            let big_sub = b.big + (off * QKV_IX_STRIDE * 4) as u64;
+                            let xin_sub = b.xin + (off * D * 4) as u64;
+                            let qs_sub = b.t2 + (off * 4096 * 4) as u64;
+                            let hn_sub = b.hn + (off * 4096 * 4) as u64;
+                            let bnk_sub = b.mes_bnk_out + (off * 4096 * 4) as u64;
+                            k!(self, "mes_qk_prep", (18usize, sb), 256, 0; big_sub, *q_norm, *k_norm, qs_sub, m.qs_save, m.kc, m.vc, pos_ptr, off as i32, QKV_IX_STRIDE as i32);
+                            k!(self, "mes_gate_proj", (20usize, sb), 256, 0; xin_sub, m.w_gates, m.b_gates, m.gate_stage);
+                            k!(self, "mes_attn_fwht", (16usize, sb), 256, 0; qs_sub, m.kc, m.vc, big_sub, QKV_IX_STRIDE as i32, m.gate_stage, m.log_bmass, m.lora_q_a, m.lora_q_b, m.meta, pos_ptr, off as i32, hn_sub, bnk_sub);
+                            k!(self, "mes_commit_one", 2usize, 256, 0; self.mes_commit_descs, m.attn_idx as i32, pos_ptr, off as i32, sb as i32);
                         }
-                        if is_last {
-                            k!(self, "copy_sel_row", 1usize, 256, 0; pf_sel, (n - 1) as i32, *last_sel);
-                        }
-                        let qsa_attn = if self.kv_mode.is_q8() { "attn_prefill_qsa_q8" } else { "attn_prefill_qsa_bf16" };
-                        k!(self, qsa_attn, (n, 2usize), 256, 0; b.t2, *kc, *vc, *ks, *vs, b.big, QKV_IX_STRIDE as i32, pf_sel, b.hn, pos_ptr, n as i32);
-                    } else if old_attn {
-                        let attn_name = if self.kv_mode.is_q8() { "attn_q8_fwht" } else { "attn_bf16_fwht" };
-                        k!(self, attn_name, (16usize, n), 256, 0; b.t2, *kc, *vc, *ks, *vs, b.big, QKV_IX_STRIDE as i32, 0u64, b.hn, pos_ptr);
+                        self.mv_s8_pf_f32_inj(o, b.hn, n);
+                        k!(self, "mes_lora_o_inj", n, 256, 0; b.mes_bnk_out, m.lora_o_a, m.lora_o_b, b.inj, m.meta, b.h);
                     } else {
-                        let tc_name = if self.kv_mode.is_q8() { "attn_prefill_tc_q8" } else { "attn_prefill_tc" };
-                        k!(self, tc_name, (n.div_ceil(16), 8usize), 128, 0; b.t2, *kc, *vc, *ks, *vs, b.big, QKV_IX_STRIDE as i32, b.hn, pos_ptr, n as i32);
+                        let qk_name = if self.kv_mode.is_q8() { "qk_prep_q8" } else { "qk_prep_bf16" };
+                        let ix_q = b.t1;
+                        let pf_sel = b.t1 + (PF * IX_NH * IX_HD * 4) as u64;
+                        k!(self, qk_name, (22usize, n), 256, 0; b.big, *q_norm, *k_norm, *ix_q_norm, b.t2, *kc, *vc, *ks, *vs, ix_q, pos_ptr, QKV_IX_STRIDE as i32);
+                        k!(self, "ix_key_append_pf", n.div_ceil(4), 128, 0; b.big, QKV_IX_STRIDE as i32, (9216 + IX_NH * IX_HD) as i32, *ix_k_norm, *ix_tail, *ix_pooled, pos_ptr, n as i32);
+                        if use_qsa {
+                            for q_off in (0..n).step_by(sb_cap) {
+                                let sb = (n - q_off).min(sb_cap);
+                                k!(self, "qsa_score_pf", (36usize, sb.div_ceil(32)), 128, 0; ix_q, *ix_pooled, pos_ptr, q_off as i32, sb as i32, self.max_blocks as i32, b.z);
+                                let dst_sel = pf_sel + (q_off * IX_TOPK * 4) as u64;
+                                k!(self, "qsa_topk_512", sb, 256, 0; b.z, pos_ptr, q_off as i32, self.max_blocks as i32, dst_sel);
+                            }
+                            if is_last {
+                                k!(self, "copy_sel_row", 1usize, 256, 0; pf_sel, (n - 1) as i32, *last_sel);
+                            }
+                            let qsa_attn = if self.kv_mode.is_q8() { "attn_prefill_qsa_q8" } else { "attn_prefill_qsa_bf16" };
+                            k!(self, qsa_attn, (n, 2usize), 256, 0; b.t2, *kc, *vc, *ks, *vs, b.big, QKV_IX_STRIDE as i32, pf_sel, b.hn, pos_ptr, n as i32);
+                        } else if old_attn {
+                            let attn_name = if self.kv_mode.is_q8() { "attn_q8_fwht" } else { "attn_bf16_fwht" };
+                            k!(self, attn_name, (16usize, n), 256, 0; b.t2, *kc, *vc, *ks, *vs, b.big, QKV_IX_STRIDE as i32, 0u64, b.hn, pos_ptr);
+                        } else {
+                            let tc_name = if self.kv_mode.is_q8() { "attn_prefill_tc_q8" } else { "attn_prefill_tc" };
+                            k!(self, tc_name, (n.div_ceil(16), 8usize), 128, 0; b.t2, *kc, *vc, *ks, *vs, b.big, QKV_IX_STRIDE as i32, b.hn, pos_ptr, n as i32);
+                        }
+                        self.mv_s8_pf_f32_inj(o, b.hn, n);
                     }
-                    self.mv_s8_pf_f32_inj(o, b.hn, n);
                 }
             }
             self.hyper_pf(&l.mlp_hc, n);
@@ -2515,12 +2827,7 @@ impl Gpu {
         }
     }
 
-    fn commit_body(&self) {
-        self.commit_body_on(&self.stream);
-    }
-
-    fn commit_body_on(&self, stream: &CudaStream) {
-        let pos_ptr = self.hio_dev + HIO_POS as u64;
+    fn commit_ple_gdn_on(&self, stream: &CudaStream) {
         let keep_ptr = self.hio_dev + HIO_KEEP as u64;
         for l in &self.layers {
             if let Some(p) = &l.ple {
@@ -2530,7 +2837,21 @@ impl Gpu {
         if self.n_gdn_commit > 0 {
             k_on!(self, stream, "gdn_commit_batch", (32usize, 4usize, self.n_gdn_commit), 128, 0; self.gdn_commit_descs, keep_ptr);
         }
-        if self.n_ix_commit > 0 {
+    }
+
+    fn commit_body(&self) {
+        self.commit_body_on(&self.stream);
+    }
+
+    fn commit_body_on(&self, stream: &CudaStream) {
+        let pos_ptr = self.hio_dev + HIO_POS as u64;
+        let keep_ptr = self.hio_dev + HIO_KEEP as u64;
+        self.commit_ple_gdn_on(stream);
+        if self.kv_mode.is_mes() {
+            if self.n_mes_commit > 0 {
+                k_on!(self, stream, "mes_commit_batch", (2usize, self.n_mes_commit), 256, 0; self.mes_commit_descs, pos_ptr, keep_ptr);
+            }
+        } else if self.n_ix_commit > 0 {
             k_on!(self, stream, "ix_key_commit_batch", self.n_ix_commit, 128, 0; self.ix_commit_descs, pos_ptr, keep_ptr);
         }
     }
@@ -2622,7 +2943,7 @@ impl Gpu {
             let n = c.len();
             let emit_lm = i == last_idx && last_lm.is_some();
             if !emit_lm && n == PF {
-                if (sim_pos + n) / IX_BLK > IX_TOPK {
+                if !self.kv_mode.is_mes() && (sim_pos + n) / IX_BLK > IX_TOPK {
                     full_qsa_cnt += 1;
                 } else {
                     full_dense_cnt += 1;
@@ -2636,7 +2957,7 @@ impl Gpu {
             let n = c.len();
             let is_last = ci == last_idx;
             let emit_kind = if is_last { last_lm } else { None };
-            let use_qsa = (self.pos + n) / IX_BLK > IX_TOPK;
+            let use_qsa = !self.kv_mode.is_mes() && (self.pos + n) / IX_BLK > IX_TOPK;
             if ci > 0 {
                 self.copy_ple_buf_to_hio(n);
             }
@@ -2748,7 +3069,7 @@ impl Gpu {
         }
         self.write_toks(&[tok], self.pos);
         self.clear_flag();
-        let short_ctx = (self.pos + 1) / IX_BLK <= IX_TOPK;
+        let short_ctx = !self.kv_mode.is_mes() && (self.pos + 1) / IX_BLK <= IX_TOPK;
         let mut g = if short_ctx { self.step1_short_graphs[kind as usize].take() } else { self.step1_graphs[kind as usize].take() };
         self.replay(&mut g, true, |s| {
             s.body_impl(1, true, BodyLm::All(kind), short_ctx);
@@ -2872,7 +3193,7 @@ impl Gpu {
         self.write_toks_verify(toks, self.pos);
         self.clear_flag();
         let kind = LmOutKind::Greedy;
-        let short_ctx = (self.pos + NB) / IX_BLK <= IX_TOPK;
+        let short_ctx = !self.kv_mode.is_mes() && (self.pos + NB) / IX_BLK <= IX_TOPK;
         let mut g = if short_ctx { self.verify_short_graphs[kind as usize].take() } else { self.verify_graphs[kind as usize].take() };
         self.replay(&mut g, true, |s| {
             s.body_impl(NB, false, BodyLm::All(kind), short_ctx);
@@ -2912,7 +3233,7 @@ impl Gpu {
         }
         self.write_toks_verify(toks, self.pos);
         self.clear_flag();
-        let short_ctx = (self.pos + NB) / IX_BLK <= IX_TOPK;
+        let short_ctx = !self.kv_mode.is_mes() && (self.pos + NB) / IX_BLK <= IX_TOPK;
         let mut g = if short_ctx { self.verify_short_graphs[kind as usize].take() } else { self.verify_graphs[kind as usize].take() };
         self.replay(&mut g, true, |s| {
             s.body_impl(NB, false, BodyLm::All(kind), short_ctx);
@@ -3019,10 +3340,20 @@ impl Gpu {
         let mut d = self.dfly.take().expect("DFly2 を読み込んでいない");
         let mut g = if sample { d.commit_draft_sample_graph.take() } else { d.commit_draft_graph.take() };
         self.replay(&mut g, true, |s| {
-            s.fork_join_commit(
-                |s| s.draft_body(&d, s.hio_dev + HIO_ANCHOR as u64, s.hio_dev + HIO_DPOS as u64, s.hio_dev + HIO_KEEP as u64, sample),
-                |s, sc| s.commit_body_on(sc),
-            );
+            if s.kv_mode.is_mes() {
+                if s.n_mes_commit > 0 {
+                    k!(s, "mes_commit_batch", (2usize, s.n_mes_commit), 256, 0; s.mes_commit_descs, s.hio_dev + HIO_POS as u64, s.hio_dev + HIO_KEEP as u64);
+                }
+                s.fork_join_commit(
+                    |s| s.draft_body(&d, s.hio_dev + HIO_ANCHOR as u64, s.hio_dev + HIO_DPOS as u64, s.hio_dev + HIO_KEEP as u64, sample),
+                    |s, sc| s.commit_ple_gdn_on(sc),
+                );
+            } else {
+                s.fork_join_commit(
+                    |s| s.draft_body(&d, s.hio_dev + HIO_ANCHOR as u64, s.hio_dev + HIO_DPOS as u64, s.hio_dev + HIO_KEEP as u64, sample),
+                    |s, sc| s.commit_body_on(sc),
+                );
+            }
             k!(s, "signal_done", 1usize, 32, 0; d.drafts, s.hio_dev + HIO_DRAFTS as u64, (NB - 1) as i32, s.hio_dev + HIO_FLAG as u64, 1u32);
         });
         if sample {

@@ -7,7 +7,8 @@ High-throughput Rust + CUDA inference engine for **Qwen4-35B-A3B** (Strata `.str
 ## Highlights
 
 - **Direct GPU Execution on Strata Quantized Packs**: Repacks S1.5 / S2_E8P / S3_K / S4_K / S6_K / S8_K weights at load time into coalesced planes and warp tiles in VRAM, driving embeddings and CPU–GPU I/O via zero-copy Mapped Pinned Host Memory.
-- **Full QSA (Qwen Sparse Attention) Indexer & Long Context**: O(1) decode and 8x GQA-shared Tensor Core prefill via 4-token compressed keys + exact Radix Select over top-512 blocks (2,048 tokens) + tail (0..3 tokens). Supports `65,536` (64K) context by default and scales up to `1,048,576` (1M) tokens via `--ctx` / `QWENLING_CTX` and `QWENLING_KV` (`auto` / `bf16` / `q8` / `bf16-host` / `q8-host`).
+- **Full QSA (Qwen Sparse Attention) Indexer & Long Context**: O(1) decode and 8x GQA-shared Tensor Core prefill via 4-token compressed keys + exact Radix Select over top-512 blocks (2,048 tokens) + tail (0..3 tokens). Supports `65,536` (64K) context by default and scales up to `16,777,216` (16M) tokens via `--ctx` / `QWENLING_CTX` and `QWENLING_KV` (`auto` / `bf16` / `q8` / `bf16-host` / `q8-host` / `mes`).
+- **Constant-Memory O(1) `MES-KV` Mode (`--kv mes`)**: Natively supports [`mikan-919/Qwen4-35B-A3B-MES-KV`](https://huggingface.co/mikan-919/Qwen4-35B-A3B-MES-KV) (`mes_kv.safetensors`, 10.75 MiB), replacing all 10 QSA layers' $O(T)$ KV caches with a fixed 396.6 MiB disjoint 2,048-token local ring + 4,096-slot Time-Invariant Landmark Salience bank (`0 B/token` growth) fully integrated with DFly2 7-token speculative decoding, CUDA Graphs, and 1-DMA prefix checkpoints.
 - **Custom Blackwell (`sm_120`) CUDA Kernels**: NVRTC compilation with persistent SASS CUBIN / PTX disk caching, Tensor Core MMA, register-resident GDN state updates, Chunked WY Prefill (`PF=1024`), Coarse-to-Fine `lm_head`, and Programmatic Dependent Launch (PDL) + CUDA Graph replay.
 - **Probabilistic Sampling & Exact Speculative Rejection Sampling**: Defaults to `temperature=1.0, top_k=20, top_p=0.95` matching Qwen4's `generation_config.json` (plus `min_p`, `seed`, and `--temp 0` / `--greedy`). With DFly2 enabled, draft sampling runs inside CUDA Graphs and verifies via mathematically unbiased Speculative Rejection Sampling (Leviathan / Chen 2023).
 - **DFly2 Speculative Decoding**: Shares full-attention KV caches and QSA selected blocks (layers 27/31/35/39) directly with the 7-token draft model, verifying 8 rows in one target pass and overlapping asynchronous `commit+draft` execution.
@@ -22,6 +23,7 @@ High-throughput Rust + CUDA inference engine for **Qwen4-35B-A3B** (Strata `.str
   - `*PLE*.gguf` (PLE n-gram embedding table)
   - `tokenizer.json`
 - Optional for speculative decoding: DFly2 `model.safetensors` (`shisuiki/Qwen4-35B-A3B-DFly2`)
+- Optional for constant-memory O(1) `MES-KV`: `mes_kv.safetensors` from [`mikan-919/Qwen4-35B-A3B-MES-KV`](https://huggingface.co/mikan-919/Qwen4-35B-A3B-MES-KV) (auto-detected inside the model directory with `--kv mes`, or pass `--mes <path>`)
 
 ## Build & Test
 
@@ -51,6 +53,10 @@ nix develop -c ./target/release/qwenling models/compact --chat low 512
 # With DFly2 speculative decoding
 QWENLING_DFLY=models/dfly2/model.safetensors \
   nix develop -c ./target/release/qwenling models/compact --chat low 512
+
+# With O(1) constant-memory MES-KV (1M context) + DFly2 speculative decoding
+QWENLING_DFLY=models/dfly2/model.safetensors \
+  nix develop -c ./target/release/qwenling models/compact --kv mes --ctx 1m --chat low 1024
 ```
 
 #### Slash Commands & Input Tips
@@ -136,8 +142,9 @@ QWENLING_CPU=1 nix develop -c ./target/release/qwenling models/compact "1+1?" of
 | `QWENLING_TOP_P=<F>` | Default `top_p` (`0.95`; `1.0` disables) |
 | `QWENLING_MIN_P=<F>` | Default `min_p` (`0.0`; `0` disables) |
 | `QWENLING_SEED=<N\|random>` | Default RNG seed (`random`) |
-| `QWENLING_CTX=<N\|64k\|128k\|256k\|1m>` | Maximum context length (`2048..=1048576`, default `65536`) |
-| `QWENLING_KV=<auto\|bf16\|q8\|bf16-host\|q8-host>` | KV cache precision & placement (`auto` selects `bf16` -> `q8` -> `q8-host` based on free VRAM) |
+| `QWENLING_CTX=<N\|64k\|128k\|256k\|1m\|16m>` | Maximum context length (`2048..=16777216`, default `65536`; defaults to `1048576` under `--kv mes`) |
+| `QWENLING_KV=<auto\|bf16\|q8\|bf16-host\|q8-host\|mes>` | KV cache mode (`auto` selects `bf16` -> `q8` -> `q8-host`; `mes` enables constant-memory O(1) `MES-KV`, also via `--kv`) |
+| `QWENLING_MES=<path>` | Path to `mes_kv.safetensors` sidecar (defaults to `<model_dir>/mes_kv.safetensors`, also via `--mes`) |
 | `QWENLING_DFLY=<path>` | Path to DFly2 `model.safetensors` to enable speculative decoding (GPU only) |
 | `QWENLING_DFLY_Q4=1` | Quantize DFly2 weights to Q4_32 to save ~140 MB VRAM (default FP8 E4M3) |
 | `QWENLING_CPU=1` | Run on the reference CPU backend |

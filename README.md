@@ -8,7 +8,8 @@ RTX 5060 Ti 16GB（Blackwell / `sm_120`）向けに極限最適化した GPU 実
 ## 特徴
 
 - **Strata 量子化形式をそのまま GPU 実行**: S1.5 / S2_E8P / S3_K / S4_K / S6_K / S8_K をロード時にコアレスド再配置して VRAM に収め、埋め込み表・CPU-GPU I/O は Mapped Pinned Host Memory でゼロコピー駆動
-- **QSA (Qwen Sparse Attention) Indexer 完全対応・長文コンテキスト**: 4 トークン圧縮キー＋上位 512 ブロック (2048 tok)＋末尾 (0..3 tok) の厳密 Radix Select による O(1) デコード＆GQA 8 倍共有 Tensor Core Prefill。既定 `65,536`（64K）トークン、`--ctx` / `QWENLING_CTX` と `QWENLING_KV`（`auto` / `bf16` / `q8` / `bf16-host` / `q8-host`）で最大 `1,048,576`（1M）トークンまで拡張可能
+- **QSA (Qwen Sparse Attention) Indexer 完全対応・長文コンテキスト**: 4 トークン圧縮キー＋上位 512 ブロック (2048 tok)＋末尾 (0..3 tok) の厳密 Radix Select による O(1) デコード＆GQA 8 倍共有 Tensor Core Prefill。既定 `65,536`（64K）トークン、`--ctx` / `QWENLING_CTX` と `QWENLING_KV`（`auto` / `bf16` / `q8` / `bf16-host` / `q8-host` / `mes`）で最大 `16,777,216`（16M）トークンまで拡張可能
+- **O(1) 定数メモリ `MES-KV` モード (`--kv mes`)**: 全 10 層 QSA を 2048 トークン厳密局所リング + 4096 スロット Time-Invariant Landmark Salience バンク（10 層合計 396.6 MiB 固定、`0 B/token` 増加）に置換する [`mikan-919/Qwen4-35B-A3B-MES-KV`](https://huggingface.co/mikan-919/Qwen4-35B-A3B-MES-KV)（`mes_kv.safetensors`, 10.75 MiB）にネイティブ対応。DFly2 7 語投機的デコード・CUDA Graph・1-DMA プレフィックスチェックポイントと完全統合され、単一 16GB GPU 上で 1M+ コンテキストを定数 VRAM で実行可能
 - **Blackwell (`sm_120`) 向けカスタム CUDA カーネル**: NVRTC コンパイル（PTX キャッシュ付き）、Tensor Core MMA、レジスタ常駐 GDN 状態更新、Chunked WY Prefill（`PF=1024`）、Coarse-to-Fine `lm_head`、PDL + CUDA Graph 再生
 - **確率サンプリング＋厳密 Speculative Rejection Sampling**: Qwen4 の `generation_config.json` に合わせ、既定は `temperature=1.0, top_k=20, top_p=0.95`（`min_p` / `seed` / `--temp 0`・`--greedy` による貪欲法にも対応）。DFly2 有効時は草稿モデルも GPU グラフ内で確率サンプリングし、本体との間で数学的に無バイアスな Speculative Rejection Sampling（Leviathan/Chen 2023）を実行
 - **DFly2 投機的デコード**: 本体の全注意 KV キャッシュと QSA 選択ブロック（層 27/31/35/39）をそのまま共有して 7 語を草稿し、本体が 8 行一括検証・非同期 `commit+draft` オーバーラップ実行（長文でも O(1) 帯域）
@@ -24,6 +25,7 @@ RTX 5060 Ti 16GB（Blackwell / `sm_120`）向けに極限最適化した GPU 実
   - `*PLE*.gguf`（PLE n-gram 埋め込み表）
   - `tokenizer.json`
 - 投機的デコードを使う場合は別途 DFly2（`shisuiki/Qwen4-35B-A3B-DFly2`）の `model.safetensors`
+- O(1) 定数メモリ `MES-KV` を使う場合は [`mikan-919/Qwen4-35B-A3B-MES-KV`](https://huggingface.co/mikan-919/Qwen4-35B-A3B-MES-KV) の `mes_kv.safetensors`（モデルディレクトリ内に置くと `--kv mes` で自動検出、`--mes <path>` でも指定可）
 
 ## ビルド・テスト
 
@@ -53,6 +55,10 @@ nix develop -c ./target/release/qwenling models/compact --chat low 512
 # DFly2 投機的デコード付き
 QWENLING_DFLY=models/dfly2/model.safetensors \
   nix develop -c ./target/release/qwenling models/compact --chat low 512
+
+# O(1) 定数メモリ MES-KV (1M コンテキスト) + DFly2 投機的デコード
+QWENLING_DFLY=models/dfly2/model.safetensors \
+  nix develop -c ./target/release/qwenling models/compact --kv mes --ctx 1m --chat low 1024
 ```
 
 #### スラッシュコマンド・入力ヒント
@@ -147,8 +153,9 @@ QWENLING_CPU=1 nix develop -c ./target/release/qwenling models/compact "1+1は�
 | `QWENLING_TOP_P=<F>` | 既定の `top_p`（既定: `0.95`、`1.0` で無効。CLI `--top-p` でも指定可） |
 | `QWENLING_MIN_P=<F>` | 既定の `min_p`（既定: `0.0`、`0` で無効。CLI `--min-p` でも指定可） |
 | `QWENLING_SEED=<N\|random>` | 既定の乱数シード（既定: `random`。CLI `--seed` でも指定可） |
-| `QWENLING_CTX=<N\|64k\|128k\|256k\|1m>` | 最大コンテキスト長を指定（`2048..=1048576`、既定: `65536`。CLI の `--ctx <N>` でも指定可） |
-| `QWENLING_KV=<auto\|bf16\|q8\|bf16-host\|q8-host>` | KV キャッシュの形式・配置先（既定: `auto`。空き VRAM に応じて `bf16` → `q8` → `q8-host` を自動選択） |
+| `QWENLING_CTX=<N\|64k\|128k\|256k\|1m\|16m>` | 最大コンテキスト長を指定（`2048..=16777216`、既定: `65536`、`--kv mes` 時は既定 `1048576`。CLI の `--ctx <N>` でも指定可） |
+| `QWENLING_KV=<auto\|bf16\|q8\|bf16-host\|q8-host\|mes>` | KV キャッシュの形式・配置先（既定: `auto`、`mes` で O(1) 定数メモリ `MES-KV`、CLI `--kv` でも指定可） |
+| `QWENLING_MES=<path>` | `MES-KV` サイドカー `mes_kv.safetensors` のパス（省略時は `<モデルディレクトリ>/mes_kv.safetensors`、CLI `--mes` でも指定可） |
 | `QWENLING_DFLY=<path>` | DFly2 の `model.safetensors` を指定して投機的デコードを有効化（GPU 専用） |
 | `QWENLING_DFLY_Q4=1` | DFly2 重みを Q4_32 化して VRAM を約 140 MB 削減（既定は FP8 E4M3） |
 | `QWENLING_CPU=1` | GPU を使わず CPU 参照実装で実行 |

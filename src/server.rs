@@ -415,14 +415,14 @@ enum ToolParamType {
 }
 
 #[derive(Clone, Debug)]
-struct NormalizedTool {
-    name: String,
+pub(crate) struct NormalizedTool {
+    pub(crate) name: String,
     canonical_json: String,
     param_types: HashMap<String, ToolParamType>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum ToolChoice {
+pub(crate) enum ToolChoice {
     None,
     Auto,
     Required,
@@ -430,9 +430,9 @@ enum ToolChoice {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct ParsedToolCall {
-    name: String,
-    arguments_json: String,
+pub(crate) struct ParsedToolCall {
+    pub(crate) name: String,
+    pub(crate) arguments_json: String,
 }
 
 fn classify_param_schema(prop: &Value) -> ToolParamType {
@@ -455,7 +455,7 @@ fn classify_param_schema(prop: &Value) -> ToolParamType {
     }
 }
 
-fn extract_tools(body: &Value) -> Result<Vec<NormalizedTool>, String> {
+pub(crate) fn extract_tools(body: &Value) -> Result<Vec<NormalizedTool>, String> {
     let Some(raw_tools) = body.get("tools") else {
         return Ok(Vec::new());
     };
@@ -495,7 +495,7 @@ fn extract_tools(body: &Value) -> Result<Vec<NormalizedTool>, String> {
     Ok(out)
 }
 
-fn extract_tool_choice(body: &Value, tools: &[NormalizedTool]) -> Result<ToolChoice, String> {
+pub(crate) fn extract_tool_choice(body: &Value, tools: &[NormalizedTool]) -> Result<ToolChoice, String> {
     match body.get("tool_choice") {
         None | Some(Value::Null) => Ok(if tools.is_empty() { ToolChoice::None } else { ToolChoice::Auto }),
         Some(Value::String(s)) => match s.as_str() {
@@ -693,7 +693,7 @@ fn convert_tool_param_value(raw: &str, ptype: ToolParamType) -> Value {
 }
 
 /// `<tool_call>...</tool_call>` 内部の文字列から Qwen4 `<function=...><parameter=...>...</parameter></function>` (または JSON フォールバック) をパースする。
-fn parse_qwen4_tool_call(inner: &str, tools: &[NormalizedTool]) -> Option<ParsedToolCall> {
+pub(crate) fn parse_qwen4_tool_call(inner: &str, tools: &[NormalizedTool]) -> Option<ParsedToolCall> {
     let trimmed = inner.trim();
     if let Some(after_fn) = trimmed.strip_prefix("<function=") {
         let fn_gt = after_fn.find('>')?;
@@ -878,7 +878,7 @@ impl<'a> ToolStreamParser<'a> {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-struct JsonSchemaSpec {
+pub(crate) struct JsonSchemaSpec {
     name: String,
     description: Option<String>,
     strict: bool,
@@ -887,7 +887,7 @@ struct JsonSchemaSpec {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-enum ResponseFormat {
+pub(crate) enum ResponseFormat {
     Text,
     JsonObject,
     JsonSchema(Arc<JsonSchemaSpec>),
@@ -898,7 +898,7 @@ impl ResponseFormat {
         matches!(self, Self::JsonObject | Self::JsonSchema(_))
     }
 
-    fn validate_output(&self, text: &str) -> Result<(), String> {
+    pub(crate) fn validate_output(&self, text: &str) -> Result<(), String> {
         match self {
             Self::Text => Ok(()),
             Self::JsonObject => validate_json_object(text),
@@ -1032,7 +1032,7 @@ fn validate_schema_node(node: &Value, root: &Value, depth: usize) -> Result<(), 
     }
 }
 
-fn extract_response_format(body: &Value) -> Result<ResponseFormat, String> {
+pub(crate) fn extract_response_format(body: &Value) -> Result<ResponseFormat, String> {
     match body.get("response_format") {
         None | Some(Value::Null) => Ok(ResponseFormat::Text),
         Some(Value::Object(map)) => match map.get("type").and_then(Value::as_str) {
@@ -1581,7 +1581,7 @@ fn extract_text_content(val: Option<&Value>) -> Result<String, String> {
 
 /// OpenAI messages 配列を Qwen4 のチャットテンプレート (chat_template.jinja 準拠) に変換する。
 /// 戻り値は `(レンダリング済み全文, 先頭 system/developer ブロック終端のバイト位置)`。
-fn render_chat_messages_with_sys_end(
+pub(crate) fn render_chat_messages_with_sys_end(
     messages: &[Value],
     effort: &str,
     tools: &[NormalizedTool],
@@ -2695,6 +2695,7 @@ pub(crate) fn run_server(
                                 "status": "ok",
                                 "engine": engine_label,
                                 "kv_cache": kv_label,
+                                "constant_memory": kv_label == "mes",
                                 "model": DEFAULT_MODEL_ID,
                                 "max_ctx": max_ctx,
                                 "sampling": {
