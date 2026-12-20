@@ -1259,9 +1259,9 @@ impl Gpu {
                         st_sz.add(2 * MES_BANK_CAP * 4);
                         st_sz.add_f4(2 * 256);
                         st_sz.add(6 * 4);
-                        // Per-layer staging scratch
-                        sc_sz.add_f4(MES_CHUNK * 16 * 256);
-                        sc_sz.add_f4(MES_CHUNK * 20);
+                        // Per-layer staging scratch (PF-sized so short prompts < 2304 tok can fuse full-chunk Tensor Core attn_prefill_tc!)
+                        sc_sz.add_f4(PF * 16 * 256);
+                        sc_sz.add_f4(PF * 20);
                     }
                 }
             }
@@ -1452,8 +1452,8 @@ impl Gpu {
                                 bpos: state_arena.alloc(2 * MES_BANK_CAP * 4),
                                 prev_q_grp: state_arena.f4(2 * 256),
                                 meta: state_arena.alloc(6 * 4),
-                                qs_save: scratch_arena.f4(MES_CHUNK * 16 * 256),
-                                gate_stage: scratch_arena.f4(MES_CHUNK * 20),
+                                qs_save: scratch_arena.f4(PF * 16 * 256),
+                                gate_stage: scratch_arena.f4(PF * 20),
                                 w_gates,
                                 b_gates,
                                 lora_q_a: lqa,
@@ -2660,7 +2660,7 @@ impl Gpu {
     }
 
     /// Prefill 専用バッチ順伝播 (9 <= n <= PF=1024)。常に in-place commit し、層ごとのバッファを拡張せず共有バッファをエイリアスする。
-    fn body_prefill(&self, n: usize, last_lm: Option<LmOutKind>, use_qsa: bool) {
+    fn body_prefill(&self, n: usize, last_lm: Option<LmOutKind>, use_qsa: bool, mes_tc_short: bool) {
         let is_last = last_lm.is_some();
         let b = &self.b;
         let pos_ptr = self.hio_dev + HIO_POS as u64;
@@ -2720,20 +2720,30 @@ impl Gpu {
                     self.mv_s8_pf(qkv_ix, b.xr, b.big, n);
                     if self.kv_mode.is_mes() {
                         let m = mes.as_ref().expect("MES-KV 未初期化");
-                        for off in (0..n).step_by(MES_CHUNK) {
-                            let sb = (n - off).min(MES_CHUNK);
-                            let big_sub = b.big + (off * QKV_IX_STRIDE * 4) as u64;
-                            let xin_sub = b.xin + (off * D * 4) as u64;
-                            let qs_sub = b.t2 + (off * 4096 * 4) as u64;
-                            let hn_sub = b.hn + (off * 4096 * 4) as u64;
-                            let bnk_sub = b.mes_bnk_out + (off * 4096 * 4) as u64;
-                            k!(self, "mes_qk_prep", (18usize, sb), 256, 0; big_sub, *q_norm, *k_norm, qs_sub, m.qs_save, m.kc, m.vc, pos_ptr, off as i32, QKV_IX_STRIDE as i32);
-                            k!(self, "mes_gate_proj", (20usize, sb), 256, 0; xin_sub, m.w_gates, m.b_gates, m.gate_stage);
-                            k!(self, "mes_attn_fwht", (16usize, sb), 256, 0; qs_sub, m.kc, m.vc, big_sub, QKV_IX_STRIDE as i32, m.gate_stage, m.log_bmass, m.lora_q_a, m.lora_q_b, m.meta, pos_ptr, off as i32, hn_sub, bnk_sub);
-                            k!(self, "mes_commit_one", 2usize, 256, 0; self.mes_commit_descs, m.attn_idx as i32, pos_ptr, off as i32, sb as i32);
+                        if mes_tc_short && !old_attn {
+                            // < 2304 tok 短〜中文高速パス: リング折り返し & バンク退避前のため m.kc[0..2560] が線形 BF16 KV と完全一致!
+                            // Tensor Core FlashAttention-2 (attn_prefill_tc) をそのまま呼び出し、Vanilla QSA BF16 と 100% bit-exact 一致 & TC 高速化する。
+                            k!(self, "mes_qk_prep", (18usize, n), 256, 0; b.big, *q_norm, *k_norm, b.t2, m.qs_save, m.kc, m.vc, pos_ptr, 0i32, QKV_IX_STRIDE as i32);
+                            k!(self, "mes_gate_proj", (20usize, n), 256, 0; b.xin, m.w_gates, m.b_gates, m.gate_stage);
+                            k!(self, "mes_commit_one", 2usize, 256, 0; self.mes_commit_descs, m.attn_idx as i32, pos_ptr, 0i32, n as i32);
+                            k!(self, "attn_prefill_tc", (n.div_ceil(16), 8usize), 128, 0; b.t2, m.kc, m.vc, 0u64, 0u64, b.big, QKV_IX_STRIDE as i32, b.hn, pos_ptr, n as i32);
+                            self.mv_s8_pf_f32_inj(o, b.hn, n);
+                        } else {
+                            for off in (0..n).step_by(MES_CHUNK) {
+                                let sb = (n - off).min(MES_CHUNK);
+                                let big_sub = b.big + (off * QKV_IX_STRIDE * 4) as u64;
+                                let xin_sub = b.xin + (off * D * 4) as u64;
+                                let qs_sub = b.t2 + (off * 4096 * 4) as u64;
+                                let hn_sub = b.hn + (off * 4096 * 4) as u64;
+                                let bnk_sub = b.mes_bnk_out + (off * 4096 * 4) as u64;
+                                k!(self, "mes_qk_prep", (18usize, sb), 256, 0; big_sub, *q_norm, *k_norm, qs_sub, m.qs_save, m.kc, m.vc, pos_ptr, off as i32, QKV_IX_STRIDE as i32);
+                                k!(self, "mes_gate_proj", (20usize, sb), 256, 0; xin_sub, m.w_gates, m.b_gates, m.gate_stage);
+                                k!(self, "mes_attn_fwht", (16usize, sb), 256, 0; qs_sub, m.kc, m.vc, big_sub, QKV_IX_STRIDE as i32, m.gate_stage, m.log_bmass, m.lora_q_a, m.lora_q_b, m.meta, pos_ptr, off as i32, hn_sub, bnk_sub);
+                                k!(self, "mes_commit_one", 2usize, 256, 0; self.mes_commit_descs, m.attn_idx as i32, pos_ptr, off as i32, sb as i32);
+                            }
+                            self.mv_s8_pf_f32_inj(o, b.hn, n);
+                            k!(self, "mes_lora_o_inj", n, 256, 0; b.mes_bnk_out, m.lora_o_a, m.lora_o_b, b.inj, m.meta, b.h);
                         }
-                        self.mv_s8_pf_f32_inj(o, b.hn, n);
-                        k!(self, "mes_lora_o_inj", n, 256, 0; b.mes_bnk_out, m.lora_o_a, m.lora_o_b, b.inj, m.meta, b.h);
                     } else {
                         let qk_name = if self.kv_mode.is_q8() { "qk_prep_q8" } else { "qk_prep_bf16" };
                         let ix_q = b.t1;
@@ -2973,14 +2983,14 @@ impl Gpu {
                 if use_qsa {
                     let mut g = self.prefill_qsa_graph.take();
                     self.replay(&mut g, false, |s| {
-                        s.body_prefill(PF, None, true);
+                        s.body_prefill(PF, None, true, false);
                         k!(s, "signal_done", 1usize, 32, 0; 0u64, 0u64, 0i32, s.hio_dev + HIO_FLAG as u64, 1u32);
                     });
                     self.prefill_qsa_graph = g;
                 } else {
                     let mut g = self.prefill_full_graph.take();
                     self.replay(&mut g, false, |s| {
-                        s.body_prefill(PF, None, false);
+                        s.body_prefill(PF, None, false, false);
                         k!(s, "signal_done", 1usize, 32, 0; 0u64, 0u64, 0i32, s.hio_dev + HIO_FLAG as u64, 1u32);
                     });
                     self.prefill_full_graph = g;
@@ -2994,7 +3004,8 @@ impl Gpu {
                     self.launch("stamp", 1usize, 32, 0, &[self.stamp_buf, 0u64]);
                 }
                 if n > NB {
-                    self.body_prefill(n, emit_kind, use_qsa);
+                    let mes_tc_short = self.kv_mode.is_mes() && (self.pos + n) < (MES_W_LOC + MES_CHUNK);
+                    self.body_prefill(n, emit_kind, use_qsa, mes_tc_short);
                 } else {
                     self.body(
                         n,
