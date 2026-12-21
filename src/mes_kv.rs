@@ -697,6 +697,10 @@ impl MesTrainWorkspace {
                     slot_epoch: tp.slot_epoch,
                     tok_slot: tp.tok_slot,
                     tok_epoch: tp.tok_epoch,
+                    bnorm: m.bnorm,
+                    bank_cap: m.bank_cap as u64,
+                    tau: m.tau,
+                    _pad_mes: 0,
                 });
             }
         }
@@ -1969,6 +1973,42 @@ pub fn run_bench_mes(w: Weights, tok: &tokenizers::Tokenizer, stops: &[u32; 2], 
 
     let val_16k = load_tokenized_windows(val_data, tok, 1, 120_000, 16384);
     let haystack_pool: Vec<u32> = val_16k.iter().flatten().copied().collect();
+
+    if std::env::var_os("QWENLING_PASSKEY_ONLY").is_some() {
+        let lens: Vec<usize> = std::env::var("QWENLING_PASSKEY_LENS")
+            .ok()
+            .map(|s| s.split(',').filter_map(|x| x.trim().parse::<usize>().ok()).collect())
+            .filter(|v: &Vec<usize>| !v.is_empty())
+            .unwrap_or_else(|| vec![2048, 4096, 8192, 16384, 32768, 65536, 131072]);
+        let bcap = super::mes_runtime_bank_cap();
+        let tau = super::mes_runtime_tau();
+        let mut g_stu = Gpu::new_with_opts(w, 1_048_576, Some("mes"), Some(&adapter), None);
+        if dfly_path.exists() {
+            g_stu.load_dfly(&dfly_path);
+        }
+        let alloc_gb = g_stu.vram as f64 / 1e9;
+        eprintln!("\n=== [Passkey-Only Sweep] Qwen4-35B-A3B-MES-KV (bank_cap={bcap}, tau={tau:.3}, alloc_vram={alloc_gb:.3} GB) ===");
+        let pk = eval_passkey_and_vram(&mut g_stu, tok, stops, &haystack_pool, &lens);
+        let mut tot_h = 0usize;
+        let mut tot_n = 0usize;
+        for p in &pk {
+            tot_h += p.pass_hits;
+            tot_n += p.pass_total;
+            println!(
+                "PASSKEY_POINT\tbank_cap={bcap}\ttau={tau:.3}\tctx={}\thits={}\ttotal={}\tacc={:.1}\talloc_gb={alloc_gb:.3}\tlive_vram_mib={:.1}",
+                p.ctx_toks,
+                p.pass_hits,
+                p.pass_total,
+                100.0 * (p.pass_hits as f64) / (p.pass_total.max(1) as f64),
+                p.vram_mib
+            );
+        }
+        println!(
+            "PASSKEY_SUMMARY\tbank_cap={bcap}\ttau={tau:.3}\toverall={tot_h}/{tot_n} ({:.1}%)\talloc_gb={alloc_gb:.3}",
+            100.0 * (tot_h as f64) / (tot_n.max(1) as f64)
+        );
+        return;
+    }
 
     // ------------------------------------------------------------------------
     // Run 1: Teacher (Qwen4-35B-A3B Vanilla QSA BF16, max_ctx = 65536)

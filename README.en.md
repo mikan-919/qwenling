@@ -8,7 +8,7 @@ High-throughput Rust + CUDA inference engine for **Qwen4-35B-A3B** (Strata `.str
 
 - **Direct GPU Execution on Strata Quantized Packs**: Repacks S1.5 / S2_E8P / S3_K / S4_K / S6_K / S8_K weights at load time into coalesced planes and warp tiles in VRAM, driving embeddings and CPU–GPU I/O via zero-copy Mapped Pinned Host Memory.
 - **Full QSA (Qwen Sparse Attention) Indexer & Long Context**: O(1) decode and 8x GQA-shared Tensor Core prefill via 4-token compressed keys + exact Radix Select over top-512 blocks (2,048 tokens) + tail (0..3 tokens). Supports `65,536` (64K) context by default and scales up to `16,777,216` (16M) tokens via `--ctx` / `QWENLING_CTX` and `QWENLING_KV` (`auto` / `bf16` / `q8` / `bf16-host` / `q8-host` / `mes`).
-- **Constant-Memory O(1) `MES-KV` Mode (`--kv mes`)**: Natively supports [`mikan-919/Qwen4-35B-A3B-MES-KV`](https://huggingface.co/mikan-919/Qwen4-35B-A3B-MES-KV) (`mes_kv.safetensors`, 10.80 MiB; [Technical Report: `10.5281/zenodo.25472883`](https://doi.org/10.5281/zenodo.25472883)), replacing all 10 QSA layers' $O(T)$ KV caches with a fixed 396.6 MiB disjoint 2,048-token local ring + 4,096-slot Time-Invariant Landmark Salience bank (`0 B/token` growth) fully integrated with DFly2 7-token speculative decoding, CUDA Graphs, and 1-DMA prefix checkpoints.
+- **Constant-Memory O(1) `MES-KV` Mode (`--kv mes` / `--mes-cap`)**: Natively supports [`mikan-919/Qwen4-35B-A3B-MES-KV`](https://huggingface.co/mikan-919/Qwen4-35B-A3B-MES-KV) (`mes_kv.safetensors`, 10.80 MiB; [Technical Report: `10.5281/zenodo.25472883`](https://doi.org/10.5281/zenodo.25472883)), replacing all 10 QSA layers' $O(T)$ KV caches with a disjoint 2,048-token local ring + elastic Time-Invariant Landmark Salience bank (default `4,096` slots = fixed `396.6 MiB` total, `0 B/token` growth; zero-retraining elastic scaling up to `49,152` slots and `96K` `100%` Passkey on a single 16 GB GPU via `--mes-cap 8k|16k|32k|48k`) driven by 36-SM GQA-shared BF16 Tensor-Core prefill attention & tiled commit kernels, DFly2 7-token speculative decoding, CUDA Graphs, and 1-DMA prefix checkpoints.
 - **Custom Blackwell (`sm_120`) CUDA Kernels**: NVRTC compilation with persistent SASS CUBIN / PTX disk caching, Tensor Core MMA, register-resident GDN state updates, Chunked WY Prefill (`PF=1024`), Coarse-to-Fine `lm_head`, and Programmatic Dependent Launch (PDL) + CUDA Graph replay.
 - **Probabilistic Sampling & Exact Speculative Rejection Sampling**: Defaults to `temperature=1.0, top_k=20, top_p=0.95` matching Qwen4's `generation_config.json` (plus `min_p`, `seed`, and `--temp 0` / `--greedy`). With DFly2 enabled, draft sampling runs inside CUDA Graphs and verifies via mathematically unbiased Speculative Rejection Sampling (Leviathan / Chen 2023).
 - **DFly2 Speculative Decoding**: Shares full-attention KV caches and QSA selected blocks (layers 27/31/35/39) directly with the 7-token draft model, verifying 8 rows in one target pass and overlapping asynchronous `commit+draft` execution.
@@ -54,9 +54,11 @@ nix develop -c ./target/release/qwenling models/compact --chat low 512
 QWENLING_DFLY=models/dfly2/model.safetensors \
   nix develop -c ./target/release/qwenling models/compact --chat low 512
 
-# With O(1) constant-memory MES-KV (1M context) + DFly2 speculative decoding
+# With O(1) constant-memory MES-KV (1M context) + DFly2 speculative decoding (default 4K slots, or --mes-cap 16k for elastic long-horizon recall)
 QWENLING_DFLY=models/dfly2/model.safetensors \
   nix develop -c ./target/release/qwenling models/compact --kv mes --ctx 1m --chat low 1024
+QWENLING_DFLY=models/dfly2/model.safetensors \
+  nix develop -c ./target/release/qwenling models/compact --kv mes --mes-cap 16k --ctx 1m --chat low 1024
 ```
 
 #### Slash Commands & Input Tips
@@ -145,6 +147,8 @@ QWENLING_CPU=1 nix develop -c ./target/release/qwenling models/compact "1+1?" of
 | `QWENLING_CTX=<N\|64k\|128k\|256k\|1m\|16m>` | Maximum context length (`2048..=16777216`, default `65536`; defaults to `1048576` under `--kv mes`) |
 | `QWENLING_KV=<auto\|bf16\|q8\|bf16-host\|q8-host\|mes>` | KV cache mode (`auto` selects `bf16` -> `q8` -> `q8-host`; `mes` enables constant-memory O(1) `MES-KV`, also via `--kv`) |
 | `QWENLING_MES=<path>` | Path to `mes_kv.safetensors` sidecar (defaults to `<model_dir>/mes_kv.safetensors`, also via `--mes`) |
+| `QWENLING_MES_CAP=<N\|8k\|16k\|32k\|48k>` | Elastic runtime `MES-KV` bank capacity per KV head (`64..=65536`, default `4096`; zero-retraining override, also via `--mes-cap`) |
+| `QWENLING_MES_TAU=<F>` | Elastic runtime `MES-KV` cosine merge threshold (default `0.96`, also via `--mes-tau`) |
 | `QWENLING_DFLY=<path>` | Path to DFly2 `model.safetensors` to enable speculative decoding (GPU only) |
 | `QWENLING_DFLY_Q4=1` | Quantize DFly2 weights to Q4_32 to save ~140 MB VRAM (default FP8 E4M3) |
 | `QWENLING_CPU=1` | Run on the reference CPU backend |
@@ -162,7 +166,14 @@ QWENLING_CPU=1 nix develop -c ./target/release/qwenling models/compact "1+1?" of
 - **Warm Model Load**: ~2.2–2.6 s
 - **OpenAI MRCR (`4K–128K`, 2-Needle, `N=3`/bin, `seed=42`, Greedy `no-think`, `scripts/eval_mrcr.py`)**:
   - **Vanilla `QSA` (`--kv auto --ctx 135168`, VRAM `Q8` KV)**: `4k_8k` **`100.00%`** / `8k_16k` **`100.00%`** / `16k_32k` **`99.99%`** / `32k_64k` **`100.00%`** / `64k_128k` **`100.00%`** (**`100.00%` overall (`15/15`)**, `0.0%` ordinal swap, `14,740 MiB` post-128K VRAM)
-  - **Constant-Memory `MES-KV` (`--kv mes`, `W_loc=2048, M=4096`, fixed `396.6 MiB` 10-layer state)**: **`99.44%`** in `4k_8k` (`0.0%` ordinal swap, including **`98.3%`** character-level verbatim reconstruction of a 400-token poem `4,032` tokens from prompt end — `2×` outside `W_loc=2048` and `100%` inside the RoPE-free `NoPE` slot bank). Beyond bank saturation ($T > W_{\text{loc}} + M$), Landmark Salience traces a smooth rate-distortion curve (`39.17% -> 12.44% -> 3.49% -> 1.84%` across `8K -> 128K`) while sustaining **`410 tok/s`** constant-throughput prefill at `107K+` tokens and flat **`12,772 MiB`** VRAM (`1M+` context without OOM)
+  - **Constant-Memory `MES-KV` (`--kv mes`, `W_loc=2048, M=4096`, fixed `396.6 MiB` 10-layer state)**: **`99.44%`** in `4k_8k` (`0.0%` ordinal swap, including **`98.3%`** character-level verbatim reconstruction of a 400-token poem `4,032` tokens from prompt end — `2×` outside `W_loc=2048` and `100%` inside the RoPE-free `NoPE` slot bank). Beyond bank saturation ($T > W_{\text{loc}} + M$), Landmark Salience traces a smooth rate-distortion curve (`39.17% -> 12.44% -> 3.49% -> 1.84%` across `8K -> 128K`) while maintaining flat **`12,772 MiB`** VRAM (`1M+` context without OOM)
+- **Zero-Retraining Elastic Bank Scaling (`--mes-cap`) & 36-SM BF16 Tensor-Core Acceleration (`v0.4.1`)**:
+  - Scaling only the runtime slot budget $M$ with the exact same `10.80 MiB` `mes_kv.safetensors` (`0` retraining) extends `100%` non-periodic real-corpus Passkey NIAH (`[0.1, 0.5, 0.9]` depths) linearly along $T_{100\%} \approx 2.0 \times M$:
+    - `M=4,096` (`12.07 GB` alloc): `2K / 4K / 8K` **`100.0% (9/9)`**
+    - `M=8,192` (`12.42 GB` alloc): **`16K` `100.0% (3/3)`** (`56.1s -> 9.9s`, **`5.7×` faster**)
+    - `M=16,384` (`12.93 GB` alloc, less VRAM than `64K` QSA BF16): **`32K` `100.0% (3/3)`** (`278.2s -> 23.0–24.1s`, **`11.5×–12.1×` faster**) + **`OpenAI MRCR 8k_16k` recovers from `39.17%` to `100.00% (3/3)`**
+    - `M=32,768` (`13.94 GB` alloc / `15,045 MiB` live VRAM): **`64K` `100.0% (3/3)`** (`57.4–59.2s`)
+    - `M=49,152` (`14.96 GB` alloc / `15,727 MiB` live VRAM): **`96K (98,304 tok)` `100.0% (3/3)`** (`112.7–115.0s` on a single 16 GB RTX 5060 Ti)
 
 ## Notes & Limitations
 

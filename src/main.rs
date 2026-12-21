@@ -65,6 +65,8 @@ fn print_usage() {
     eprintln!("    --ctx <N|64k|128k|256k|1m|16m> 最大コンテキスト長 (既定 {}, MES-KV 時は既定 1048576)", model::DEFAULT_MAX_CTX);
     eprintln!("    --kv <auto|bf16|q8|mes>       KV 方式 (mes で O(1) 定数メモリ MES-KV)");
     eprintln!("    --mes <mes_kv.safetensors>    MES-KV サイドカー重みパス (省略時は <dir>/mes_kv.safetensors を自動検出)");
+    eprintln!("    --mes-cap <N|8k|16k|32k|48k>  MES-KV バンク容量スロット数 (既定 4096, 再学習不要で長文 NIAH 容量を拡張)");
+    eprintln!("    --mes-tau <F>                 MES-KV コサイン類似度統合閾値 (既定 0.96)");
     eprintln!("    --train-mes                   10 層 QSA -> O(1) MES-KV カスケード蒸留を実行");
     eprintln!("    --bench-mes                   5 軸非劣化 + DFly2 + O(1) VRAM 対照ベンチマーク & HF パッケージ出力");
     eprintln!("    --temp <F> / --greedy         temperature (既定 {:.1}, 0 で貪欲法)", sampling::DEFAULT_TEMPERATURE);
@@ -73,7 +75,7 @@ fn print_usage() {
     eprintln!("    --min-p <F>                   min-p (既定 {:.1}, 0 で無効)", sampling::DEFAULT_MIN_P);
     eprintln!("    --seed <N|random>             乱数シード (既定 random)");
     eprintln!(
-        "  環境変数: QWENLING_CTX, QWENLING_KV=<auto|bf16|q8|bf16-host|q8-host|mes>, QWENLING_MES, QWENLING_TEMP, QWENLING_TOP_K, QWENLING_TOP_P, QWENLING_MIN_P, QWENLING_SEED"
+        "  環境変数: QWENLING_CTX, QWENLING_KV=<auto|bf16|q8|bf16-host|q8-host|mes>, QWENLING_MES, QWENLING_MES_CAP, QWENLING_MES_TAU, QWENLING_TEMP, QWENLING_TOP_K, QWENLING_TOP_P, QWENLING_MIN_P, QWENLING_SEED"
     );
 }
 
@@ -98,6 +100,8 @@ fn print_chat_help() {
 struct MesCliOpts {
     kv: Option<String>,
     mes_path: Option<std::path::PathBuf>,
+    mes_cap: Option<usize>,
+    mes_tau: Option<f32>,
     train_mes: bool,
     bench_mes: bool,
     steps: Option<usize>,
@@ -171,6 +175,22 @@ fn extract_flags_with_base(args: &[String], base_sample: sampling::SampleConfig)
                 "--mes" => {
                     let (v, step) = take_val("--mes", i)?;
                     flags.mes.mes_path = Some(std::path::PathBuf::from(v));
+                    i += step;
+                    continue;
+                }
+                "--mes-cap" => {
+                    let (v, step) = take_val("--mes-cap", i)?;
+                    flags.mes.mes_cap = Some(gpu::parse_mes_cap(v).map_err(|e| format!("--mes-cap: {e}"))?);
+                    i += step;
+                    continue;
+                }
+                "--mes-tau" => {
+                    let (v, step) = take_val("--mes-tau", i)?;
+                    let tv: f32 = v.parse().map_err(|_| format!("--mes-tau: 不正な数値 {v}"))?;
+                    if !(0.01..=2.0).contains(&tv) {
+                        return Err(format!("--mes-tau: 0.01..=2.0 の範囲で指定してください (指定値: {tv})"));
+                    }
+                    flags.mes.mes_tau = Some(tv);
                     i += step;
                     continue;
                 }
@@ -1124,6 +1144,7 @@ fn run_chat(mut eng: Engine, tok: &tokenizers::Tokenizer, stops: &[u32; 2], mut 
 fn main() {
     let raw_args: Vec<String> = std::env::args().collect();
     let (args, flags) = extract_flags(&raw_args);
+    gpu::set_mes_runtime_overrides(flags.mes.mes_cap, flags.mes.mes_tau);
     let special_mes_mode = flags.mes.train_mes || flags.mes.bench_mes;
     if special_mes_mode && args.len() < 2 {
         print_usage();
@@ -1480,5 +1501,25 @@ mod tests {
                 break;
             }
         }
+    }
+
+    #[test]
+    fn extract_mes_cap_and_tau_flags_parse_suffixes_and_bounds() {
+        assert_eq!(gpu::parse_mes_cap("4096").unwrap(), 4096);
+        assert_eq!(gpu::parse_mes_cap("8k").unwrap(), 8192);
+        assert_eq!(gpu::parse_mes_cap("16K").unwrap(), 16384);
+        assert_eq!(gpu::parse_mes_cap("32k").unwrap(), 32768);
+        assert_eq!(gpu::parse_mes_cap("48k").unwrap(), 49152);
+        assert_eq!(gpu::parse_mes_cap("64k").unwrap(), 65536);
+        assert!(gpu::parse_mes_cap("32").is_err());
+        assert!(gpu::parse_mes_cap("128k").is_err());
+
+        let raw: Vec<String> =
+            ["qwenling", "models/compact", "--kv", "mes", "--mes-cap", "16k", "--mes-tau=0.95", "--serve"].into_iter().map(String::from).collect();
+        let (rest, flags) = extract_flags_with_base(&raw, sampling::SampleConfig::default()).unwrap();
+        assert_eq!(rest, vec!["qwenling", "models/compact", "--serve"]);
+        assert_eq!(flags.mes.kv.as_deref(), Some("mes"));
+        assert_eq!(flags.mes.mes_cap, Some(16384));
+        assert_eq!(flags.mes.mes_tau, Some(0.95));
     }
 }

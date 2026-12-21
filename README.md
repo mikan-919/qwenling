@@ -9,7 +9,7 @@ RTX 5060 Ti 16GB（Blackwell / `sm_120`）向けに極限最適化した GPU 実
 
 - **Strata 量子化形式をそのまま GPU 実行**: S1.5 / S2_E8P / S3_K / S4_K / S6_K / S8_K をロード時にコアレスド再配置して VRAM に収め、埋め込み表・CPU-GPU I/O は Mapped Pinned Host Memory でゼロコピー駆動
 - **QSA (Qwen Sparse Attention) Indexer 完全対応・長文コンテキスト**: 4 トークン圧縮キー＋上位 512 ブロック (2048 tok)＋末尾 (0..3 tok) の厳密 Radix Select による O(1) デコード＆GQA 8 倍共有 Tensor Core Prefill。既定 `65,536`（64K）トークン、`--ctx` / `QWENLING_CTX` と `QWENLING_KV`（`auto` / `bf16` / `q8` / `bf16-host` / `q8-host` / `mes`）で最大 `16,777,216`（16M）トークンまで拡張可能
-- **O(1) 定数メモリ `MES-KV` モード (`--kv mes`)**: 全 10 層 QSA を 2048 トークン厳密局所リング + 4096 スロット Time-Invariant Landmark Salience バンク（10 層合計 396.6 MiB 固定、`0 B/token` 増加）に置換する [`mikan-919/Qwen4-35B-A3B-MES-KV`](https://huggingface.co/mikan-919/Qwen4-35B-A3B-MES-KV)（`mes_kv.safetensors`, 10.80 MiB、[Technical Report: `10.5281/zenodo.25472883`](https://doi.org/10.5281/zenodo.25472883)）にネイティブ対応。DFly2 7 語投機的デコード・CUDA Graph・1-DMA プレフィックスチェックポイントと完全統合され、単一 16GB GPU 上で 1M+ コンテキストを定数 VRAM で実行可能
+- **O(1) 定数メモリ `MES-KV` モード (`--kv mes` / `--mes-cap`)**: 全 10 層 QSA を 2048 トークン厳密局所リング + 弾性容量 Landmark Salience バンク（既定 `4096` スロット = 10 層合計 `396.6 MiB` 固定、`0 B/token` 増加。再学習ゼロで `--mes-cap 8k|16k|32k|48k` により 16GB 単機上で最大 `49,152` スロット・`96K` Passkey `100%` まで無段階拡張）に置換する [`mikan-919/Qwen4-35B-A3B-MES-KV`](https://huggingface.co/mikan-919/Qwen4-35B-A3B-MES-KV)（`mes_kv.safetensors`, 10.80 MiB、[Technical Report: `10.5281/zenodo.25472883`](https://doi.org/10.5281/zenodo.25472883)）にネイティブ対応。36-SM GQA 共有 BF16 Tensor Core Prefill Attention & 64 スロットタイル並列 Commit カーネル・DFly2 7 語投機的デコード・CUDA Graph・1-DMA プレフィックスチェックポイントと完全統合され、単一 16GB GPU 上で 1M+ コンテキストを定数 VRAM で実行可能
 - **Blackwell (`sm_120`) 向けカスタム CUDA カーネル**: NVRTC コンパイル（PTX キャッシュ付き）、Tensor Core MMA、レジスタ常駐 GDN 状態更新、Chunked WY Prefill（`PF=1024`）、Coarse-to-Fine `lm_head`、PDL + CUDA Graph 再生
 - **確率サンプリング＋厳密 Speculative Rejection Sampling**: Qwen4 の `generation_config.json` に合わせ、既定は `temperature=1.0, top_k=20, top_p=0.95`（`min_p` / `seed` / `--temp 0`・`--greedy` による貪欲法にも対応）。DFly2 有効時は草稿モデルも GPU グラフ内で確率サンプリングし、本体との間で数学的に無バイアスな Speculative Rejection Sampling（Leviathan/Chen 2023）を実行
 - **DFly2 投機的デコード**: 本体の全注意 KV キャッシュと QSA 選択ブロック（層 27/31/35/39）をそのまま共有して 7 語を草稿し、本体が 8 行一括検証・非同期 `commit+draft` オーバーラップ実行（長文でも O(1) 帯域）
@@ -56,9 +56,11 @@ nix develop -c ./target/release/qwenling models/compact --chat low 512
 QWENLING_DFLY=models/dfly2/model.safetensors \
   nix develop -c ./target/release/qwenling models/compact --chat low 512
 
-# O(1) 定数メモリ MES-KV (1M コンテキスト) + DFly2 投機的デコード
+# O(1) 定数メモリ MES-KV (1M コンテキスト) + DFly2 投機的デコード (既定 4096 スロット / --mes-cap 16k で長文記憶容量を拡張)
 QWENLING_DFLY=models/dfly2/model.safetensors \
   nix develop -c ./target/release/qwenling models/compact --kv mes --ctx 1m --chat low 1024
+QWENLING_DFLY=models/dfly2/model.safetensors \
+  nix develop -c ./target/release/qwenling models/compact --kv mes --mes-cap 16k --ctx 1m --chat low 1024
 ```
 
 #### スラッシュコマンド・入力ヒント
@@ -156,6 +158,8 @@ QWENLING_CPU=1 nix develop -c ./target/release/qwenling models/compact "1+1は�
 | `QWENLING_CTX=<N\|64k\|128k\|256k\|1m\|16m>` | 最大コンテキスト長を指定（`2048..=16777216`、既定: `65536`、`--kv mes` 時は既定 `1048576`。CLI の `--ctx <N>` でも指定可） |
 | `QWENLING_KV=<auto\|bf16\|q8\|bf16-host\|q8-host\|mes>` | KV キャッシュの形式・配置先（既定: `auto`、`mes` で O(1) 定数メモリ `MES-KV`、CLI `--kv` でも指定可） |
 | `QWENLING_MES=<path>` | `MES-KV` サイドカー `mes_kv.safetensors` のパス（省略時は `<モデルディレクトリ>/mes_kv.safetensors`、CLI `--mes` でも指定可） |
+| `QWENLING_MES_CAP=<N\|8k\|16k\|32k\|48k>` | `MES-KV` 1 KV ヘッドあたりの弾性バンク容量スロット数（`64..=65536`、既定: `4096`。CLI `--mes-cap` でも指定可。再学習不要） |
+| `QWENLING_MES_TAU=<F>` | `MES-KV` コサイン類似度統合閾値（既定: `0.96`。CLI `--mes-tau` でも指定可） |
 | `QWENLING_DFLY=<path>` | DFly2 の `model.safetensors` を指定して投機的デコードを有効化（GPU 専用） |
 | `QWENLING_DFLY_Q4=1` | DFly2 重みを Q4_32 化して VRAM を約 140 MB 削減（既定は FP8 E4M3） |
 | `QWENLING_CPU=1` | GPU を使わず CPU 参照実装で実行 |
@@ -174,7 +178,14 @@ QWENLING_CPU=1 nix develop -c ./target/release/qwenling models/compact "1+1は�
 - **モデル読み込み（warm）**: ~2.2–2.6 秒
 - **OpenAI MRCR（`4K–128K`, 2-needle, `N=3`/bin, `seed=42`, Greedy `no-think`, `scripts/eval_mrcr.py`）**:
   - **通常 `QSA`（`--kv auto --ctx 135168`, VRAM `Q8` KV）**: `4k_8k` **`100.00%`** / `8k_16k` **`100.00%`** / `16k_32k` **`99.99%`** / `32k_64k` **`100.00%`** / `64k_128k` **`100.00%`**（総合 **`100.00%` (`15/15`)**、128K 実行後 VRAM `14,740 MiB`）
-  - **定数メモリ `MES-KV`（`--kv mes`, `W_loc=2048, M=4096`, 10層合計 `396.6 MiB` 固定）**: 容量内 `4k_8k` で **`99.44%`**（末尾から `4,032` tok 離れた `2× W_loc` 外・純 `NoPE` バンク内の 400 トークン詩も **`98.3%`** 逐語復元・順序取り違え `0.0%`）。バンク飽和超（$T > W_{\text{loc}} + M$）の `8k_16k -> 64k_128k` では Landmark 優先淘汰により `39.17% -> 12.44% -> 3.49% -> 1.84%` の Rate-Distortion 減衰を示しつつ、`107K+` トークンでも定数 **`410 tok/s` Prefill**・実測 VRAM **`12,772 MiB` 一定**（`1M+` まで OOM なし）を維持
+  - **定数メモリ `MES-KV`（`--kv mes`, `W_loc=2048, M=4096`, 10層合計 `396.6 MiB` 固定）**: 容量内 `4k_8k` で **`99.44%`**（末尾から `4,032` tok 離れた `2× W_loc` 外・純 `NoPE` バンク内の 400 トークン詩も **`98.3%`** 逐語復元・順序取り違え `0.0%`）。バンク飽和超（$T > W_{\text{loc}} + M$）の `8k_16k -> 64k_128k` では Landmark 優先淘汰により `39.17% -> 12.44% -> 3.49% -> 1.84%` の Rate-Distortion 減衰を示しつつ、`107K+` トークンでも一定 VRAM **`12,772 MiB`**（`1M+` まで OOM なし）を維持
+- **再学習ゼロ弾性バンク拡張 (`--mes-cap`) & 36-SM BF16 Tensor Core 高速化 (`v0.4.1`)**:
+  - 同一の `mes_kv.safetensors`（`10.80 MiB`）を再学習一切なしで推論時スロット数 $M$ のみ拡張した場合、実コーパス非周期 Passkey NIAH（深度 `[0.1, 0.5, 0.9]`）は $T_{100\%} \approx 2.0 \times M$ に従い単調延伸：
+    - `M=4,096`（`12.07 GB` 確保）: `2K / 4K / 8K` **`100.0% (9/9)`**
+    - `M=8,192`（`12.42 GB` 確保）: **`16K` `100.0% (3/3)`**（`56.1s -> 9.9s`, **`5.7×` 高速化**）
+    - `M=16,384`（`12.93 GB` 確保、`64K` QSA BF16 より省 VRAM）: **`32K` `100.0% (3/3)`**（`278.2s -> 23.0–24.1s`, **`11.5×–12.1×` 高速化**）＋ **`OpenAI MRCR 8k_16k` が `39.17% -> 100.00% (3/3)` へ回復**
+    - `M=32,768`（`13.94 GB` 確保 / `15,045 MiB` Live VRAM）: **`64K` `100.0% (3/3)`**（`57.4–59.2s`）
+    - `M=49,152`（`14.96 GB` 確保 / `15,727 MiB` Live VRAM）: **`96K (98,304 tok)` `100.0% (3/3)`**（`112.7–115.0s`、単一 16GB RTX 5060 Ti 上）
 
 ## 制限事項
 

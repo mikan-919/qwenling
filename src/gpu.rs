@@ -286,6 +286,13 @@ const KERNELS: &[&str] = &[
     "mes_lora_o_inj",
     "mes_commit_one",
     "mes_commit_batch",
+    "mes_attn_prefill_tc",
+    "mes_pf_stage_ring",
+    "mes_pf_udelta_p1_tc",
+    "mes_pf_udelta_p2",
+    "mes_pf_bank_prep",
+    "mes_pf_chunk_sim_tc",
+    "mes_pf_chunk_drain_fast",
     "mes_train_hc_target_grad",
     "mes_train_bwd_o_proj",
     "mes_train_bwd_lora_ob",
@@ -351,8 +358,72 @@ pub const MES_W_LOC: usize = 2048;
 pub const MES_CHUNK: usize = 256;
 pub const MES_RING_CAP: usize = 2560;
 pub const MES_BANK_CAP: usize = 4096;
-pub const MES_KC_ROWS: usize = 7680;
+pub const MES_MAX_RUNTIME_CAP: usize = 65_536;
+pub const MES_BANK_OFF: usize = MES_RING_CAP + PF;
 pub const MES_RANK: usize = 32;
+
+static MES_CAP_OVERRIDE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static MES_TAU_OVERRIDE_BITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+pub fn parse_mes_cap(raw: &str) -> Result<usize, String> {
+    let s = raw.trim().to_ascii_lowercase();
+    let val = if let Some(k) = s.strip_suffix('k') {
+        k.trim().parse::<usize>().ok().and_then(|n| n.checked_mul(1024))
+    } else if let Some(m) = s.strip_suffix('m') {
+        m.trim().parse::<usize>().ok().and_then(|n| n.checked_mul(1024 * 1024))
+    } else {
+        s.parse::<usize>().ok()
+    };
+    match val {
+        Some(v) if (64..=MES_MAX_RUNTIME_CAP).contains(&v) => Ok(v),
+        Some(v) => Err(format!("64..={} の範囲で指定してください (指定値: {v})", MES_MAX_RUNTIME_CAP)),
+        None => Err(format!("不正なスロット数指定 '{raw}' (例: 4096, 8k, 16k, 32k, 48k)")),
+    }
+}
+
+pub fn set_mes_runtime_overrides(cap: Option<usize>, tau: Option<f32>) {
+    if let Some(c) = cap {
+        MES_CAP_OVERRIDE.store(c.clamp(64, MES_MAX_RUNTIME_CAP), std::sync::atomic::Ordering::Relaxed);
+    }
+    if let Some(t) = tau {
+        MES_TAU_OVERRIDE_BITS.store(t.clamp(0.01, 2.0).to_bits(), std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+pub fn mes_runtime_bank_cap() -> usize {
+    let ov = MES_CAP_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed);
+    if ov > 0 {
+        return ov.clamp(64, MES_MAX_RUNTIME_CAP);
+    }
+    if let Ok(raw) = std::env::var("QWENLING_MES_CAP") {
+        let s = raw.trim().to_ascii_lowercase();
+        let val = if let Some(k) = s.strip_suffix('k') {
+            k.trim().parse::<usize>().ok().and_then(|n| n.checked_mul(1024))
+        } else if let Some(m) = s.strip_suffix('m') {
+            m.trim().parse::<usize>().ok().and_then(|n| n.checked_mul(1024 * 1024))
+        } else {
+            s.parse::<usize>().ok()
+        };
+        if let Some(v) = val {
+            return v.clamp(64, MES_MAX_RUNTIME_CAP);
+        }
+    }
+    MES_BANK_CAP
+}
+
+pub fn mes_runtime_tau() -> f32 {
+    let ov = MES_TAU_OVERRIDE_BITS.load(std::sync::atomic::Ordering::Relaxed);
+    if ov != 0 {
+        return f32::from_bits(ov);
+    }
+    if let Ok(raw) = std::env::var("QWENLING_MES_TAU")
+        && let Ok(v) = raw.trim().parse::<f32>()
+        && (0.01..=2.0).contains(&v)
+    {
+        return v;
+    }
+    0.96
+}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -382,6 +453,10 @@ pub(crate) struct MesLayerDesc {
     pub slot_epoch: P,
     pub tok_slot: P,
     pub tok_epoch: P,
+    pub bnorm: P,
+    pub bank_cap: u64,
+    pub tau: f32,
+    pub _pad_mes: i32,
 }
 
 #[derive(Clone, Copy)]
@@ -399,6 +474,9 @@ pub(crate) struct GMes {
     pub butil: P,
     pub udelta: P,
     pub bpos: P,
+    pub bnorm: P,
+    pub bank_cap: usize,
+    pub tau: f32,
     pub prev_q_grp: P,
     pub meta: P,
     pub qs_save: P,
@@ -1233,6 +1311,8 @@ impl Gpu {
                         sc_sz.add(NB * IX_TOPK * 4);
                     }
                     if want_mes {
+                        let mes_bcap = mes_runtime_bank_cap();
+                        let mes_kc_rows = MES_BANK_OFF + mes_bcap;
                         // MES-KV adapter weights
                         w_sz.add(20 * D * 4);
                         w_sz.add(20 * 4);
@@ -1245,23 +1325,24 @@ impl Gpu {
                         w_sz.add(MES_RANK * 4096 * 4);
                         w_sz.add(D * MES_RANK * 4);
                         // MES-KV O(1) persistent state (in state_arena -> reset & save/restore_checkpoint!)
-                        st_sz.add(MES_KC_ROWS * 2 * 256 * 2);
-                        st_sz.add(MES_KC_ROWS * 2 * 256 * 2);
+                        st_sz.add(mes_kc_rows * 2 * 256 * 2);
+                        st_sz.add(mes_kc_rows * 2 * 256 * 2);
                         st_sz.add(MES_RING_CAP * 2 * 256 * 2);
                         st_sz.add(MES_RING_CAP * 2 * 256 * 2);
                         st_sz.add_f4(MES_RING_CAP * 2);
-                        st_sz.add_f4(2 * MES_BANK_CAP * 256);
-                        st_sz.add_f4(2 * MES_BANK_CAP * 256);
-                        st_sz.add_f4(2 * MES_BANK_CAP);
-                        st_sz.add_f4(2 * MES_BANK_CAP);
-                        st_sz.add_f4(2 * MES_BANK_CAP);
-                        st_sz.add_f4(2 * MES_BANK_CAP);
-                        st_sz.add(2 * MES_BANK_CAP * 4);
+                        st_sz.add_f4(2 * mes_bcap * 256);
+                        st_sz.add_f4(2 * mes_bcap * 256);
+                        st_sz.add_f4(2 * mes_bcap);
+                        st_sz.add_f4(2 * mes_bcap);
+                        st_sz.add_f4(2 * mes_bcap);
+                        st_sz.add_f4(2 * mes_bcap);
+                        st_sz.add(2 * mes_bcap * 4);
                         st_sz.add_f4(2 * 256);
-                        st_sz.add(6 * 4);
+                        st_sz.add(8 * 4);
                         // Per-layer staging scratch (PF-sized so short prompts < 2304 tok can fuse full-chunk Tensor Core attn_prefill_tc!)
                         sc_sz.add_f4(PF * 16 * 256);
                         sc_sz.add_f4(PF * 20);
+                        sc_sz.add_f4(2 * mes_bcap);
                     }
                 }
             }
@@ -1436,22 +1517,31 @@ impl Gpu {
                                     up.zeros(D * MES_RANK * 4),
                                 )
                             };
+                            let mes_bcap = mes_runtime_bank_cap();
+                            let mes_tau = mes_runtime_tau();
+                            let mes_kc_rows = MES_BANK_OFF + mes_bcap;
+                            if a_idx == 0 && (mes_bcap != MES_BANK_CAP || (mes_tau - 0.96).abs() > 1e-5) {
+                                eprintln!("[mes-kv] Elastic runtime bank override: bank_cap={mes_bcap}, tau={mes_tau:.3}");
+                            }
                             Some(GMes {
                                 attn_idx: a_idx,
-                                kc: state_arena.alloc(MES_KC_ROWS * 2 * 256 * 2),
-                                vc: state_arena.alloc(MES_KC_ROWS * 2 * 256 * 2),
+                                kc: state_arena.alloc(mes_kc_rows * 2 * 256 * 2),
+                                vc: state_arena.alloc(mes_kc_rows * 2 * 256 * 2),
                                 k_ev_ring: state_arena.alloc(MES_RING_CAP * 2 * 256 * 2),
                                 v_ev_ring: state_arena.alloc(MES_RING_CAP * 2 * 256 * 2),
                                 beta_ring: state_arena.f4(MES_RING_CAP * 2),
-                                bk_f32: state_arena.f4(2 * MES_BANK_CAP * 256),
-                                bv_f32: state_arena.f4(2 * MES_BANK_CAP * 256),
-                                bmass: state_arena.f4(2 * MES_BANK_CAP),
-                                log_bmass: state_arena.f4(2 * MES_BANK_CAP),
-                                butil: state_arena.f4(2 * MES_BANK_CAP),
-                                udelta: state_arena.f4(2 * MES_BANK_CAP),
-                                bpos: state_arena.alloc(2 * MES_BANK_CAP * 4),
+                                bk_f32: state_arena.f4(2 * mes_bcap * 256),
+                                bv_f32: state_arena.f4(2 * mes_bcap * 256),
+                                bmass: state_arena.f4(2 * mes_bcap),
+                                log_bmass: state_arena.f4(2 * mes_bcap),
+                                butil: state_arena.f4(2 * mes_bcap),
+                                udelta: state_arena.f4(2 * mes_bcap),
+                                bpos: state_arena.alloc(2 * mes_bcap * 4),
+                                bnorm: scratch_arena.f4(2 * mes_bcap),
+                                bank_cap: mes_bcap,
+                                tau: mes_tau,
                                 prev_q_grp: state_arena.f4(2 * 256),
-                                meta: state_arena.alloc(6 * 4),
+                                meta: state_arena.alloc(8 * 4),
                                 qs_save: scratch_arena.f4(PF * 16 * 256),
                                 gate_stage: scratch_arena.f4(PF * 20),
                                 w_gates,
@@ -1711,6 +1801,10 @@ impl Gpu {
                             slot_epoch: 0,
                             tok_slot: 0,
                             tok_epoch: 0,
+                            bnorm: m.bnorm,
+                            bank_cap: m.bank_cap as u64,
+                            tau: m.tau,
+                            _pad_mes: 0,
                         });
                     }
                 }
@@ -1936,7 +2030,7 @@ impl Gpu {
         unsafe { sys::cuLaunchKernelEx(&cfg, self.f[name].cu_function(), ptrs.as_mut_ptr(), std::ptr::null_mut()).result() }
             .unwrap_or_else(|e| panic!("{name}: {e}"));
         if let (Some(p), Some(t)) = (&self.prof, t) {
-            stream.synchronize().unwrap();
+            stream.synchronize().unwrap_or_else(|e| panic!("{name} sync: {e}"));
             *p.borrow_mut().entry(name.to_owned()).or_default() += t.elapsed().as_secs_f64();
         }
         if name != "stamp" && self.stamping.get() {
@@ -2729,6 +2823,17 @@ impl Gpu {
                             k!(self, "attn_prefill_tc", (n.div_ceil(16), 8usize), 128, 0; b.t2, m.kc, m.vc, 0u64, 0u64, b.big, QKV_IX_STRIDE as i32, b.hn, pos_ptr, n as i32);
                             self.mv_s8_pf_f32_inj(o, b.hn, n);
                         } else {
+                            let old_mes = matches!(pf_old.as_deref(), Some("1" | "attn" | "mes"));
+                            // Zero-extra-VRAM scratch reuse inside Attn prefill (b.xr=32 MiB, b.t1=32 MiB, b.t3=8 MiB are unused here):
+                            let tile_sim = b.t3;
+                            let tile_m = tile_sim + (2 * MES_CHUNK * 1024 * 4) as u64;
+                            let ud_m = tile_m + (2 * MES_CHUNK * 1024 * 4) as u64;
+                            let ud_l = ud_m + (2 * 16 * 2048 * 4) as u64;
+                            let q_sample = ud_l + (2 * 16 * 2048 * 4) as u64;
+                            let d_num_s = q_sample + (2 * 16 * 256 * 2) as u64;
+                            let u1_tiles = m.bank_cap.div_ceil(32);
+                            let u2_blks = m.bank_cap.div_ceil(256);
+                            let sim_tiles2 = m.bank_cap.div_ceil(64) * 2;
                             for off in (0..n).step_by(MES_CHUNK) {
                                 let sb = (n - off).min(MES_CHUNK);
                                 let big_sub = b.big + (off * QKV_IX_STRIDE * 4) as u64;
@@ -2738,8 +2843,18 @@ impl Gpu {
                                 let bnk_sub = b.mes_bnk_out + (off * 4096 * 4) as u64;
                                 k!(self, "mes_qk_prep", (18usize, sb), 256, 0; big_sub, *q_norm, *k_norm, qs_sub, m.qs_save, m.kc, m.vc, pos_ptr, off as i32, QKV_IX_STRIDE as i32);
                                 k!(self, "mes_gate_proj", (20usize, sb), 256, 0; xin_sub, m.w_gates, m.b_gates, m.gate_stage);
-                                k!(self, "mes_attn_fwht", (16usize, sb), 256, 0; qs_sub, m.kc, m.vc, big_sub, QKV_IX_STRIDE as i32, m.gate_stage, m.log_bmass, m.lora_q_a, m.lora_q_b, m.meta, pos_ptr, off as i32, hn_sub, bnk_sub);
-                                k!(self, "mes_commit_one", 2usize, 256, 0; self.mes_commit_descs, m.attn_idx as i32, pos_ptr, off as i32, sb as i32);
+                                if old_mes {
+                                    k!(self, "mes_attn_fwht", (16usize, sb), 256, 0; qs_sub, m.kc, m.vc, big_sub, QKV_IX_STRIDE as i32, m.gate_stage, m.log_bmass, m.lora_q_a, m.lora_q_b, m.meta, pos_ptr, off as i32, hn_sub, bnk_sub);
+                                    k!(self, "mes_commit_one", 2usize, 256, 0; self.mes_commit_descs, m.attn_idx as i32, pos_ptr, off as i32, sb as i32);
+                                } else {
+                                    k!(self, "mes_attn_prefill_tc", (sb.div_ceil(16), 8usize), 128, 0; qs_sub, m.kc, m.vc, big_sub, QKV_IX_STRIDE as i32, m.gate_stage, m.log_bmass, m.lora_q_a, m.lora_q_b, m.meta, pos_ptr, off as i32, sb as i32, hn_sub, bnk_sub);
+                                    k!(self, "mes_pf_stage_ring", 2usize, 256, 0; self.mes_commit_descs, m.attn_idx as i32, pos_ptr, off as i32, sb as i32, q_sample, d_num_s);
+                                    k!(self, "mes_pf_udelta_p1_tc", (u1_tiles, 2usize), 128, 0; self.mes_commit_descs, m.attn_idx as i32, q_sample, d_num_s, b.xr, ud_m, ud_l);
+                                    k!(self, "mes_pf_udelta_p2", (u2_blks, 2usize), 256, 0; self.mes_commit_descs, m.attn_idx as i32, sb as i32, d_num_s, b.xr, ud_m, ud_l);
+                                    k!(self, "mes_pf_bank_prep", (72usize, 2usize), 256, 0; self.mes_commit_descs, m.attn_idx as i32, pos_ptr, off as i32, sb as i32, b.xr, b.t1);
+                                    k!(self, "mes_pf_chunk_sim_tc", (8usize, sim_tiles2), 128, 0; self.mes_commit_descs, m.attn_idx as i32, pos_ptr, off as i32, sb as i32, b.xr, b.t1, tile_sim, tile_m);
+                                    k!(self, "mes_pf_chunk_drain_fast", 2usize, 256, 0; self.mes_commit_descs, m.attn_idx as i32, pos_ptr, off as i32, sb as i32, tile_sim, tile_m);
+                                }
                             }
                             self.mv_s8_pf_f32_inj(o, b.hn, n);
                             k!(self, "mes_lora_o_inj", n, 256, 0; b.mes_bnk_out, m.lora_o_a, m.lora_o_b, b.inj, m.meta, b.h);
