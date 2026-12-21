@@ -160,6 +160,9 @@ QWENLING_CPU=1 nix develop -c ./target/release/qwenling models/compact "1+1?" of
 - **Decode (DFly2 Speculative Decoding)**: ~175–236 tok/s (`13.37–13.70 ms/round`, proportional to acceptance length `τ`, `12.96 GB` VRAM at default 64K context)
 - **Prefill (992 tok)**: ~3,170 tok/s
 - **Warm Model Load**: ~2.2–2.6 s
+- **OpenAI MRCR (`4K–128K`, 2-Needle, `N=3`/bin, `seed=42`, Greedy `no-think`, `scripts/eval_mrcr.py`)**:
+  - **Vanilla `QSA` (`--kv auto --ctx 135168`, VRAM `Q8` KV)**: `4k_8k` **`100.00%`** / `8k_16k` **`100.00%`** / `16k_32k` **`99.99%`** / `32k_64k` **`100.00%`** / `64k_128k` **`100.00%`** (**`100.00%` overall (`15/15`)**, `0.0%` ordinal swap, `14,740 MiB` post-128K VRAM)
+  - **Constant-Memory `MES-KV` (`--kv mes`, `W_loc=2048, M=4096`, fixed `396.6 MiB` 10-layer state)**: **`99.44%`** in `4k_8k` (`0.0%` ordinal swap, including **`98.3%`** character-level verbatim reconstruction of a 400-token poem `4,032` tokens from prompt end — `2×` outside `W_loc=2048` and `100%` inside the RoPE-free `NoPE` slot bank). Beyond bank saturation ($T > W_{\text{loc}} + M$), Landmark Salience traces a smooth rate-distortion curve (`39.17% -> 12.44% -> 3.49% -> 1.84%` across `8K -> 128K`) while sustaining **`410 tok/s`** constant-throughput prefill at `107K+` tokens and flat **`12,772 MiB`** VRAM (`1M+` context without OOM)
 
 ## Notes & Limitations
 

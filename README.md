@@ -172,6 +172,9 @@ QWENLING_CPU=1 nix develop -c ./target/release/qwenling models/compact "1+1は�
 - **Decode（DFly2 投機的デコード）**: ~175–236 tok/s（`13.37–13.70 ms/round`、受容長 `τ` に比例、既定 64K コンテキスト時 VRAM 12.96 GB）
 - **Prefill（992 tok）**: ~3,170 tok/s
 - **モデル読み込み（warm）**: ~2.2–2.6 秒
+- **OpenAI MRCR（`4K–128K`, 2-needle, `N=3`/bin, `seed=42`, Greedy `no-think`, `scripts/eval_mrcr.py`）**:
+  - **通常 `QSA`（`--kv auto --ctx 135168`, VRAM `Q8` KV）**: `4k_8k` **`100.00%`** / `8k_16k` **`100.00%`** / `16k_32k` **`99.99%`** / `32k_64k` **`100.00%`** / `64k_128k` **`100.00%`**（総合 **`100.00%` (`15/15`)**、128K 実行後 VRAM `14,740 MiB`）
+  - **定数メモリ `MES-KV`（`--kv mes`, `W_loc=2048, M=4096`, 10層合計 `396.6 MiB` 固定）**: 容量内 `4k_8k` で **`99.44%`**（末尾から `4,032` tok 離れた `2× W_loc` 外・純 `NoPE` バンク内の 400 トークン詩も **`98.3%`** 逐語復元・順序取り違え `0.0%`）。バンク飽和超（$T > W_{\text{loc}} + M$）の `8k_16k -> 64k_128k` では Landmark 優先淘汰により `39.17% -> 12.44% -> 3.49% -> 1.84%` の Rate-Distortion 減衰を示しつつ、`107K+` トークンでも定数 **`410 tok/s` Prefill**・実測 VRAM **`12,772 MiB` 一定**（`1M+` まで OOM なし）を維持
 
 ## 制限事項
 
