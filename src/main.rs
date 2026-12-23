@@ -322,23 +322,88 @@ fn parse_args(args: &[String]) -> Mode {
     Mode::OneShot { prompt: args[2].clone(), effort: effort.into(), max_new }
 }
 
-/// ByteLevel トークナイザ向け O(1) 増分デコーダ (未確定 UTF-8 末尾の数トークンのみ保持し、毎トークンの O(N²) 全再デコードを排除する)。
+/// ByteLevel トークナイザ向け O(1) 増分デコーダ (未確定 UTF-8 末尾の数バイトのみ保持し、毎トークンの O(N²) 全再デコードと
+/// リテラル U+FFFD / 不正バイト列でのストリーム停滞を排除する)。
 pub(crate) struct IncrementalDecoder<'a> {
     tok: &'a tokenizers::Tokenizer,
-    pending: Vec<u32>,
+    byte_level: bool,
+    pending_bytes: Vec<u8>,
+    pending_ids: Vec<u32>,
 }
 
 impl<'a> IncrementalDecoder<'a> {
     pub(crate) fn new(tok: &'a tokenizers::Tokenizer) -> Self {
-        Self { tok, pending: Vec::with_capacity(8) }
+        let byte_level = matches!(tok.get_decoder(), Some(tokenizers::DecoderWrapper::ByteLevel(_)));
+        Self { tok, byte_level, pending_bytes: Vec::with_capacity(16), pending_ids: Vec::with_capacity(8) }
+    }
+
+    fn drain_utf8_ready(&mut self, out: &mut String) {
+        let mut consumed = 0usize;
+        while consumed < self.pending_bytes.len() {
+            match std::str::from_utf8(&self.pending_bytes[consumed..]) {
+                Ok(valid) => {
+                    out.push_str(valid);
+                    consumed = self.pending_bytes.len();
+                    break;
+                }
+                Err(e) => {
+                    let valid_len = e.valid_up_to();
+                    if valid_len > 0 {
+                        // SAFETY: std::str::from_utf8 confirmed [consumed..consumed + valid_len] is valid UTF-8.
+                        let s = unsafe { std::str::from_utf8_unchecked(&self.pending_bytes[consumed..consumed + valid_len]) };
+                        out.push_str(s);
+                        consumed += valid_len;
+                    }
+                    if let Some(err_len) = e.error_len() {
+                        out.push('\u{FFFD}');
+                        consumed += err_len;
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+        if consumed > 0 {
+            self.pending_bytes.drain(..consumed);
+        }
     }
 
     #[inline]
     pub(crate) fn push(&mut self, id: u32) -> Option<String> {
-        self.pending.push(id);
-        let text = self.tok.decode(&self.pending, false).unwrap();
+        if self.byte_level {
+            let mut out = String::new();
+            let is_added = self.tok.get_added_tokens_decoder().contains_key(&id);
+            let mapped = if !is_added && let Some(piece) = self.tok.id_to_token(id) {
+                let start_len = self.pending_bytes.len();
+                let mut ok = true;
+                for ch in piece.chars() {
+                    if let Some(&b) = server::GPT2_CHAR_TO_BYTE.get(&ch) {
+                        self.pending_bytes.push(b);
+                    } else {
+                        self.pending_bytes.truncate(start_len);
+                        ok = false;
+                        break;
+                    }
+                }
+                ok
+            } else {
+                false
+            };
+            if mapped {
+                self.drain_utf8_ready(&mut out);
+            } else {
+                if !self.pending_bytes.is_empty() {
+                    out.push_str(&String::from_utf8_lossy(&self.pending_bytes));
+                    self.pending_bytes.clear();
+                }
+                out.push_str(&self.tok.decode(&[id], false).unwrap_or_default());
+            }
+            return if out.is_empty() { None } else { Some(out) };
+        }
+        self.pending_ids.push(id);
+        let text = self.tok.decode(&self.pending_ids, false).unwrap();
         if !text.ends_with('\u{FFFD}') {
-            self.pending.clear();
+            self.pending_ids.clear();
             if text.is_empty() { None } else { Some(text) }
         } else {
             None
@@ -346,11 +411,19 @@ impl<'a> IncrementalDecoder<'a> {
     }
 
     pub(crate) fn finish(&mut self) -> Option<String> {
-        if self.pending.is_empty() {
+        if self.byte_level {
+            if self.pending_bytes.is_empty() {
+                return None;
+            }
+            let text = String::from_utf8_lossy(&self.pending_bytes).into_owned();
+            self.pending_bytes.clear();
+            return if text.is_empty() { None } else { Some(text) };
+        }
+        if self.pending_ids.is_empty() {
             return None;
         }
-        let text = self.tok.decode(&self.pending, false).unwrap();
-        self.pending.clear();
+        let text = self.tok.decode(&self.pending_ids, false).unwrap();
+        self.pending_ids.clear();
         if text.is_empty() { None } else { Some(text) }
     }
 }
@@ -1480,6 +1553,22 @@ mod tests {
         }
         assert_eq!(out, tok.decode(ids, false).unwrap());
         assert_eq!(out, sample);
+
+        // Literal U+FFFD and invalid UTF-8 bytes must stream immediately without stalling or corrupting following emoji
+        let fffd_ids = tok.encode("\u{FFFD}\u{FFFD}\u{FFFD}🦀", false).unwrap();
+        let mut dec_fffd = IncrementalDecoder::new(&tok);
+        let mut emitted_during_push = Vec::new();
+        for &id in fffd_ids.get_ids() {
+            if let Some(chunk) = dec_fffd.push(id) {
+                emitted_during_push.push(chunk);
+            }
+        }
+        assert!(dec_fffd.finish().is_none(), "complete UTF-8 sequence must have flushed during push");
+        assert_eq!(emitted_during_push.concat(), "\u{FFFD}\u{FFFD}\u{FFFD}🦀");
+        assert!(
+            emitted_during_push.iter().take(3).all(|c| c == "\u{FFFD}"),
+            "each literal U+FFFD must stream immediately instead of buffering: {emitted_during_push:?}"
+        );
 
         // 2. Also verify on real models/compact/tokenizer.json if available
         for path in [Path::new("models/compact/tokenizer.json"), Path::new("/home/nixos/ghq/github.com/mikan-919/qwenling/models/compact/tokenizer.json")] {

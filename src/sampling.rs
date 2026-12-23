@@ -37,7 +37,7 @@ impl SampleConfig {
     }
 
     pub fn is_greedy(self) -> bool {
-        self.temperature <= 0.0
+        !self.temperature.is_finite() || self.temperature <= 0.0 || !(1.0 / self.temperature).is_finite()
     }
 
     pub fn from_env() -> Self {
@@ -281,7 +281,8 @@ pub fn build_probs_full_into(logits: &[f32], scratch: &mut Vec<(u32, f32)>, out:
     assert!(!logits.is_empty());
     out.clear();
     if cfg.is_greedy() {
-        let (best_i, _) = logits.iter().enumerate().max_by(|(ia, a), (ib, b)| a.total_cmp(b).then_with(|| ib.cmp(ia))).unwrap();
+        let best_i =
+            logits.iter().enumerate().filter(|(_, v)| v.is_finite()).max_by(|(ia, a), (ib, b)| a.total_cmp(b).then_with(|| ib.cmp(ia))).map_or(0, |(i, _)| i);
         out.push((best_i as u32, 1.0));
         return;
     }
@@ -474,17 +475,27 @@ pub fn compute_raw_logprob(logits: &[f32], chosen_id: u32, top_k: usize) -> RawT
     };
     let k = top_k.min(logits.len());
     let mut best: Vec<(u32, f32)> = Vec::with_capacity(k + 1);
+    let logit_better = |ia: u32, a: f32, ib: u32, b: f32| -> std::cmp::Ordering {
+        match (a.is_finite(), b.is_finite()) {
+            (true, false) => std::cmp::Ordering::Greater,
+            (false, true) => std::cmp::Ordering::Less,
+            (true, true) => a.total_cmp(&b).then_with(|| ib.cmp(&ia)),
+            (false, false) => ib.cmp(&ia),
+        }
+    };
     if k > 0 {
         for (i, &x) in logits.iter().enumerate() {
-            if !x.is_finite() && best.len() == k {
-                continue;
-            }
-            if best.len() < k || x.total_cmp(&best[best.len() - 1].1).is_gt() {
-                let pos = best.iter().position(|&(bid, bx)| x.total_cmp(&bx).then_with(|| bid.cmp(&(i as u32))).is_gt()).unwrap_or(best.len());
-                best.insert(pos, (i as u32, x));
-                if best.len() > k {
-                    best.pop();
+            let id = i as u32;
+            if best.len() == k {
+                let (last_id, last_x) = best[k - 1];
+                if !logit_better(id, x, last_id, last_x).is_gt() {
+                    continue;
                 }
+            }
+            let pos = best.iter().position(|&(bid, bx)| logit_better(id, x, bid, bx).is_gt()).unwrap_or(best.len());
+            best.insert(pos, (id, x));
+            if best.len() > k {
+                best.pop();
             }
         }
     }
@@ -773,5 +784,29 @@ mod tests {
         assert_eq!(all.logprob, -9999.0);
         let prob_sum: f64 = (0..4).map(|id| compute_raw_logprob(&logits, id, 0).logprob.exp()).sum();
         assert!((prob_sum - 1.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn greedy_and_subnormal_temperature_and_logprobs_ignore_non_finite_logits() {
+        // 1. Greedy argmax in build_probs_full must ignore NaN and +inf logits (matching build_probs_from_cands)
+        let logits_nan = [f32::NAN, f32::INFINITY, 2.5, 5.0, 5.0];
+        let p_greedy = build_probs_full(&logits_nan, SampleConfig::greedy());
+        assert_eq!(p_greedy, vec![(3, 1.0)]);
+
+        // 2. Subnormal positive temperature where 1.0 / T overflows to +inf must NOT collapse to token 0
+        let logits_normal = [-1.0f32, 0.5, 4.25, 1.0];
+        let subnormal_cfg = SampleConfig { temperature: 1e-40, top_k: 0, top_p: 1.0, min_p: 0.0, seed: Some(1) };
+        let p_sub_full = build_probs_full(&logits_normal, subnormal_cfg);
+        assert_eq!(p_sub_full, vec![(2, 1.0)]);
+        let cands: Vec<(u32, f32)> = logits_normal.iter().enumerate().map(|(i, &v)| (i as u32, v)).collect();
+        let p_sub_cands = build_probs_from_cands(&cands, subnormal_cfg);
+        assert_eq!(p_sub_cands, vec![(2, 1.0)]);
+
+        // 3. compute_raw_logprob top_k must never let NaN / +inf displace finite top candidates
+        let logits_lp = [f32::NAN, f32::INFINITY, 10.0, 9.0, 8.0];
+        let lp = compute_raw_logprob(&logits_lp, 2, 2);
+        let top_ids: Vec<u32> = lp.top_candidates.iter().map(|&(id, _)| id).collect();
+        assert_eq!(top_ids, vec![2, 3]);
+        assert!(lp.top_candidates.iter().all(|&(_, v)| v.is_finite() && v > -100.0));
     }
 }

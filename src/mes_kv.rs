@@ -223,29 +223,39 @@ impl MesKvAdapter {
         if bytes.len() < 8 {
             return Err("safetensors ファイルが小さすぎます".into());
         }
-        let hlen = u64::from_le_bytes(bytes[0..8].try_into().unwrap()) as usize;
-        if bytes.len() < 8 + hlen {
+        let hlen_u64 = u64::from_le_bytes(bytes[0..8].try_into().unwrap());
+        let hlen = usize::try_from(hlen_u64).map_err(|_| "safetensors ヘッダ長が不正です".to_string())?;
+        let body_off = 8usize.checked_add(hlen).ok_or_else(|| "safetensors ヘッダ長が不正です".to_string())?;
+        if bytes.len() < body_off {
             return Err("safetensors ヘッダ長が不正です".into());
         }
-        let header: Value = serde_json::from_slice(&bytes[8..8 + hlen]).map_err(|e| e.to_string())?;
+        let header: Value = serde_json::from_slice(&bytes[8..body_off]).map_err(|e| e.to_string())?;
         let obj = header.as_object().ok_or_else(|| "safetensors ヘッダが JSON オブジェクトではありません".to_string())?;
-        let body = &bytes[8 + hlen..];
+        let body = &bytes[body_off..];
 
         let read_vec = |name: &str, expected_elems: usize| -> Result<Vec<f32>, String> {
             let info = obj.get(name).ok_or_else(|| format!("テンソルが見つかりません: {name}"))?;
             let dtype = info.get("dtype").and_then(Value::as_str).unwrap_or("");
             let offs = info.get("data_offsets").and_then(Value::as_array).ok_or_else(|| format!("{name}: data_offsets なし"))?;
-            let beg = offs[0].as_u64().unwrap() as usize;
-            let end = offs[1].as_u64().unwrap() as usize;
+            if offs.len() != 2 {
+                return Err(format!("{name}: data_offsets の要素数が不正です"));
+            }
+            let beg = offs[0].as_u64().and_then(|v| usize::try_from(v).ok()).ok_or_else(|| format!("{name}: data_offsets[0] が不正です"))?;
+            let end = offs[1].as_u64().and_then(|v| usize::try_from(v).ok()).ok_or_else(|| format!("{name}: data_offsets[1] が不正です"))?;
             let slice = body.get(beg..end).ok_or_else(|| format!("{name}: data_offsets 範囲外"))?;
+            let elem_bytes = match dtype {
+                "BF16" => 2usize,
+                "F32" => 4usize,
+                other => return Err(format!("{name}: 未対応の dtype {other}")),
+            };
+            if slice.len() != expected_elems * elem_bytes {
+                return Err(format!("{name}: バイト長不一致 (expected {}, got {})", expected_elems * elem_bytes, slice.len()));
+            }
             let out: Vec<f32> = match dtype {
                 "BF16" => slice.as_chunks::<2>().0.iter().map(|c| bf16_to_f32(u16::from_le_bytes(*c))).collect(),
                 "F32" => slice.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect(),
-                other => return Err(format!("{name}: 未対応の dtype {other}")),
+                _ => unreachable!(),
             };
-            if out.len() != expected_elems {
-                return Err(format!("{name}: 要素数不一致 (expected {expected_elems}, got {})", out.len()));
-            }
             Ok(out)
         };
 
@@ -560,6 +570,7 @@ struct LayerGradDev {
 struct MesTrainWorkspace {
     _arena: VramArena,
     max_seq: usize,
+    bank_cap: usize,
     wo_bf16: [P; 10],
     tapes: Vec<LayerTapeDev>,
     grads: Vec<LayerGradDev>,
@@ -570,9 +581,9 @@ struct MesTrainWorkspace {
     d_out: P,      // f32 [MES_CHUNK, D]
     d_y_wo: P,     // f32 [MES_CHUNK, 4096]
     d_y_lora: P,   // f32 [MES_CHUNK, 4096]
-    d_bk_slot: P,  // f32 [2, MES_BANK_CAP, 256]
-    d_bv_slot: P,  // f32 [2, MES_BANK_CAP, 256]
-    d_lbm_slot: P, // f32 [2, MES_BANK_CAP]
+    d_bk_slot: P,  // f32 [2, bank_cap, 256]
+    d_bv_slot: P,  // f32 [2, bank_cap, 256]
+    d_lbm_slot: P, // f32 [2, bank_cap]
     slot_zero_base: P,
     slot_zero_bytes: usize,
     loss_tok_buf: P, // f32 [MES_CHUNK]
@@ -580,6 +591,14 @@ struct MesTrainWorkspace {
 
 impl MesTrainWorkspace {
     fn alloc(g: &Gpu, max_seq: usize) -> Self {
+        let bank_cap = g
+            .layers
+            .iter()
+            .find_map(|l| match &l.mixer {
+                GMixer::Attn { mes: Some(m), .. } => Some(m.bank_cap),
+                _ => None,
+            })
+            .unwrap_or(MES_BANK_CAP);
         let mut sz = ArenaSizer::new();
         for _ in 0..10 {
             sz.add(D * 4096 * 2); // wo_bf16
@@ -590,7 +609,7 @@ impl MesTrainWorkspace {
             sz.add_f4(max_seq * 512);
             sz.add_f4(max_seq * 512);
             sz.add_f4(max_seq * N_GATES);
-            sz.add(2 * MES_BANK_CAP * 4);
+            sz.add(2 * bank_cap * 4);
             sz.add(max_seq * 2 * 4);
             sz.add(max_seq * 2 * 4);
         }
@@ -614,14 +633,14 @@ impl MesTrainWorkspace {
         sz.add_f4(MES_CHUNK * 4096);
         sz.add_f4(MES_CHUNK * 4096);
         let slot_off_beg = sz.total();
-        sz.add_f4(2 * MES_BANK_CAP * 256);
-        sz.add_f4(2 * MES_BANK_CAP * 256);
-        sz.add_f4(2 * MES_BANK_CAP);
+        sz.add_f4(2 * bank_cap * 256);
+        sz.add_f4(2 * bank_cap * 256);
+        sz.add_f4(2 * bank_cap);
         let slot_off_end = sz.total();
         sz.add_f4(MES_CHUNK);
 
         let mut arena = VramArena::new_zeroed(sz.total(), &g.stream);
-        eprintln!("[train-mes] 学習用 VRAM ワークスペース: {:.2} MiB (max_seq={max_seq})", arena.cap as f64 / (1024.0 * 1024.0));
+        eprintln!("[train-mes] 学習用 VRAM ワークスペース: {:.2} MiB (max_seq={max_seq}, bank_cap={bank_cap})", arena.cap as f64 / (1024.0 * 1024.0));
 
         let mut wo_bf16 = [0u64; 10];
         let mut a_idx = 0usize;
@@ -644,7 +663,7 @@ impl MesTrainWorkspace {
                 v_raw: arena.f4(max_seq * 512),
                 q_grp: arena.f4(max_seq * 512),
                 gate: arena.f4(max_seq * N_GATES),
-                slot_epoch: arena.alloc(2 * MES_BANK_CAP * 4),
+                slot_epoch: arena.alloc(2 * bank_cap * 4),
                 tok_slot: arena.alloc(max_seq * 2 * 4),
                 tok_epoch: arena.alloc(max_seq * 2 * 4),
             });
@@ -713,14 +732,15 @@ impl MesTrainWorkspace {
         let d_y_lora = arena.f4(MES_CHUNK * 4096);
         let slot_zero_base = arena.base + slot_off_beg as u64;
         let slot_zero_bytes = slot_off_end - slot_off_beg;
-        let d_bk_slot = arena.f4(2 * MES_BANK_CAP * 256);
-        let d_bv_slot = arena.f4(2 * MES_BANK_CAP * 256);
-        let d_lbm_slot = arena.f4(2 * MES_BANK_CAP);
+        let d_bk_slot = arena.f4(2 * bank_cap * 256);
+        let d_bv_slot = arena.f4(2 * bank_cap * 256);
+        let d_lbm_slot = arena.f4(2 * bank_cap);
         let loss_tok_buf = arena.f4(MES_CHUNK);
 
         Self {
             _arena: arena,
             max_seq,
+            bank_cap,
             wo_bf16,
             tapes,
             grads,
@@ -891,7 +911,7 @@ impl Gpu {
                                 k!(self, "mes_train_bwd_lora_ob", D.div_ceil(256), 256, 0; ws.d_out, b.mes_bnk_out, m.lora_o_a, m.meta, n as i32, gr.d_lora_o_b);
                                 k!(self, "mes_train_bwd_union_and_bank", (16usize, n), 256, 0; ws.d_y_wo, ws.d_y_lora, b.t2, m.kc, m.vc, b.big, QKV_IX_STRIDE as i32, b.xin, m.gate_stage, m.log_bmass, m.lora_q_a, m.lora_q_b, m.meta, pos_ptr, gr.d_w_gates, gr.d_b_gates, gr.d_lora_q_a, gr.d_lora_q_b, ws.d_bk_slot, ws.d_bv_slot, ws.d_lbm_slot);
                                 let bank_end_toks = pos0 - MES_W_LOC;
-                                k!(self, "mes_train_bwd_kv_gates", (2usize, bank_end_toks), 256, 0; ws.d_bk_slot, ws.d_bv_slot, ws.d_lbm_slot, m.bk_f32, m.bv_f32, m.bmass, tp.slot_epoch, tp.tok_slot, tp.tok_epoch, tp.xin, tp.k_raw, tp.v_raw, tp.q_grp, tp.gate, m.lora_k_a, m.lora_k_b, m.lora_v_a, m.lora_v_b, gr.d_lora_k_a, gr.d_lora_k_b, gr.d_lora_v_a, gr.d_lora_v_b, gr.d_w_gates, gr.d_b_gates);
+                                k!(self, "mes_train_bwd_kv_gates", (2usize, bank_end_toks), 256, 0; ws.d_bk_slot, ws.d_bv_slot, ws.d_lbm_slot, m.bk_f32, m.bv_f32, m.bmass, tp.slot_epoch, tp.tok_slot, tp.tok_epoch, tp.xin, tp.k_raw, tp.v_raw, tp.q_grp, tp.gate, m.lora_k_a, m.lora_k_b, m.lora_v_a, m.lora_v_b, gr.d_lora_k_a, gr.d_lora_k_b, gr.d_lora_v_a, gr.d_lora_v_b, gr.d_w_gates, gr.d_b_gates, ws.bank_cap as i32);
                             }
                             self.stream.synchronize().unwrap();
                             loss_sums_f64[a_idx] += tok_losses.iter().map(|&v| v as f64).sum::<f64>();
@@ -971,7 +991,7 @@ impl Gpu {
                 result::memset_d8_async(ws.grad_base, 0, ws.grad_bytes, self.stream.cu_stream()).unwrap();
             }
             for tp in &ws.tapes {
-                result::memset_d8_async(tp.slot_epoch, 0, 2 * MES_BANK_CAP * 4, self.stream.cu_stream()).unwrap();
+                result::memset_d8_async(tp.slot_epoch, 0, 2 * ws.bank_cap * 4, self.stream.cu_stream()).unwrap();
                 result::memset_d8_async(tp.tok_slot, 0xff, t_len * 2 * 4, self.stream.cu_stream()).unwrap();
                 result::memset_d8_async(tp.tok_epoch, 0, t_len * 2 * 4, self.stream.cu_stream()).unwrap();
             }
@@ -2730,5 +2750,21 @@ mod tests {
         let o_tall = newton_schulz_5(&tall, 256, 32);
         assert_eq!(o_tall.len(), 256 * 32);
         assert!(o_tall.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn load_safetensors_rejects_malformed_header_overflow_without_panic() {
+        let tmp = std::env::temp_dir().join(format!("qwenling_mes_bad_{}.safetensors", std::process::id()));
+        // 1. Header length = u64::MAX must return Err, never overflow 8 + hlen
+        fs::write(&tmp, u64::MAX.to_le_bytes()).unwrap();
+        assert!(MesKvAdapter::load_safetensors(&tmp).is_err());
+
+        // 2. Malformed data_offsets (empty array) must return Err, never panic on offs[0]
+        let hdr = br#"{"model.language_model.layers.3.self_attn.mes_beta_proj.weight":{"dtype":"BF16","shape":[2,2048],"data_offsets":[]}}"#;
+        let mut raw = (hdr.len() as u64).to_le_bytes().to_vec();
+        raw.extend_from_slice(hdr);
+        fs::write(&tmp, &raw).unwrap();
+        assert!(MesKvAdapter::load_safetensors(&tmp).is_err());
+        let _ = fs::remove_file(&tmp);
     }
 }

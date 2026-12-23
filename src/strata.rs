@@ -244,7 +244,8 @@ impl Pack {
         let table = if u64_at(0x10) < 4096 { 0x20 } else { 0x10 };
         let sec = |i: usize| -> std::io::Result<&'static [u8]> {
             let (o, n) = (u64_at(table + i * 64), u64_at(table + i * 64 + 8));
-            map.get(o..o + n).ok_or_else(|| bad("セクションがファイルの外を指している"))
+            let end = o.checked_add(n).ok_or_else(|| bad("セクションオフセットがオーバーフロー"))?;
+            map.get(o..end).ok_or_else(|| bad("セクションがファイルの外を指している"))
         };
         let mut text = vec![];
         ruzstd::decoding::StreamingDecoder::new(sec(0)?).map_err(|e| bad(&e.to_string()))?.read_to_end(&mut text)?;
@@ -483,20 +484,20 @@ pub fn repack_s8_rows_into(row_src: &[&[u8]], r_start: usize, r_count: usize, pa
                 let b = &raw[s * sbb..][..sbb];
                 let d_bits = u16::from_le_bytes([b[0], b[1]]);
                 let u4_bits = u32::from_le_bytes([b[2], b[3], b[4], b[5]]);
-                // SAFETY: 各スレッドは固有の r しか書かないためデータ競合しない
+                // SAFETY: 各スレッドは固有の r しか書かないためデータ競合しない (`sc_all` は任意の 1B アラインになり得るため write_unaligned を使う)
                 unsafe {
-                    *d_ptr.add(s * padded_rows + r) = d_bits;
-                    *u_ptr.add(s * padded_rows + r) = u4_bits;
+                    d_ptr.add(s * padded_rows + r).write_unaligned(d_bits);
+                    u_ptr.add(s * padded_rows + r).write_unaligned(u4_bits);
                 }
                 qrow[s * 256..][..256].copy_from_slice(&b[6..262]);
             }
         } else {
             qrow.fill(0);
             for s in 0..nsb {
-                // SAFETY: 各スレッドは固有の r しか書かないためデータ競合しない
+                // SAFETY: 各スレッドは固有の r しか書かないためデータ競合しない (`sc_all` は任意の 1B アラインになり得るため write_unaligned を使う)
                 unsafe {
-                    *d_ptr.add(s * padded_rows + r) = 0;
-                    *u_ptr.add(s * padded_rows + r) = 0;
+                    d_ptr.add(s * padded_rows + r).write_unaligned(0);
+                    u_ptr.add(s * padded_rows + r).write_unaligned(0);
                 }
             }
         }
@@ -1165,5 +1166,11 @@ mod tests {
         }
         assert_eq!(q_chunked, q_ref);
         assert_eq!(sc_chunked, sc_ref);
+
+        // 4. repack_s8_rows_into must not perform UB misaligned pointer writes when sc_all is unaligned (&mut [u8])
+        let mut sc_unaligned_backing = vec![0xFFu8; (cols / 256) * pr * 6 + 3];
+        let mut q_unaligned = vec![0u8; pr * cols];
+        repack_s8_rows_into(&row_src, 0, pr, pr, cols, &mut q_unaligned, &mut sc_unaligned_backing[1..1 + (cols / 256) * pr * 6]);
+        assert_eq!(&sc_unaligned_backing[1..1 + (cols / 256) * pr * 6], sc_ref.as_slice());
     }
 }

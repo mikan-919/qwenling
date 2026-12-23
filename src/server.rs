@@ -46,10 +46,49 @@ enum ParseHttpErr {
     PayloadTooLarge,
 }
 
+fn read_line_limited(
+    reader: &mut impl BufRead,
+    out: &mut String,
+    max_bytes: usize,
+    io_err: ParseHttpErr,
+    too_long_msg: &'static str,
+) -> Result<usize, ParseHttpErr> {
+    out.clear();
+    let mut raw = Vec::new();
+    loop {
+        let avail = reader.fill_buf().map_err(|_| match io_err {
+            ParseHttpErr::Closed => ParseHttpErr::Closed,
+            ParseHttpErr::BadRequest(m) => ParseHttpErr::BadRequest(m),
+            ParseHttpErr::PayloadTooLarge => ParseHttpErr::PayloadTooLarge,
+        })?;
+        if avail.is_empty() {
+            break;
+        }
+        if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if take > max_bytes.saturating_sub(raw.len()) {
+                return Err(ParseHttpErr::BadRequest(too_long_msg));
+            }
+            raw.extend_from_slice(&avail[..take]);
+            reader.consume(take);
+            break;
+        }
+        let len = avail.len();
+        if len > max_bytes.saturating_sub(raw.len()) {
+            return Err(ParseHttpErr::BadRequest(too_long_msg));
+        }
+        raw.extend_from_slice(avail);
+        reader.consume(len);
+    }
+    let n = raw.len();
+    *out = String::from_utf8(raw).map_err(|_| ParseHttpErr::BadRequest("UTF-8 として不正な行です"))?;
+    Ok(n)
+}
+
 fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, ParseHttpErr> {
     let mut reader = BufReader::new(&mut *stream);
     let mut line = String::with_capacity(256);
-    let n = reader.read_line(&mut line).map_err(|_| ParseHttpErr::Closed)?;
+    let n = read_line_limited(&mut reader, &mut line, MAX_HEADER_BYTES, ParseHttpErr::Closed, "ヘッダが大きすぎます")?;
     if n == 0 {
         return Err(ParseHttpErr::Closed);
     }
@@ -64,15 +103,12 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, ParseHttpErr
     let mut expect_continue = false;
 
     loop {
-        line.clear();
-        let m = reader.read_line(&mut line).map_err(|_| ParseHttpErr::Closed)?;
+        let rem = MAX_HEADER_BYTES.saturating_sub(header_bytes);
+        let m = read_line_limited(&mut reader, &mut line, rem, ParseHttpErr::Closed, "ヘッダが大きすぎます")?;
         if m == 0 {
             return Err(ParseHttpErr::BadRequest("ヘッダが途中で切れました"));
         }
         header_bytes += m;
-        if header_bytes > MAX_HEADER_BYTES {
-            return Err(ParseHttpErr::BadRequest("ヘッダが大きすぎます"));
-        }
         let trimmed = line.trim_end_matches(['\r', '\n']);
         if trimmed.is_empty() {
             break;
@@ -81,9 +117,17 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, ParseHttpErr
             let key = k.trim();
             let val = v.trim();
             if key.eq_ignore_ascii_case("content-length") {
-                let len = val.parse::<usize>().map_err(|_| ParseHttpErr::BadRequest("不正な Content-Length"))?;
+                if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(ParseHttpErr::BadRequest("不正な Content-Length"));
+                }
+                let len = val.parse::<usize>().map_err(|_| ParseHttpErr::PayloadTooLarge)?;
                 if len > MAX_BODY_BYTES {
                     return Err(ParseHttpErr::PayloadTooLarge);
+                }
+                if let Some(prev) = content_length
+                    && prev != len
+                {
+                    return Err(ParseHttpErr::BadRequest("重複した Content-Length が一致しません"));
                 }
                 content_length = Some(len);
             } else if key.eq_ignore_ascii_case("transfer-encoding") && val.to_ascii_lowercase().contains("chunked") {
@@ -114,25 +158,36 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, ParseHttpErr
 
 fn read_chunked_body(reader: &mut impl BufRead) -> Result<Vec<u8>, ParseHttpErr> {
     let mut out = Vec::new();
+    let mut line = String::new();
     loop {
-        let mut line = String::new();
-        let n = reader.read_line(&mut line).map_err(|_| ParseHttpErr::BadRequest("チャンクサイズを読めません"))?;
+        let n =
+            read_line_limited(reader, &mut line, MAX_HEADER_BYTES, ParseHttpErr::BadRequest("チャンクサイズを読めません"), "チャンクサイズ行が大きすぎます")?;
         if n == 0 {
             return Err(ParseHttpErr::BadRequest("チャンクが途中で切れました"));
         }
-        let size_str = line.trim().split(';').next().unwrap_or("");
-        let size = usize::from_str_radix(size_str, 16).map_err(|_| ParseHttpErr::BadRequest("不正なチャンクサイズ"))?;
+        let size_str = line.split(';').next().unwrap_or("").trim();
+        if size_str.is_empty() || !size_str.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(ParseHttpErr::BadRequest("不正なチャンクサイズ"));
+        }
+        let size = usize::from_str_radix(size_str, 16).map_err(|_| ParseHttpErr::PayloadTooLarge)?;
         if size == 0 {
-            // トレーラ行を読み飛ばす
+            // トレーラ行と終端空行を読み飛ばす (上限付き)
+            let mut trailer_bytes = 0usize;
             loop {
                 let mut tr = String::new();
-                if reader.read_line(&mut tr).unwrap_or(0) == 0 || tr.trim_end_matches(['\r', '\n']).is_empty() {
+                let rem = MAX_HEADER_BYTES.saturating_sub(trailer_bytes);
+                let tn = read_line_limited(reader, &mut tr, rem, ParseHttpErr::BadRequest("チャンクトレーラを読めません"), "チャンクトレーラが大きすぎます")?;
+                if tn == 0 {
+                    return Err(ParseHttpErr::BadRequest("チャンク終端がありません"));
+                }
+                trailer_bytes += tn;
+                if tr == "\r\n" || tr == "\n" {
                     break;
                 }
             }
             return Ok(out);
         }
-        if out.len() + size > MAX_BODY_BYTES {
+        if size > MAX_BODY_BYTES.saturating_sub(out.len()) {
             return Err(ParseHttpErr::PayloadTooLarge);
         }
         let start = out.len();
@@ -140,6 +195,9 @@ fn read_chunked_body(reader: &mut impl BufRead) -> Result<Vec<u8>, ParseHttpErr>
         reader.read_exact(&mut out[start..]).map_err(|_| ParseHttpErr::BadRequest("チャンク本体を読めません"))?;
         let mut crlf = [0u8; 2];
         reader.read_exact(&mut crlf).map_err(|_| ParseHttpErr::BadRequest("チャンク終端の CRLF がありません"))?;
+        if crlf != *b"\r\n" {
+            return Err(ParseHttpErr::BadRequest("チャンク終端が CRLF ではありません"));
+        }
     }
 }
 
@@ -694,6 +752,10 @@ fn convert_tool_param_value(raw: &str, ptype: ToolParamType) -> Value {
 
 /// `<tool_call>...</tool_call>` 内部の文字列から Qwen4 `<function=...><parameter=...>...</parameter></function>` (または JSON フォールバック) をパースする。
 pub(crate) fn parse_qwen4_tool_call(inner: &str, tools: &[NormalizedTool]) -> Option<ParsedToolCall> {
+    parse_qwen4_tool_call_inner(inner, tools, false)
+}
+
+fn parse_qwen4_tool_call_inner(inner: &str, tools: &[NormalizedTool], require_close_fn: bool) -> Option<ParsedToolCall> {
     let trimmed = inner.trim();
     if let Some(after_fn) = trimmed.strip_prefix("<function=") {
         let fn_gt = after_fn.find('>')?;
@@ -702,11 +764,23 @@ pub(crate) fn parse_qwen4_tool_call(inner: &str, tools: &[NormalizedTool]) -> Op
             return None;
         }
         let rest = &after_fn[fn_gt + 1..];
-        let body = rest.rfind("</function>").map_or(rest, |idx| &rest[..idx]);
+        let body = match rest.rfind("</function>") {
+            Some(idx) => {
+                if !rest[idx + "</function>".len()..].trim().is_empty() {
+                    return None;
+                }
+                &rest[..idx]
+            }
+            None if require_close_fn => return None,
+            None => rest,
+        };
         let spec = tools.iter().find(|t| t.name == fn_name);
         let mut args_map = serde_json::Map::new();
         let mut p = 0usize;
         while let Some(rel_open) = body[p..].find("<parameter=") {
+            if !body[p..p + rel_open].trim().is_empty() {
+                return None;
+            }
             let param_start = p + rel_open + "<parameter=".len();
             let rel_gt = body[param_start..].find('>')?;
             let param_name = body[param_start..param_start + rel_gt].trim();
@@ -730,6 +804,9 @@ pub(crate) fn parse_qwen4_tool_call(inner: &str, tools: &[NormalizedTool]) -> Op
             let ptype = spec.and_then(|t| t.param_types.get(param_name)).copied().unwrap_or(ToolParamType::JsonOrString);
             args_map.insert(param_name.to_string(), convert_tool_param_value(val_str, ptype));
             p = val_end + "</parameter>".len();
+        }
+        if !body[p..].trim().is_empty() {
+            return None;
         }
         let arguments_json = serde_json::to_string(&Value::Object(args_map)).ok()?;
         return Some(ParsedToolCall { name: fn_name.to_string(), arguments_json });
@@ -839,7 +916,7 @@ impl<'a> ToolStreamParser<'a> {
                 self.pos = end + CLOSE.len();
                 self.in_tool_block = false;
                 let batch = std::mem::take(&mut self.held_lps);
-                if let Some(tc) = parse_qwen4_tool_call(&inner, self.tools) {
+                if let Some(tc) = parse_qwen4_tool_call_inner(&inner, self.tools, false) {
                     self.emitted_tool = true;
                     if !on_event(StreamEvent::ToolCall(tc), &batch) {
                         return false;
@@ -855,24 +932,26 @@ impl<'a> ToolStreamParser<'a> {
         }
     }
 
-    fn finish(&mut self, mut on_event: impl FnMut(StreamEvent<'_>, &[TokenLogprob]) -> bool) {
+    fn finish(&mut self, mut on_event: impl FnMut(StreamEvent<'_>, &[TokenLogprob]) -> bool) -> bool {
         if !self.tools_active || self.pos >= self.buf.len() {
-            return;
+            return true;
         }
         let rem = self.buf[self.pos..].to_string();
         self.pos = self.buf.len();
         let batch = std::mem::take(&mut self.held_lps);
         if self.in_tool_block {
             self.in_tool_block = false;
-            if let Some(tc) = parse_qwen4_tool_call(&rem, self.tools) {
+            if let Some(tc) = parse_qwen4_tool_call_inner(&rem, self.tools, true) {
                 self.emitted_tool = true;
-                let _ = on_event(StreamEvent::ToolCall(tc), &batch);
+                on_event(StreamEvent::ToolCall(tc), &batch)
             } else {
                 let raw = format!("<tool_call>{rem}");
-                let _ = on_event(StreamEvent::Content(&raw), &batch);
+                on_event(StreamEvent::Content(&raw), &batch)
             }
         } else if !(self.emitted_tool && rem.trim().is_empty()) {
-            let _ = on_event(StreamEvent::Content(&rem), &batch);
+            on_event(StreamEvent::Content(&rem), &batch)
+        } else {
+            true
         }
     }
 }
@@ -998,6 +1077,15 @@ fn validate_schema_node(node: &Value, root: &Value, depth: usize) -> Result<(), 
                     other => validate_schema_node(other, root, depth + 1)?,
                 }
             }
+            if let Some(ai) = map.get("additionalItems") {
+                validate_schema_node(ai, root, depth + 1)?;
+            }
+            if let Some(mult) = map.get("multipleOf") {
+                let m = mult.as_f64().ok_or_else(|| "json_schema の multipleOf は正の数値で指定してください".to_string())?;
+                if !m.is_finite() || m <= 0.0 {
+                    return Err("json_schema の multipleOf は 0 より大きい数値で指定してください".into());
+                }
+            }
             if let Some(pitems) = map.get("prefixItems") {
                 let arr = pitems.as_array().ok_or_else(|| "json_schema の prefixItems は配列で指定してください".to_string())?;
                 for sub in arr {
@@ -1073,6 +1161,155 @@ pub(crate) fn extract_response_format(body: &Value) -> Result<ResponseFormat, St
     }
 }
 
+fn json_number_cmp(a: &serde_json::Number, b: &serde_json::Number) -> Option<std::cmp::Ordering> {
+    if let (Some(ia), Some(ib)) = (a.as_i64(), b.as_i64()) {
+        return Some(ia.cmp(&ib));
+    }
+    if let (Some(ua), Some(ub)) = (a.as_u64(), b.as_u64()) {
+        return Some(ua.cmp(&ub));
+    }
+    if let (Some(ia), Some(ub)) = (a.as_i64(), b.as_u64()) {
+        return Some(if ia < 0 { std::cmp::Ordering::Less } else { (ia as u64).cmp(&ub) });
+    }
+    if let (Some(ua), Some(ib)) = (a.as_u64(), b.as_i64()) {
+        return Some(if ib < 0 { std::cmp::Ordering::Greater } else { ua.cmp(&(ib as u64)) });
+    }
+    let cmp_i64_f64 = |i: i64, f: f64| -> Option<std::cmp::Ordering> {
+        if !f.is_finite() {
+            return None;
+        }
+        if f < (i64::MIN as f64) {
+            Some(std::cmp::Ordering::Greater)
+        } else if f >= 9_223_372_036_854_775_808.0_f64 {
+            Some(std::cmp::Ordering::Less)
+        } else {
+            let fi = f.trunc() as i64;
+            Some(match i.cmp(&fi) {
+                std::cmp::Ordering::Equal => {
+                    let frac = f.fract();
+                    if frac > 0.0 {
+                        std::cmp::Ordering::Less
+                    } else if frac < 0.0 {
+                        std::cmp::Ordering::Greater
+                    } else {
+                        std::cmp::Ordering::Equal
+                    }
+                }
+                ord => ord,
+            })
+        }
+    };
+    let cmp_u64_f64 = |u: u64, f: f64| -> Option<std::cmp::Ordering> {
+        if !f.is_finite() {
+            return None;
+        }
+        if f < 0.0 {
+            Some(std::cmp::Ordering::Greater)
+        } else if f >= 18_446_744_073_709_551_616.0_f64 {
+            Some(std::cmp::Ordering::Less)
+        } else {
+            let fu = f.trunc() as u64;
+            Some(match u.cmp(&fu) {
+                std::cmp::Ordering::Equal => {
+                    if f.fract() > 0.0 {
+                        std::cmp::Ordering::Less
+                    } else {
+                        std::cmp::Ordering::Equal
+                    }
+                }
+                ord => ord,
+            })
+        }
+    };
+    if let (Some(ia), Some(fb)) = (a.as_i64(), b.as_f64()) {
+        return cmp_i64_f64(ia, fb);
+    }
+    if let (Some(ua), Some(fb)) = (a.as_u64(), b.as_f64()) {
+        return cmp_u64_f64(ua, fb);
+    }
+    if let (Some(fa), Some(ib)) = (a.as_f64(), b.as_i64()) {
+        return cmp_i64_f64(ib, fa).map(std::cmp::Ordering::reverse);
+    }
+    if let (Some(fa), Some(ub)) = (a.as_f64(), b.as_u64()) {
+        return cmp_u64_f64(ub, fa).map(std::cmp::Ordering::reverse);
+    }
+    a.as_f64()?.partial_cmp(&b.as_f64()?)
+}
+
+fn json_schema_eq(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Number(na), Value::Number(nb)) => json_number_cmp(na, nb) == Some(std::cmp::Ordering::Equal),
+        (Value::Array(aa), Value::Array(ab)) => aa.len() == ab.len() && aa.iter().zip(ab).all(|(x, y)| json_schema_eq(x, y)),
+        (Value::Object(ma), Value::Object(mb)) => ma.len() == mb.len() && ma.iter().all(|(k, v)| mb.get(k).is_some_and(|bv| json_schema_eq(v, bv))),
+        _ => a == b,
+    }
+}
+
+fn parse_abs_decimal(s: &str) -> Option<(u128, i64)> {
+    let s = s.strip_prefix('-').or_else(|| s.strip_prefix('+')).unwrap_or(s);
+    let (coeff, exp_part) = match s.find(['e', 'E']) {
+        Some(i) => (&s[..i], s[i + 1..].parse::<i64>().ok()?),
+        None => (s, 0i64),
+    };
+    let (int_part, frac_part) = match coeff.split_once('.') {
+        Some((a, b)) => (a, b),
+        None => (coeff, ""),
+    };
+    let mut digits = String::with_capacity(int_part.len() + frac_part.len());
+    digits.push_str(int_part);
+    digits.push_str(frac_part);
+    let trimmed = digits.trim_start_matches('0');
+    if trimmed.is_empty() {
+        return Some((0, 0));
+    }
+    let tz = trimmed.bytes().rev().take_while(|&b| b == b'0').count();
+    let sig = &trimmed[..trimmed.len() - tz];
+    let mant = sig.parse::<u128>().ok()?;
+    let exp10 = exp_part.checked_sub(frac_part.len() as i64)?.checked_add(tz as i64)?;
+    Some((mant, exp10))
+}
+
+fn json_is_multiple_of(num: &serde_json::Number, mult: &serde_json::Number) -> bool {
+    let Some(mf) = mult.as_f64() else {
+        return false;
+    };
+    if !mf.is_finite() || mf <= 0.0 {
+        return false;
+    }
+    if let (Some((mx, ex)), Some((mm, em))) = (parse_abs_decimal(&num.to_string()), parse_abs_decimal(&mult.to_string())) {
+        if mm == 0 {
+            return false;
+        }
+        if mx == 0 {
+            return true;
+        }
+        let Some(de) = ex.checked_sub(em) else {
+            return false;
+        };
+        if de < 0 {
+            return false;
+        }
+        let mut d = mm;
+        let mut twos = de;
+        while twos > 0 && d.is_multiple_of(2) {
+            d /= 2;
+            twos -= 1;
+        }
+        let mut fives = de;
+        while fives > 0 && d.is_multiple_of(5) {
+            d /= 5;
+            fives -= 1;
+        }
+        return mx.is_multiple_of(d);
+    }
+    if let Some(x) = num.as_f64() {
+        let q = x / mf;
+        q.is_finite() && (q - q.round()).abs() <= 1e-9
+    } else {
+        false
+    }
+}
+
 fn matches_json_type(val: &Value, ty: &str) -> bool {
     match ty {
         "null" => val.is_null(),
@@ -1118,13 +1355,13 @@ fn check_value_against_schema(val: &Value, schema: &Value, root: &Value, path: &
     }
 
     if let Some(expected) = map.get("const")
-        && val != expected
+        && !json_schema_eq(val, expected)
     {
         return Err(format!("{path}: const 値 ({expected}) と一致しません"));
     }
 
     if let Some(arr) = map.get("enum").and_then(Value::as_array)
-        && !arr.iter().any(|item| item == val)
+        && !arr.iter().any(|item| json_schema_eq(item, val))
     {
         return Err(format!("{path}: enum の許可値に含まれていません"));
     }
@@ -1197,7 +1434,7 @@ fn check_value_against_schema(val: &Value, schema: &Value, root: &Value, path: &
             }
             if map.get("uniqueItems").and_then(Value::as_bool) == Some(true) {
                 for i in 0..arr.len() {
-                    if arr[i + 1..].iter().any(|x| x == &arr[i]) {
+                    if arr[i + 1..].iter().any(|x| json_schema_eq(x, &arr[i])) {
                         return Err(format!("{path}: uniqueItems 違反 (インデックス {i} が重複しています)"));
                     }
                 }
@@ -1252,45 +1489,44 @@ fn check_value_against_schema(val: &Value, schema: &Value, root: &Value, path: &
             }
         }
         Value::Number(num) => {
-            if let Some(x) = num.as_f64() {
-                let excl_min_bool = map.get("exclusiveMinimum").and_then(Value::as_bool) == Some(true);
-                let excl_max_bool = map.get("exclusiveMaximum").and_then(Value::as_bool) == Some(true);
-                if let Some(min_v) = map.get("minimum").and_then(Value::as_f64) {
-                    if excl_min_bool {
-                        if x <= min_v {
-                            return Err(format!("{path}: 値 ({x}) は {min_v} より大きい必要があります"));
-                        }
-                    } else if x < min_v {
-                        return Err(format!("{path}: 値 ({x}) が minimum ({min_v}) 未満です"));
+            let excl_min_bool = map.get("exclusiveMinimum").and_then(Value::as_bool) == Some(true);
+            let excl_max_bool = map.get("exclusiveMaximum").and_then(Value::as_bool) == Some(true);
+            if let Some(Value::Number(min_n)) = map.get("minimum")
+                && let Some(ord) = json_number_cmp(num, min_n)
+            {
+                if excl_min_bool {
+                    if !ord.is_gt() {
+                        return Err(format!("{path}: 値 ({num}) は {min_n} より大きい必要があります"));
                     }
+                } else if ord.is_lt() {
+                    return Err(format!("{path}: 値 ({num}) が minimum ({min_n}) 未満です"));
                 }
-                if let Some(excl_min) = map.get("exclusiveMinimum").and_then(Value::as_f64)
-                    && x <= excl_min
-                {
-                    return Err(format!("{path}: 値 ({x}) は exclusiveMinimum ({excl_min}) より大きい必要があります"));
-                }
-                if let Some(max_v) = map.get("maximum").and_then(Value::as_f64) {
-                    if excl_max_bool {
-                        if x >= max_v {
-                            return Err(format!("{path}: 値 ({x}) は {max_v} 未満である必要があります"));
-                        }
-                    } else if x > max_v {
-                        return Err(format!("{path}: 値 ({x}) が maximum ({max_v}) を超えています"));
+            }
+            if let Some(Value::Number(excl_min)) = map.get("exclusiveMinimum")
+                && json_number_cmp(num, excl_min).is_some_and(|ord| !ord.is_gt())
+            {
+                return Err(format!("{path}: 値 ({num}) は exclusiveMinimum ({excl_min}) より大きい必要があります"));
+            }
+            if let Some(Value::Number(max_n)) = map.get("maximum")
+                && let Some(ord) = json_number_cmp(num, max_n)
+            {
+                if excl_max_bool {
+                    if !ord.is_lt() {
+                        return Err(format!("{path}: 値 ({num}) は {max_n} 未満である必要があります"));
                     }
+                } else if ord.is_gt() {
+                    return Err(format!("{path}: 値 ({num}) が maximum ({max_n}) を超えています"));
                 }
-                if let Some(excl_max) = map.get("exclusiveMaximum").and_then(Value::as_f64)
-                    && x >= excl_max
-                {
-                    return Err(format!("{path}: 値 ({x}) は exclusiveMaximum ({excl_max}) 未満である必要があります"));
-                }
-                if let Some(mult) = map.get("multipleOf").and_then(Value::as_f64)
-                    && mult > 0.0
-                {
-                    let q = x / mult;
-                    if (q - q.round()).abs() > 1e-9 {
-                        return Err(format!("{path}: 値 ({x}) が multipleOf ({mult}) の倍数ではありません"));
-                    }
-                }
+            }
+            if let Some(Value::Number(excl_max)) = map.get("exclusiveMaximum")
+                && json_number_cmp(num, excl_max).is_some_and(|ord| !ord.is_lt())
+            {
+                return Err(format!("{path}: 値 ({num}) は exclusiveMaximum ({excl_max}) 未満である必要があります"));
+            }
+            if let Some(Value::Number(mult)) = map.get("multipleOf")
+                && !json_is_multiple_of(num, mult)
+            {
+                return Err(format!("{path}: 値 ({num}) が multipleOf ({mult}) の倍数ではありません"));
             }
         }
         Value::Bool(_) | Value::Null => {}
@@ -1412,7 +1648,7 @@ fn extract_completion_logprobs(body: &Value) -> Result<Option<usize>, String> {
 }
 
 /// GPT-2 ByteLevel BPE の文字 → 元バイト逆引き表
-static GPT2_CHAR_TO_BYTE: LazyLock<HashMap<char, u8>> = LazyLock::new(|| {
+pub(crate) static GPT2_CHAR_TO_BYTE: LazyLock<HashMap<char, u8>> = LazyLock::new(|| {
     let mut map = HashMap::with_capacity(256);
     let mut extra = 0u32;
     for b in 0u8..=255 {
@@ -2399,7 +2635,7 @@ impl ServerState {
             choice_sample.seed = Some(cand_seed);
             let mut rng = Rng::new(Some(cand_seed));
 
-            let (res, out) = {
+            let (res, mut out) = {
                 let mut emitter = TokenEmitter::new(&self.tok, in_think, &req.stop_seqs, |is_reasoning, piece, lps| {
                     tool_parser.push(is_reasoning, piece, lps, |ev, ev_lps| dispatch_event(ev, ev_lps, &mut stream, &mut sse_writer))
                 });
@@ -2417,8 +2653,8 @@ impl ServerState {
                 let out = emitter.finish_output();
                 (res, out)
             };
-            if !out.aborted {
-                tool_parser.finish(|ev, ev_lps| dispatch_event(ev, ev_lps, &mut stream, &mut sse_writer));
+            if !out.aborted && !tool_parser.finish(|ev, ev_lps| dispatch_event(ev, ev_lps, &mut stream, &mut sse_writer)) {
+                out.aborted = true;
             }
 
             self.cached_ids.extend_from_slice(&res.committed);
@@ -2836,6 +3072,59 @@ mod tests {
         let mut cursor = io::Cursor::new(&raw[..]);
         let decoded = read_chunked_body(&mut cursor).unwrap();
         assert_eq!(decoded, b"Wikipedia");
+    }
+
+    #[test]
+    fn read_chunked_body_rejects_overflow_bad_crlf_and_parses_spaced_ext() {
+        // 1. Huge chunk size after non-empty body must return PayloadTooLarge, never overflow usize!
+        let overflow_raw = format!("4\r\nWiki\r\n{:x}\r\n", usize::MAX);
+        let mut cur = io::Cursor::new(overflow_raw.as_bytes());
+        assert!(matches!(read_chunked_body(&mut cur), Err(ParseHttpErr::PayloadTooLarge)));
+
+        // 2. Valid RFC 9112 chunk extension with whitespace before ';'
+        let ext_raw = b"4 ;ext=1\r\nWiki\r\n0 ;last=true\r\n\r\n";
+        let mut cur = io::Cursor::new(&ext_raw[..]);
+        assert_eq!(read_chunked_body(&mut cur).unwrap(), b"Wiki");
+
+        // 3. Corrupt chunk terminator (not \r\n) must be rejected
+        let bad_crlf = b"4\r\nWikiXX0\r\n\r\n";
+        let mut cur = io::Cursor::new(&bad_crlf[..]);
+        assert!(matches!(read_chunked_body(&mut cur), Err(ParseHttpErr::BadRequest(_))));
+
+        // 4. Leading '+' in chunk size is not valid hex per RFC 9112
+        let plus_size = b"+4\r\nWiki\r\n0\r\n\r\n";
+        let mut cur = io::Cursor::new(&plus_size[..]);
+        assert!(matches!(read_chunked_body(&mut cur), Err(ParseHttpErr::BadRequest(_))));
+
+        // 5. Overlong chunk-size line without LF must fail cleanly instead of unbounded allocation
+        let mut huge_line = vec![b'0'; MAX_HEADER_BYTES + 128];
+        huge_line.extend_from_slice(b"\r\n\r\n");
+        let mut cur = io::Cursor::new(&huge_line[..]);
+        assert!(matches!(read_chunked_body(&mut cur), Err(ParseHttpErr::BadRequest(_))));
+
+        // 6. Missing terminating empty line after 0-chunk must fail
+        let mut cur = io::Cursor::new(&b"0\r\n"[..]);
+        assert!(matches!(read_chunked_body(&mut cur), Err(ParseHttpErr::BadRequest(_))));
+
+        // 7. Conflicting duplicate Content-Length or signed Content-Length must be rejected
+        let send_and_parse = |req_bytes: Vec<u8>| -> Result<HttpRequest, ParseHttpErr> {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let cli = std::thread::spawn(move || {
+                let mut c = TcpStream::connect(addr).unwrap();
+                let _ = c.write_all(&req_bytes);
+                let _ = c.flush();
+            });
+            let (mut s, _) = listener.accept().unwrap();
+            let res = read_http_request(&mut s);
+            let _ = cli.join();
+            res
+        };
+        assert!(matches!(
+            send_and_parse(b"POST /v1/chat/completions HTTP/1.1\r\nContent-Length: 2\r\nContent-Length: 5\r\n\r\n{}".to_vec()),
+            Err(ParseHttpErr::BadRequest(_))
+        ));
+        assert!(matches!(send_and_parse(b"POST /v1/chat/completions HTTP/1.1\r\nContent-Length: +2\r\n\r\n{}".to_vec()), Err(ParseHttpErr::BadRequest(_))));
     }
 
     #[test]
@@ -3269,6 +3558,100 @@ mod tests {
     }
 
     #[test]
+    fn qwen4_tool_stream_parser_does_not_execute_truncated_tool_call_and_propagates_finish_abort() {
+        let tools = extract_tools(&json!({
+            "tools": [{
+                "type": "function",
+                "function": {
+                    "name": "delete_file",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "path": {"type": "string"},
+                            "confirm": {"type": "boolean"}
+                        }
+                    }
+                }
+            }]
+        }))
+        .unwrap();
+
+        // 1. Truncated right after <function=delete_file>\n (no </function>, no </tool_call>) must NOT emit ToolCall("{}")
+        let mut p1 = ToolStreamParser::new(true, &tools);
+        let mut content1 = String::new();
+        let mut calls1 = Vec::new();
+        assert!(p1.push(false, "<tool_call>\n<function=delete_file>\n", &[], |ev, _| {
+            match ev {
+                StreamEvent::Content(s) => content1.push_str(s),
+                StreamEvent::ToolCall(tc) => calls1.push(tc),
+                StreamEvent::Reasoning(_) => {}
+            }
+            true
+        }));
+        p1.finish(|ev, _| {
+            match ev {
+                StreamEvent::Content(s) => content1.push_str(s),
+                StreamEvent::ToolCall(tc) => calls1.push(tc),
+                StreamEvent::Reasoning(_) => {}
+            }
+            true
+        });
+        assert!(calls1.is_empty(), "truncated unclosed tool_call must not be executed as a tool call");
+        assert_eq!(content1, "<tool_call>\n<function=delete_file>\n");
+
+        // 2. Truncated mid-second-parameter (<param) must NOT emit partial arguments
+        let mut p2 = ToolStreamParser::new(true, &tools);
+        let mut content2 = String::new();
+        let mut calls2 = Vec::new();
+        let truncated_mid = "<tool_call>\n<function=delete_file>\n<parameter=path>\n/tmp/x\n</parameter>\n<param";
+        assert!(p2.push(false, truncated_mid, &[], |ev, _| {
+            match ev {
+                StreamEvent::Content(s) => content2.push_str(s),
+                StreamEvent::ToolCall(tc) => calls2.push(tc),
+                StreamEvent::Reasoning(_) => {}
+            }
+            true
+        }));
+        p2.finish(|ev, _| {
+            match ev {
+                StreamEvent::Content(s) => content2.push_str(s),
+                StreamEvent::ToolCall(tc) => calls2.push(tc),
+                StreamEvent::Reasoning(_) => {}
+            }
+            true
+        });
+        assert!(calls2.is_empty(), "truncated mid-parameter tool_call must not be executed with partial args");
+        assert_eq!(content2, truncated_mid);
+
+        // 3. Complete </function> missing only trailing </tool_call> at EOS should still parse cleanly
+        let mut p3 = ToolStreamParser::new(true, &tools);
+        let mut calls3 = Vec::new();
+        assert!(p3.push(false, "<tool_call>\n<function=delete_file>\n<parameter=path>\n/tmp/ok\n</parameter>\n</function>", &[], |ev, _| {
+            if let StreamEvent::ToolCall(tc) = ev {
+                calls3.push(tc);
+            }
+            true
+        }));
+        p3.finish(|ev, _| {
+            if let StreamEvent::ToolCall(tc) = ev {
+                calls3.push(tc);
+            }
+            true
+        });
+        assert_eq!(calls3.len(), 1);
+        assert_eq!(calls3[0].name, "delete_file");
+        assert_eq!(serde_json::from_str::<Value>(&calls3[0].arguments_json).unwrap()["path"], json!("/tmp/ok"));
+
+        // 4. Closed </tool_call> with trailing truncated <param tag must also be rejected
+        assert!(parse_qwen4_tool_call("<function=delete_file>\n<parameter=path>\n/tmp/x\n</parameter>\n<param", &tools).is_none());
+
+        // 5. ToolStreamParser::finish must propagate callback abort (false)
+        let mut p4 = ToolStreamParser::new(true, &tools);
+        assert!(p4.push(false, "<tool_call>\n<function=delete_file>\n</function>", &[], |_, _| true));
+        assert!(!p4.finish(|_, _| false));
+    }
+
+    #[test]
     fn json_schema_structured_outputs_validation_and_template_injection() {
         let rf = extract_response_format(&json!({
             "response_format": {
@@ -3372,6 +3755,90 @@ mod tests {
         assert!(prompt[..sys_end].contains("# Response Format"));
         assert!(prompt[..sys_end].contains("<json_schema>"));
         assert!(prompt[..sys_end].contains("research_summary"));
+    }
+
+    #[test]
+    fn json_schema_numeric_equality_multiple_of_and_additional_items_validation() {
+        // 1. JSON Schema numeric equality: 1 == 1.0, 0 == -0.0, nested objects/arrays for const / enum / uniqueItems
+        let rf_eq = extract_response_format(&json!({
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "num_eq",
+                    "schema": {
+                        "type": "object",
+                        "properties": {
+                            "c": {"const": 1},
+                            "e": {"enum": [{"v": 2}, 0]},
+                            "u": {"type": "array", "uniqueItems": true}
+                        },
+                        "required": ["c", "e", "u"]
+                    }
+                }
+            }
+        }))
+        .unwrap();
+        // 1.0 must match const 1, {"v": 2.0} must match enum {"v": 2}
+        assert!(rf_eq.validate_output(r#"{"c": 1.0, "e": {"v": 2.0}, "u": [1, 2]}"#).is_ok());
+        // [1, 1.0] violates uniqueItems because 1 == 1.0 in JSON Schema
+        assert!(rf_eq.validate_output(r#"{"c": 1, "e": 0.0, "u": [1, 1.0]}"#).is_err());
+        // Large integer 2^53 + 1 must NOT falsely equal float 2^53
+        let rf_big = extract_response_format(&json!({
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {"name": "big", "schema": {"const": 9007199254740992.0}}
+            }
+        }))
+        .unwrap();
+        assert!(rf_big.validate_output("9007199254740993").is_err());
+
+        // 2. multipleOf: no overflow-to-NaN bypass, no false accept near zero, no false reject on large multiples, exact int check
+        let rf_m1 = extract_response_format(&json!({
+            "response_format": {"type": "json_schema", "json_schema": {"name": "m1", "schema": {"type": "number", "multipleOf": 1.0}}}
+        }))
+        .unwrap();
+        assert!(rf_m1.validate_output("1e-10").is_err(), "1e-10 is not a multiple of 1.0");
+
+        let rf_m2 = extract_response_format(&json!({
+            "response_format": {"type": "json_schema", "json_schema": {"name": "m2", "schema": {"type": "number", "multipleOf": 0.3}}}
+        }))
+        .unwrap();
+        assert!(rf_m2.validate_output("300000000").is_ok(), "3e8 is an exact multiple of 0.3");
+
+        let rf_m3 = extract_response_format(&json!({
+            "response_format": {"type": "json_schema", "json_schema": {"name": "m3", "schema": {"type": "number", "multipleOf": 3e-308}}}
+        }))
+        .unwrap();
+        assert!(rf_m3.validate_output("1e308").is_err(), "1e308 is not a multiple of 3e-308 (must not bypass via inf/NaN)");
+
+        let rf_m4 = extract_response_format(&json!({
+            "response_format": {"type": "json_schema", "json_schema": {"name": "m4", "schema": {"type": "integer", "multipleOf": 2}}}
+        }))
+        .unwrap();
+        assert!(rf_m4.validate_output("9007199254740993").is_err(), "odd 64-bit integer is not a multiple of 2");
+
+        // 3. validate_schema_node must catch broken $ref inside additionalItems and invalid multipleOf <= 0
+        assert!(
+            extract_response_format(&json!({
+                "response_format": {
+                    "type": "json_schema",
+                    "json_schema": {
+                        "name": "bad_add_items",
+                        "schema": {"type": "array", "items": [{"type": "string"}], "additionalItems": {"$ref": "#/$defs/Missing"}}
+                    }
+                }
+            }))
+            .is_err()
+        );
+        assert!(
+            extract_response_format(&json!({
+                "response_format": {
+                    "type": "json_schema",
+                    "json_schema": {"name": "bad_mult", "schema": {"type": "number", "multipleOf": 0}}
+                }
+            }))
+            .is_err()
+        );
     }
 
     #[test]

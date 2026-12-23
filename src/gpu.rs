@@ -57,10 +57,18 @@ impl KvMode {
     }
 }
 
+fn is_mes_kv_spec_with(kv_override: Option<&str>, env_kv: Option<&str>, has_mes_env: bool) -> bool {
+    let spec = kv_override.or(env_kv).map(str::trim);
+    match spec {
+        Some("mes" | "mes-kv" | "meskv" | "mes_kv") => true,
+        Some("bf16" | "q8" | "int8" | "bf16-host" | "bf16_host" | "q8-host" | "q8_host" | "int8-host" | "host") => false,
+        _ => has_mes_env,
+    }
+}
+
 pub fn is_mes_kv_spec(kv_override: Option<&str>) -> bool {
     let env_kv = std::env::var("QWENLING_KV").ok();
-    let spec = kv_override.or(env_kv.as_deref()).map(str::trim);
-    matches!(spec, Some("mes" | "mes-kv" | "meskv" | "mes_kv")) || std::env::var_os("QWENLING_MES").is_some()
+    is_mes_kv_spec_with(kv_override, env_kv.as_deref(), std::env::var_os("QWENLING_MES").is_some())
 }
 
 fn resolve_kv_mode(kv_override: Option<&str>, max_ctx: usize, free_vram: usize, reserve_vram: usize) -> KvMode {
@@ -1043,7 +1051,9 @@ impl Up {
     /// 連続 VRAM アリーナへの書き込みを現在開いているピン留めスロットへ連結し、満杯時のみ 1 回 HtoD 発行する
     pub(super) fn stage_into(&mut self, dst: P, len: usize, fill: impl FnOnce(&mut [u8])) {
         assert!(self.cap >= len && len > 0);
-        if let Some(s) = self.batch_slot {
+        if self.arena.is_some()
+            && let Some(s) = self.batch_slot
+        {
             let end = self.batch_vram + self.batch_len as u64;
             if dst >= end {
                 let gap = (dst - end) as usize;
@@ -5097,6 +5107,7 @@ mod tests {
 
             let test_cfgs = [
                 ("greedy", SampleConfig::greedy(), 1usize, 0x1111u64),
+                ("subnormal_t", SampleConfig { temperature: 1e-40, top_k: 0, top_p: 1.0, min_p: 0.0, seed: None }, 3usize, 0x3333u64),
                 ("default_t1_k20_p95", SampleConfig::default(), 2usize, 0x2222_3333_4444_5555u64),
                 ("minp_topp_k0", SampleConfig { temperature: 0.7, top_k: 0, top_p: 0.85, min_p: 0.05, seed: None }, 4usize, 0x9999_8888u64),
                 ("full_576_t12", SampleConfig { temperature: 1.2, top_k: 0, top_p: 1.0, min_p: 0.0, seed: None }, 7usize, 0xabcd_ef01_2345_6789u64),
@@ -5778,6 +5789,307 @@ mod tests {
             let q8_h_f32: Vec<f32> = dtoh_u16(o_q8_h, t * 16 * 256).into_iter().map(strata::f16).collect();
             check("attn_bf16_fwht_f16", &dtoh(o_bf_r, t * 16 * 256), &bf_h_f32, 1e-3);
             check("attn_q8_fwht_f16", &dtoh(o_q8_r, t * 16 * 256), &q8_h_f32, 1e-3);
+        }
+    }
+
+    #[test]
+    fn mes_train_bwd_respects_runtime_bank_cap() {
+        let Some(ctx) = try_cuda() else { return };
+        ctx.bind_to_thread().unwrap();
+        let stream = ctx.new_stream().unwrap();
+        let ptx = compile_ptx_with_opts(include_str!("gpu.cu"), CompileOptions { arch: Some("sm_120"), ..Default::default() }).unwrap();
+        let module = ctx.load_module(ptx).unwrap();
+        let launch = |name: &str, g: (u32, u32, u32), block: u32, args: &[u64]| {
+            let func = module.load_function(name).unwrap();
+            let mut ptrs: Vec<*mut std::ffi::c_void> = args.iter().map(|a| a as *const u64 as *mut std::ffi::c_void).collect();
+            unsafe {
+                sys::cuLaunchKernel(func.cu_function(), g.0, g.1, g.2, block, 1, 1, 0, stream.cu_stream(), ptrs.as_mut_ptr(), std::ptr::null_mut())
+                    .result()
+                    .unwrap();
+            }
+        };
+        let mut up = Up::new(stream.clone(), 0);
+        let dtoh = |p: P, n: usize| -> Vec<f32> {
+            let mut v = vec![0.0f32; n];
+            unsafe { result::memcpy_dtoh_sync(&mut v, p) }.unwrap();
+            v
+        };
+
+        // Runtime bank_cap = 256 (valid via --mes-cap 256), much smaller than compile-time MES_BANK_CAP (4096).
+        // Allocate guard backing up to 2 * MES_BANK_CAP so the unfixed kernel's OOB offset [4096..] stays in-bounds
+        // and we can assert that kh=1 gradients land at [bcap..bcap+act] instead of [MES_BANK_CAP..]!
+        let bcap = 256usize;
+        let backing_cap = MES_BANK_CAP;
+        let act = 4usize;
+        let pos0 = 8i32;
+        let meta = [4i32, act as i32, act as i32, 4i32, 1, 1, bcap as i32, 0];
+        let d_meta = up.bytes(as_bytes(&meta));
+        let d_pp = up.bytes(&pos0.to_le_bytes());
+
+        let d_y_wo = up.f32s(&vec![0.25f32; 16 * 256]);
+        let d_y_lora = up.f32s(&vec![0.10f32; 16 * 256]);
+        let d_qs = up.f32s(&vec![0.2f32; 16 * 256]);
+        // kc/vc layout: (MES_BANK_OFF + bcap) * 2 * 256 bf16
+        let kv_slots = MES_BANK_OFF + bcap;
+        let kv_bf16 = vec![0x3e00u16; kv_slots * 2 * 256]; // ~0.125
+        let d_kc = up.bytes(as_bytes(&kv_bf16));
+        let d_vc = up.bytes(as_bytes(&kv_bf16));
+        let d_qg = up.f32s(&vec![0.5f32; QKV_IX_STRIDE]);
+        let d_xin = up.f32s(&vec![0.1f32; D]);
+        let d_gate = up.f32s(&[0.0f32; 20]);
+        let mut lbm = vec![-20.0f32; 2 * backing_cap];
+        for kh in 0..2 {
+            for s in 0..act {
+                lbm[kh * bcap + s] = 0.0;
+            }
+        }
+        let d_lbm = up.f32s(&lbm);
+        let d_lqa = up.f4(16 * MES_RANK * 256);
+        let d_lqb = up.f4(16 * 256 * MES_RANK);
+        let d_dwg = up.f4(20 * D);
+        let d_dbg = up.f4(20);
+        let d_dlqa = up.f4(16 * MES_RANK * 256);
+        let d_dlqb = up.f4(16 * 256 * MES_RANK);
+        let d_bk_slot = up.f4(2 * backing_cap * 256);
+        let d_bv_slot = up.f4(2 * backing_cap * 256);
+        let d_lbm_slot = up.f4(2 * backing_cap);
+
+        launch(
+            "mes_train_bwd_union_and_bank",
+            (16, 1, 1),
+            256,
+            &[
+                d_y_wo,
+                d_y_lora,
+                d_qs,
+                d_kc,
+                d_vc,
+                d_qg,
+                QKV_IX_STRIDE as u64,
+                d_xin,
+                d_gate,
+                d_lbm,
+                d_lqa,
+                d_lqb,
+                d_meta,
+                d_pp,
+                d_dwg,
+                d_dbg,
+                d_dlqa,
+                d_dlqb,
+                d_bk_slot,
+                d_bv_slot,
+                d_lbm_slot,
+            ],
+        );
+        stream.synchronize().unwrap();
+
+        let got_lbm = dtoh(d_lbm_slot, 2 * backing_cap);
+        let got_bv = dtoh(d_bv_slot, 2 * backing_cap * 256);
+        // kh=0 and kh=1 received symmetric inputs, so kh=1 at [bcap..bcap+act] MUST match kh=0 at [0..act]!
+        for s in 0..act {
+            assert!(got_bv[(bcap + s) * 256].abs() > 1e-4, "kh=1 bank gradient missing at runtime bank_cap offset {bcap}: got {}", got_bv[(bcap + s) * 256]);
+            assert!((got_bv[(bcap + s) * 256] - got_bv[s * 256]).abs() < 1e-5);
+            assert!((got_lbm[bcap + s] - got_lbm[s]).abs() < 1e-5);
+        }
+        assert_eq!(got_bv[backing_cap * 256], 0.0, "must not write at hardcoded MES_BANK_CAP offset");
+
+        // Also verify mes_train_bwd_kv_gates works for BOTH small bank_cap=256 (kh=1) AND large bank_cap=5120 (slot m=4500 > 4096)!
+        for (test_bcap, slot_m) in [(256usize, 3i32), (5120usize, 4500i32)] {
+            let mut dbk = vec![0.0f32; 2 * test_bcap * 256];
+            let mut dbv = vec![0.0f32; 2 * test_bcap * 256];
+            let mut dlbm = vec![0.0f32; 2 * test_bcap];
+            let mut bk = vec![0.0f32; 2 * test_bcap * 256];
+            let mut bv = vec![0.0f32; 2 * test_bcap * 256];
+            let mut bmass = vec![0.0f32; 2 * test_bcap];
+            let mut slot_epoch = vec![0i32; 2 * test_bcap];
+            for kh in 0..2 {
+                let sl = kh * test_bcap + slot_m as usize;
+                slot_epoch[sl] = 1;
+                bmass[sl] = 0.5;
+                dlbm[sl] = 0.25;
+                for d in 0..256 {
+                    dbk[sl * 256 + d] = 0.2;
+                    dbv[sl * 256 + d] = 0.3;
+                    bk[sl * 256 + d] = 0.1;
+                    bv[sl * 256 + d] = 0.1;
+                }
+            }
+            let tok_slot = [slot_m, slot_m];
+            let tok_epoch = [1i32, 1i32];
+            let d_dbk = up.f32s(&dbk);
+            let d_dbv = up.f32s(&dbv);
+            let d_dlbm = up.f32s(&dlbm);
+            let d_bk = up.f32s(&bk);
+            let d_bv = up.f32s(&bv);
+            let d_bm = up.f32s(&bmass);
+            let d_se = up.bytes(as_bytes(&slot_epoch));
+            let d_ts = up.bytes(as_bytes(&tok_slot));
+            let d_te = up.bytes(as_bytes(&tok_epoch));
+            let d_xt = up.f32s(&vec![0.5f32; D]);
+            let d_kr = up.f32s(&vec![0.4f32; 2 * 256]);
+            let d_vr = up.f32s(&vec![0.6f32; 2 * 256]);
+            let d_qg2 = up.f32s(&vec![0.2f32; 2 * 256]);
+            let d_gt = up.f32s(&[0.0f32; 20]);
+            let d_lka = up.f32s(&vec![0.05f32; 2 * MES_RANK * 256]);
+            let d_lkb = up.f32s(&vec![0.05f32; 2 * 256 * MES_RANK]);
+            let d_lva = up.f32s(&vec![0.05f32; 2 * MES_RANK * 256]);
+            let d_lvb = up.f32s(&vec![0.05f32; 2 * 256 * MES_RANK]);
+            let d_dlka = up.f4(2 * MES_RANK * 256);
+            let d_dlkb = up.f4(2 * 256 * MES_RANK);
+            let d_dlva = up.f4(2 * MES_RANK * 256);
+            let d_dlvb = up.f4(2 * 256 * MES_RANK);
+            let d_dwg2 = up.f4(20 * D);
+            let d_dbg2 = up.f4(20);
+            launch(
+                "mes_train_bwd_kv_gates",
+                (2, 1, 1),
+                256,
+                &[
+                    d_dbk,
+                    d_dbv,
+                    d_dlbm,
+                    d_bk,
+                    d_bv,
+                    d_bm,
+                    d_se,
+                    d_ts,
+                    d_te,
+                    d_xt,
+                    d_kr,
+                    d_vr,
+                    d_qg2,
+                    d_gt,
+                    d_lka,
+                    d_lkb,
+                    d_lva,
+                    d_lvb,
+                    d_dlka,
+                    d_dlkb,
+                    d_dlva,
+                    d_dlvb,
+                    d_dwg2,
+                    d_dbg2,
+                    test_bcap as u64,
+                ],
+            );
+            stream.synchronize().unwrap();
+            let got_dbg = dtoh(d_dbg2, 20);
+            assert!(got_dbg[0].abs() > 1e-3, "bcap={test_bcap} slot={slot_m}: kh=0 d_b_gates[0] missing");
+            assert!(got_dbg[1].abs() > 1e-3, "bcap={test_bcap} slot={slot_m}: kh=1 d_b_gates[1] missing");
+            assert!((got_dbg[0] - got_dbg[1]).abs() < 1e-5, "bcap={test_bcap}: kh=0/1 symmetric grads mismatch");
+        }
+    }
+
+    #[test]
+    fn explicit_non_mes_kv_override_wins_over_mes_env() {
+        assert!(is_mes_kv_spec_with(None, None, true));
+        assert!(is_mes_kv_spec_with(Some("auto"), None, true));
+        assert!(is_mes_kv_spec_with(Some("mes"), None, false));
+        assert!(!is_mes_kv_spec_with(Some("bf16"), None, true));
+        assert!(!is_mes_kv_spec_with(Some("q8"), Some("mes"), true));
+        assert!(!is_mes_kv_spec_with(None, Some("bf16"), true));
+    }
+
+    #[test]
+    fn cuda_edge_cases_argmax_zero_rescore_bounds_and_halfwarp_masks() {
+        let Some(ctx) = try_cuda() else { return };
+        ctx.bind_to_thread().unwrap();
+        let stream = ctx.new_stream().unwrap();
+        let ptx = compile_ptx_with_opts(include_str!("gpu.cu"), CompileOptions { arch: Some("sm_120"), ..Default::default() }).unwrap();
+        let module = ctx.load_module(ptx).unwrap();
+        let launch = |name: &str, g: (u32, u32, u32), block: u32, args: &[u64]| {
+            let func = module.load_function(name).unwrap();
+            let mut ptrs: Vec<*mut std::ffi::c_void> = args.iter().map(|a| a as *const u64 as *mut std::ffi::c_void).collect();
+            unsafe {
+                sys::cuLaunchKernel(func.cu_function(), g.0, g.1, g.2, block, 1, 1, 0, stream.cu_stream(), ptrs.as_mut_ptr(), std::ptr::null_mut())
+                    .result()
+                    .unwrap();
+            }
+        };
+        let mut up = Up::new(stream.clone(), 0);
+
+        // 1. unpack_argmax & dfly_write_greedy_q must emit valid token 0 (NOT -1) when best == 0 (all-invalid/NaN)
+        let dbest = up.zeros(8);
+        let d_am = up.zeros(4);
+        launch("unpack_argmax", (1, 1, 1), 32, &[dbest, d_am, 1]);
+        stream.synchronize().unwrap();
+        let mut got_am = [0i32; 1];
+        unsafe { result::memcpy_dtoh_sync(&mut got_am, d_am) }.unwrap();
+        assert_eq!(got_am[0], 0, "unpack_argmax must return 0 (not -1) when best[0] == 0");
+
+        let dbest2 = up.zeros(8);
+        let d_tok = up.zeros(4);
+        let d_qlen = up.zeros(4);
+        let d_qids = up.zeros(16);
+        let d_qprobs = up.zeros(16);
+        launch("dfly_write_greedy_q", (1, 1, 1), 32, &[dbest2, 1u64, d_tok, d_qlen, d_qids, d_qprobs, 4u64]);
+        stream.synchronize().unwrap();
+        let mut got_tok = [0i32; 1];
+        unsafe { result::memcpy_dtoh_sync(&mut got_tok, d_tok) }.unwrap();
+        assert_eq!(got_tok[0], 0, "dfly_write_greedy_q must return 0 (not -1) when best[0] == 0");
+
+        // 2. lm_s8k_rescore with ncands=576 (> 512 SMEM cap) must not read OOB from cv[512..] into ci[]
+        let (vpr, ncands) = (64usize, 576usize);
+        let wq = vec![1i8 as u8; vpr * D];
+        let mut wsc = vec![0u8; (D / 256) * vpr * 6];
+        for sb in 0..(D / 256) {
+            for r in 0..vpr {
+                let h = if r == 7 { 0x3c00u16 } else { 0x3000u16 };
+                wsc[(sb * vpr + r) * 2..][..2].copy_from_slice(&h.to_le_bytes());
+                let uoff = (D / 256) * vpr * 2 + (sb * vpr + r) * 4;
+                wsc[uoff..uoff + 4].copy_from_slice(&[255u8; 4]);
+            }
+        }
+        let h1 = vec![0.1f32; D];
+        let mut cv = vec![1.0f32; ncands];
+        let mut ci = vec![2i32; ncands];
+        cv[0] = 10.0;
+        ci[0] = 7;
+        // Put giant bit-pattern IDs in ci[1..64] with cv=-inf so they are never picked in-bounds,
+        // whereas an unfixed OOB cv[512..575] read would alias ci[0..63] as >1e29 floats!
+        for k in 1..64 {
+            ci[k] = 0x7000_0000;
+            cv[k] = f32::NEG_INFINITY;
+        }
+        let (dwq, dwsc, dh1, dcv, dci, dout) = (up.bytes(&wq), up.bytes(&wsc), up.f32s(&h1), up.f32s(&cv), up.bytes(as_bytes(&ci)), up.zeros(4));
+        launch("lm_s8k_rescore", (1, 1, 1), 512, &[dwq, dwsc, vpr as u64, dh1, dcv, dci, ncands as u64, 4u64, dout]);
+        stream.synchronize().unwrap();
+        let mut got_id = [0i32; 1];
+        unsafe { result::memcpy_dtoh_sync(&mut got_id, dout) }.unwrap();
+        assert_eq!(got_id[0], 7, "lm_s8k_rescore must clamp ncands<=512 and pick valid candidate 7");
+
+        // 3. mv_s8k_n1 with odd logical_rows=17 & mv_fp8_tc with cols=256 (<512) execute cleanly without divergent shfl/OOB
+        let odd_lr = 17usize;
+        let odd_pr = 32usize;
+        let wq_o = vec![1i8 as u8; odd_pr * 256];
+        let mut wsc_o = vec![0u8; odd_pr * 6];
+        for r in 0..odd_lr {
+            wsc_o[r * 2..r * 2 + 2].copy_from_slice(&0x3c00u16.to_le_bytes());
+            wsc_o[odd_pr * 2 + r * 4..odd_pr * 2 + r * 4 + 4].copy_from_slice(&[255u8; 4]);
+        }
+        let x_o = vec![1.0f32; 256];
+        let (dwq_o, dwsc_o, dx_o, dy_o) = (up.bytes(&wq_o), up.bytes(&wsc_o), up.f32s(&x_o), up.f4(odd_lr));
+        launch("mv_s8k_n1", (odd_lr.div_ceil(8) as u32, 1, 1), 128, &[dwq_o, dwsc_o, dx_o, dy_o, odd_lr as u64, odd_pr as u64, 256u64]);
+        stream.synchronize().unwrap();
+        let mut got_yo = vec![0.0f32; odd_lr];
+        unsafe { result::memcpy_dtoh_sync(&mut got_yo, dy_o) }.unwrap();
+        for (r, &v) in got_yo.iter().enumerate() {
+            assert!((v - 256.0).abs() < 1e-2, "mv_s8k_n1 odd row {r}: got {v}");
+        }
+
+        // 4. mv_fp8_tc with cols=256 (<512) must not OOB-prefetch past w[rows * cols]
+        let (frows, fcols) = (32usize, 256usize);
+        let w_fp8 = vec![0x38u8; frows * fcols]; // FP8 E4M3 1.0 = 0x38
+        let sc_fp8 = vec![1.0f32; frows];
+        let x_fp8 = vec![1.0f32; fcols];
+        let (dw_f, dsc_f, dx_f, dy_f) = (up.bytes(&w_fp8), up.f32s(&sc_fp8), up.f32s(&x_fp8), up.f4(frows));
+        launch("mv_fp8_tc", (1, 1, 1), 256, &[dw_f, dsc_f, dx_f, dy_f, frows as u64, fcols as u64, 1u64]);
+        stream.synchronize().unwrap();
+        let mut got_yf = vec![0.0f32; frows];
+        unsafe { result::memcpy_dtoh_sync(&mut got_yf, dy_f) }.unwrap();
+        for (r, &v) in got_yf.iter().enumerate() {
+            assert!((v - 256.0).abs() < 1e-1, "mv_fp8_tc cols=256 row {r}: got {v}");
         }
     }
 }

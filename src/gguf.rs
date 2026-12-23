@@ -19,94 +19,113 @@ impl Gguf {
     pub fn open(path: &Path) -> std::io::Result<Self> {
         let file = File::open(path)?;
         // SAFETY: 読み取り専用で、実行中に書き換えられない前提
-        let map: &'static Mmap = Box::leak(Box::new(unsafe { Mmap::map(&file)? }));
-        let b: &'static [u8] = map;
+        let map = unsafe { Mmap::map(&file)? };
+        let b: &[u8] = &map;
         // n-gram の行は飛び飛びに読むので、先読みでページキャッシュを埋めない
         map.advise(Advice::Random)?;
-        if &b[..4] != b"GGUF" {
-            return Err(std::io::Error::other(format!("{}: GGUF ではない", path.display())));
+        let err = |msg: &str| std::io::Error::other(format!("{}: {msg}", path.display()));
+        if b.len() < 24 || &b[..4] != b"GGUF" {
+            return Err(err("GGUF ではない、またはヘッダが途中で切れている"));
         }
-        let mut o = 8;
-        let u32_ = |o: &mut usize| {
-            let v = u32::from_le_bytes(b[*o..*o + 4].try_into().unwrap());
-            *o += 4;
-            v
+        let mut o = 8usize;
+        let read_slice = |o: &mut usize, n: usize| -> std::io::Result<&[u8]> {
+            let end = o.checked_add(n).ok_or_else(|| err("GGUF オフセットがオーバーフロー"))?;
+            let s = b.get(*o..end).ok_or_else(|| err("GGUF が途中で切れている"))?;
+            *o = end;
+            Ok(s)
         };
-        let u64_ = |o: &mut usize| {
-            let v = u64::from_le_bytes(b[*o..*o + 8].try_into().unwrap());
-            *o += 8;
-            v
+        let u32_ = |o: &mut usize| -> std::io::Result<u32> { Ok(u32::from_le_bytes(read_slice(o, 4)?.try_into().unwrap())) };
+        let u64_ = |o: &mut usize| -> std::io::Result<u64> { Ok(u64::from_le_bytes(read_slice(o, 8)?.try_into().unwrap())) };
+        let str_ = |o: &mut usize| -> std::io::Result<String> {
+            let n = usize::try_from(u64_(o)?).map_err(|_| err("文字列長が不正"))?;
+            Ok(String::from_utf8_lossy(read_slice(o, n)?).into_owned())
         };
-        let str_ = |o: &mut usize| {
-            let n = u64_(o) as usize;
-            let s = String::from_utf8_lossy(&b[*o..*o + n]).into_owned();
-            *o += n;
-            s
-        };
-        fn skip(ty: u32, o: &mut usize, b: &[u8]) -> String {
+        fn skip(ty: u32, o: &mut usize, b: &[u8], path: &Path) -> std::io::Result<String> {
+            let err = |msg: &str| std::io::Error::other(format!("{}: {msg}", path.display()));
+            let take = |o: &mut usize, n: usize| -> std::io::Result<&[u8]> {
+                let end = o.checked_add(n).ok_or_else(|| err("GGUF オフセットがオーバーフロー"))?;
+                let s = b.get(*o..end).ok_or_else(|| err("GGUF が途中で切れている"))?;
+                *o = end;
+                Ok(s)
+            };
             let sz = |t| match t {
-                0 | 1 | 7 => 1,
-                2 | 3 => 2,
-                4..=6 => 4,
-                10..=12 => 8,
-                _ => 0,
+                0 | 1 | 7 => Some(1usize),
+                2 | 3 => Some(2),
+                4..=6 => Some(4),
+                10..=12 => Some(8),
+                _ => None,
             };
             match ty {
                 8 => {
-                    let n = u64::from_le_bytes(b[*o..*o + 8].try_into().unwrap()) as usize;
-                    let s = String::from_utf8_lossy(&b[*o + 8..*o + 8 + n]).into_owned();
-                    *o += 8 + n;
-                    s
+                    let n_u64 = u64::from_le_bytes(take(o, 8)?.try_into().unwrap());
+                    let n = usize::try_from(n_u64).map_err(|_| err("文字列長が不正"))?;
+                    Ok(String::from_utf8_lossy(take(o, n)?).into_owned())
                 }
                 9 => {
-                    let et = u32::from_le_bytes(b[*o..*o + 4].try_into().unwrap());
-                    let n = u64::from_le_bytes(b[*o + 4..*o + 12].try_into().unwrap()) as usize;
-                    *o += 12;
+                    let et = u32::from_le_bytes(take(o, 4)?.try_into().unwrap());
+                    let n_u64 = u64::from_le_bytes(take(o, 8)?.try_into().unwrap());
+                    let n = usize::try_from(n_u64).map_err(|_| err("配列長が不正"))?;
                     for _ in 0..n {
-                        skip(et, o, b);
+                        skip(et, o, b, path)?;
                     }
-                    format!("[{n} 個]")
+                    Ok(format!("[{n} 個]"))
                 }
                 t => {
-                    let n = sz(t);
+                    let n = sz(t).ok_or_else(|| err(&format!("未対応の GGUF メタデータ型 {t}")))?;
+                    let raw = take(o, n)?;
                     let mut v = [0u8; 8];
-                    v[..n].copy_from_slice(&b[*o..*o + n]);
-                    *o += n;
-                    match t {
+                    v[..n].copy_from_slice(raw);
+                    Ok(match t {
                         6 => f32::from_le_bytes(v[..4].try_into().unwrap()).to_string(),
                         12 => f64::from_le_bytes(v).to_string(),
                         _ => u64::from_le_bytes(v).to_string(),
-                    }
+                    })
                 }
             }
         }
-        let nt = u64_(&mut o) as usize;
-        let nkv = u64_(&mut o) as usize;
+        let nt = usize::try_from(u64_(&mut o)?).map_err(|_| err("テンソル数が不正"))?;
+        let nkv = usize::try_from(u64_(&mut o)?).map_err(|_| err("KV 数が不正"))?;
         let mut kv = HashMap::new();
         for _ in 0..nkv {
-            let k = str_(&mut o);
-            let ty = u32_(&mut o);
-            kv.insert(k, skip(ty, &mut o, b));
+            let k = str_(&mut o)?;
+            let ty = u32_(&mut o)?;
+            kv.insert(k, skip(ty, &mut o, b, path)?);
         }
-        let mut infos = vec![];
+        let mut infos = Vec::with_capacity(nt.min(1024));
         for _ in 0..nt {
-            let name = str_(&mut o);
-            let nd = u32_(&mut o) as usize;
-            let dims: Vec<usize> = (0..nd).map(|_| u64_(&mut o) as usize).collect();
-            let ty = u32_(&mut o);
-            let off = u64_(&mut o) as usize;
+            let name = str_(&mut o)?;
+            let nd = u32_(&mut o)? as usize;
+            let mut dims = Vec::with_capacity(nd.min(16));
+            for _ in 0..nd {
+                dims.push(usize::try_from(u64_(&mut o)?).map_err(|_| err("次元長が不正"))?);
+            }
+            let ty = u32_(&mut o)?;
+            let off = usize::try_from(u64_(&mut o)?).map_err(|_| err("テンソルオフセットが不正"))?;
             infos.push((name, dims, ty, off));
         }
         let align: usize = kv.get("general.alignment").and_then(|s| s.parse().ok()).unwrap_or(32);
-        let base = o.div_ceil(align) * align;
-        let tensors = infos
-            .into_iter()
-            .map(|(name, dims, ty, off)| {
-                let n: usize = dims.iter().product();
-                let bytes = n / block(ty).0 * block(ty).1;
-                (name, GTensor { ty, dims, data: &b[base + off..][..bytes] })
-            })
-            .collect();
+        if align == 0 {
+            return Err(err("general.alignment が 0"));
+        }
+        let base = o.checked_next_multiple_of(align).ok_or_else(|| err("アラインメントがオーバーフロー"))?;
+        let mut ranges = Vec::with_capacity(infos.len());
+        for (name, dims, ty, off) in infos {
+            let n = dims.iter().try_fold(1usize, |acc, &d| acc.checked_mul(d)).ok_or_else(|| err("テンソル要素数がオーバーフロー"))?;
+            let (be, bb) = block(ty);
+            if !n.is_multiple_of(be) {
+                return Err(err("テンソル要素数がブロックサイズで割り切れない"));
+            }
+            let bytes = (n / be).checked_mul(bb).ok_or_else(|| err("テンソルバイト長がオーバーフロー"))?;
+            let start = base.checked_add(off).ok_or_else(|| err("テンソル開始位置がオーバーフロー"))?;
+            let end = start.checked_add(bytes).ok_or_else(|| err("テンソル終端位置がオーバーフロー"))?;
+            if end > b.len() {
+                return Err(err("テンソルデータがファイル範囲外"));
+            }
+            ranges.push((name, dims, ty, start, end));
+        }
+        let map: &'static Mmap = Box::leak(Box::new(map));
+        let b_static: &'static [u8] = map;
+        let tensors = ranges.into_iter().map(|(name, dims, ty, start, end)| (name, GTensor { ty, dims, data: &b_static[start..end] })).collect();
         Ok(Self { tensors })
     }
 }
@@ -354,6 +373,20 @@ impl PleTable {
     }
 }
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+impl Drop for PleTable {
+    fn drop(&mut self) {
+        if self.pidfd >= 0 {
+            unsafe extern "C" {
+                fn close(fd: i32) -> i32;
+            }
+            unsafe {
+                let _ = close(self.pidfd);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -388,5 +421,18 @@ mod tests {
         for (i, (&a, &b)) in out_scalar.iter().zip(&out_fast).enumerate() {
             assert_eq!(a.to_bits(), b.to_bits(), "elem {i}: scalar={a} fast={b}");
         }
+    }
+
+    #[test]
+    fn gguf_open_rejects_short_or_corrupt_files_without_panic() {
+        let tmp = std::env::temp_dir().join(format!("qwenling_bad_gguf_{}.gguf", std::process::id()));
+        // 1. 2-byte file (< 4 bytes magic) must return Err, not panic on &b[..4]
+        std::fs::write(&tmp, b"GG").unwrap();
+        assert!(Gguf::open(&tmp).is_err());
+
+        // 2. Truncated header with valid magic (8 bytes, missing nt/nkv) must return Err, not panic
+        std::fs::write(&tmp, b"GGUF\x03\x00\x00\x00").unwrap();
+        assert!(Gguf::open(&tmp).is_err());
+        let _ = std::fs::remove_file(&tmp);
     }
 }

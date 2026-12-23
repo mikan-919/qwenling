@@ -579,8 +579,9 @@ __device__ __forceinline__ void mv_s8k_n1_impl(const signed char* wq, const u8* 
         float e = d * (float)((u >> (sub * 8)) & 0xffu);
         s += q8dot16(v, (const float4*)(x + sb * 256 + l16 * 16)) * e;
     }
+    unsigned hmask = (threadIdx.x & 16) ? 0xffff0000u : 0x0000ffffu;
 #pragma unroll
-    for (int o = 8; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+    for (int o = 8; o > 0; o >>= 1) s += __shfl_xor_sync(hmask, s, o);
 
     PDL_LAUNCH();
     if constexpr (MODE == 0) {
@@ -714,10 +715,11 @@ extern "C" __global__ void __launch_bounds__(256, 4) mv_s8k_n1_lm(const signed c
             s0 += q8dot16(v0, xx) * (d0 * (float)((u0 >> (sub * 8)) & 0xffu));
             s1 += q8dot16(v1, xx) * (d1 * (float)((u1 >> (sub * 8)) & 0xffu));
         }
+        unsigned hmask = (tid & 16) ? 0xffff0000u : 0x0000ffffu;
 #pragma unroll
         for (int o = 8; o > 0; o >>= 1) {
-            s0 += __shfl_xor_sync(0xffffffffu, s0, o);
-            s1 += __shfl_xor_sync(0xffffffffu, s1, o);
+            s0 += __shfl_xor_sync(hmask, s0, o);
+            s1 += __shfl_xor_sync(hmask, s1, o);
         }
         if (l16 == 0) {
             if (y) {
@@ -725,10 +727,12 @@ extern "C" __global__ void __launch_bounds__(256, 4) mv_s8k_n1_lm(const signed c
                 if (ok1) y[r1] = s1;
             }
             if (best) {
-                unsigned u = __float_as_uint(s0);
-                u = (u & 0x80000000u) ? ~u : (u | 0x80000000u);
-                kb = max(kb, ((u64)u << 32) | (0xffffffffu - (unsigned)r0));
-                if (ok1) {
+                if (isfinite(s0)) {
+                    unsigned u = __float_as_uint(s0);
+                    u = (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+                    kb = max(kb, ((u64)u << 32) | (0xffffffffu - (unsigned)r0));
+                }
+                if (ok1 && isfinite(s1)) {
                     unsigned u2 = __float_as_uint(s1);
                     u2 = (u2 & 0x80000000u) ? ~u2 : (u2 | 0x80000000u);
                     kb = max(kb, ((u64)u2 << 32) | (0xffffffffu - (unsigned)r1));
@@ -1309,7 +1313,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) mv_s8k_tc_lm(const signed c
 #pragma unroll
                     for (int m = 0; m < 7; m++) v += red[m][lane][2 * i + j];
                     if (y) y[(size_t)tt * logical_rows + r] = v;
-                    if (best) {
+                    if (best && isfinite(v)) {
                         unsigned u = __float_as_uint(v);
                         u = (u & 0x80000000u) ? ~u : (u | 0x80000000u);
                         kb = max(kb, ((u64)u << 32) | (0xffffffffu - (unsigned)r));
@@ -1336,7 +1340,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) mv_s8k_tc_lm(const signed c
 extern "C" __global__ void unpack_argmax(u64* best, int* am, int n) {
     PDL();
     int i = threadIdx.x;
-    if (i < n) { am[i] = (int)(0xffffffffu - (unsigned)(best[i] & 0xffffffffull)); best[i] = 0; }
+    if (i < n) { u64 v = best[i]; am[i] = v ? (int)(0xffffffffu - (unsigned)(v & 0xffffffffull)) : 0; best[i] = 0; }
 }
 
 __device__ __forceinline__ float4 ld_cg_f4(const float4* p) {
@@ -6936,8 +6940,10 @@ __device__ __forceinline__ void mv_fp8_tc_impl(const u8* w, const float* sc,
     bool tok = g < T;
     const float* xr = x + (size_t)(tok ? g : 0) * cols + 16 * q;
     uint4 na[4];
+    if (wp * 64 < cols) {
 #pragma unroll
-    for (int i = 0; i < 4; i++) na[i] = ld_cs_u4((const uint4*)(wr[i] + wp * 64));
+        for (int i = 0; i < 4; i++) na[i] = ld_cs_u4((const uint4*)(wr[i] + wp * 64));
+    }
     float c[8] = {};
     for (int k = wp * 64; k < cols; k += 512) {
         uint4 a[4] = {na[0], na[1], na[2], na[3]};
@@ -7913,10 +7919,11 @@ extern "C" __global__ void __launch_bounds__(256, 4) lm_q1_topk(const unsigned* 
         int d4 = __popc(w1.x & x4.x) + __popc(w1.y & x4.y) + __popc(w1.z & x4.z) + __popc(w1.w & x4.w);
         int d5 = __popc(w1.x & x5.x) + __popc(w1.y & x5.y) + __popc(w1.z & x5.z) + __popc(w1.w & x5.w);
         int a1 = d0 + (d1 << 1) + (d2 << 2) + (d3 << 3) + (d4 << 4) - (d5 << 5);
+        unsigned hmask = (tid & 16) ? 0xffff0000u : 0x0000ffffu;
 #pragma unroll
         for (int o = 8; o > 0; o >>= 1) {
-            a0 += __shfl_xor_sync(0xffffffffu, a0, o);
-            a1 += __shfl_xor_sync(0xffffffffu, a1, o);
+            a0 += __shfl_xor_sync(hmask, a0, o);
+            a1 += __shfl_xor_sync(hmask, a1, o);
         }
         if (l16 == 0) {
             float sc0 = (2.f * (float)a0 - qsum) * __ldg(sc1 + r);
@@ -8385,10 +8392,11 @@ extern "C" __global__ void __launch_bounds__(256, 4) lm_s8k_rescore_mt(
             s += q8dot16(v, (const float4*)(xb + sb * 256 + l16 * 16)) * e;
         }
     }
+    unsigned hmask = (threadIdx.x & 16) ? 0xffff0000u : 0x0000ffffu;
 #pragma unroll
-    for (int o = 8; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+    for (int o = 8; o > 0; o >>= 1) s += __shfl_xor_sync(hmask, s, o);
     u64 kb = 0ull;
-    if (l16 == 0 && valid) {
+    if (l16 == 0 && valid && isfinite(s)) {
         unsigned u = __float_as_uint(s);
         u = (u & 0x80000000u) ? ~u : (u | 0x80000000u);
         kb = ((u64)u << 32) | (0xffffffffu - (unsigned)r);
@@ -8420,13 +8428,19 @@ extern "C" __global__ void __launch_bounds__(512) lm_s8k_rescore(const signed ch
     cand_v += (size_t)b * ncands;
     cand_i += (size_t)b * ncands;
     out_id += b;
+    int nc = min(ncands, 512);
+    int nt = min(min(ntop, 128), nc);
+    if (nt <= 0) {
+        if (tid == 0) *out_id = 0;
+        return;
+    }
     ((float4*)s_x)[tid] = ((const float4*)h1_rot)[tid];
-    if (tid < ncands) { cv[tid] = cand_v[tid]; ci[tid] = cand_i[tid]; }
+    if (tid < nc) { cv[tid] = cand_v[tid]; ci[tid] = cand_i[tid]; }
     __syncthreads();
     if (wp == 0) {
-        for (int k = 0; k < ntop; k++) {
+        for (int k = 0; k < nt; k++) {
             float lm = -INFINITY_F; int lp = 0;
-            for (int i = lane; i < ncands; i += 32) if (cv[i] > lm) { lm = cv[i]; lp = i; }
+            for (int i = lane; i < nc; i += 32) if (cv[i] > lm) { lm = cv[i]; lp = i; }
             float gm = lm; int gp = lp;
 #pragma unroll
             for (int o = 16; o > 0; o >>= 1) {
@@ -8443,7 +8457,7 @@ extern "C" __global__ void __launch_bounds__(512) lm_s8k_rescore(const signed ch
     const half_t* dp = (const half_t*)wsc;
     const unsigned* up = (const unsigned*)(dp + (size_t)NSB * padded_rows);
     int sb_lane = lane >> 4, l16 = lane & 15, sub = l16 >> 2;
-    for (int k = wp; k < ntop; k += 16) {
+    for (int k = wp; k < nt; k += 16) {
         int r = top[k];
         const uint4* wr = (const uint4*)(wq + (size_t)r * D);
         float s = 0.f;
@@ -8461,7 +8475,7 @@ extern "C" __global__ void __launch_bounds__(512) lm_s8k_rescore(const signed ch
     __syncthreads();
     if (wp == 0) {
         float v = -INFINITY_F; int id = 0;
-        for (int k = lane; k < ntop; k += 32) {
+        for (int k = lane; k < nt; k += 32) {
             if (exact_v[k] > v || (exact_v[k] == v && top[k] < id)) { v = exact_v[k]; id = top[k]; }
         }
 #pragma unroll
@@ -8507,15 +8521,13 @@ extern "C" __global__ void __launch_bounds__(256, 4) lm_s8k_rescore_write(
             s += q8dot16(v, (const float4*)(xb + sb * 256 + l16 * 16)) * e;
         }
     }
+    unsigned hmask = (threadIdx.x & 16) ? 0xffff0000u : 0x0000ffffu;
 #pragma unroll
-    for (int o = 8; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+    for (int o = 8; o > 0; o >>= 1) s += __shfl_xor_sync(hmask, s, o);
     if (l16 == 0 && cidx < ncands) {
         out_v[(size_t)b * ncands + cidx] = valid ? s : -INFINITY_F;
         out_i[(size_t)b * ncands + cidx] = r;
-    }
-    if (fence_sys) {
-        __syncthreads();
-        if (tid == 0) __threadfence_system();
+        if (fence_sys) __threadfence_system();
     }
 }
 
@@ -8632,7 +8644,7 @@ extern "C" __global__ void __launch_bounds__(256) gpu_sample_cands(
     float min_p = params->min_p;
     int top_k = params->top_k;
     int max_cap = ncands < q_stride ? ncands : q_stride;
-    int limit = (temp <= 0.f) ? 1 : ((top_k > 0 && top_k < max_cap) ? top_k : max_cap);
+    int limit = (!(temp > 0.f) || !isfinite(1.0f / temp)) ? 1 : ((top_k > 0 && top_k < max_cap) ? top_k : max_cap);
     size_t base_out = (size_t)(slot - 1) * q_stride;
 
     // 高速パス 1: Greedy (limit == 1)
@@ -8872,6 +8884,7 @@ extern "C" __global__ void __launch_bounds__(256) gpu_sample_cands(
             out_q_probs[base_out + i] = s_v[i];
         }
     }
+    __threadfence_system();
     __syncthreads();
     if (tid == 0) {
         *out_tok = s_chosen;
@@ -8886,7 +8899,8 @@ extern "C" __global__ void dfly_write_greedy_q(
     int* __restrict__ out_q_len, int* __restrict__ out_q_ids, float* __restrict__ out_q_probs, int q_stride) {
     PDL();
     if (threadIdx.x == 0) {
-        int tok = (int)(0xffffffffu - (unsigned)(best[0] & 0xffffffffull));
+        u64 v = best[0];
+        int tok = v ? (int)(0xffffffffu - (unsigned)(v & 0xffffffffull)) : 0;
         best[0] = 0;
         *out_tok = tok;
         size_t base = (size_t)(slot - 1) * q_stride;
@@ -11379,7 +11393,8 @@ extern "C" __global__ void __launch_bounds__(256) mes_train_bwd_union_and_bank(
     __syncthreads();
 
     float4 qba = *(const float4*)(qb_sh + l * 8), qbb = *(const float4*)(qb_sh + l * 8 + 4);
-    const float* my_lbm = log_bmass + (size_t)kh * MES_BANK_CAP;
+    int bcap = (meta[6] > 0) ? meta[6] : MES_BANK_CAP;
+    const float* my_lbm = log_bmass + (size_t)kh * bcap;
     float mb = -INFINITY_F, lb = 0.f;
     float ob[8] = {};
     for (int idx = w; idx < act; idx += 8) {
@@ -11460,7 +11475,7 @@ extern "C" __global__ void __launch_bounds__(256) mes_train_bwd_union_and_bank(
         dqb_acc[4] += ds_sc * k4; dqb_acc[5] += ds_sc * k5; dqb_acc[6] += ds_sc * k6; dqb_acc[7] += ds_sc * k7;
 
         if (d_bk_slot && d_bv_slot && d_lbm_slot) {
-            size_t sl = ((size_t)kh * MES_BANK_CAP + idx) * HD + l * 8;
+            size_t sl = ((size_t)kh * bcap + idx) * HD + l * 8;
             atomicAdd(&d_bk_slot[sl + 0], ds_sc * qba.x); atomicAdd(&d_bk_slot[sl + 1], ds_sc * qba.y);
             atomicAdd(&d_bk_slot[sl + 2], ds_sc * qba.z); atomicAdd(&d_bk_slot[sl + 3], ds_sc * qba.w);
             atomicAdd(&d_bk_slot[sl + 4], ds_sc * qbb.x); atomicAdd(&d_bk_slot[sl + 5], ds_sc * qbb.y);
@@ -11469,7 +11484,7 @@ extern "C" __global__ void __launch_bounds__(256) mes_train_bwd_union_and_bank(
             atomicAdd(&d_bv_slot[sl + 2], p * do_a.z);    atomicAdd(&d_bv_slot[sl + 3], p * do_a.w);
             atomicAdd(&d_bv_slot[sl + 4], p * do_b.x);    atomicAdd(&d_bv_slot[sl + 5], p * do_b.y);
             atomicAdd(&d_bv_slot[sl + 6], p * do_b.z);    atomicAdd(&d_bv_slot[sl + 7], p * do_b.w);
-            if (l == 0) atomicAdd(&d_lbm_slot[(size_t)kh * MES_BANK_CAP + idx], ds);
+            if (l == 0) atomicAdd(&d_lbm_slot[(size_t)kh * bcap + idx], ds);
         }
     }
     __syncthreads();
@@ -11548,7 +11563,8 @@ extern "C" __global__ void __launch_bounds__(256) mes_train_bwd_kv_gates(
     const float* lora_v_a, const float* lora_v_b,
     float* d_lora_k_a, float* d_lora_k_b,
     float* d_lora_v_a, float* d_lora_v_b,
-    float* d_w_gates, float* d_b_gates) {
+    float* d_w_gates, float* d_b_gates,
+    int bank_cap) {
     __shared__ float s_ksh[HD];
     __shared__ float s_vrw[HD];
     __shared__ float s_dkad[HD];
@@ -11558,14 +11574,15 @@ extern "C" __global__ void __launch_bounds__(256) mes_train_bwd_kv_gates(
     __shared__ float s_drk[MES_RANK];
     __shared__ float s_drv[MES_RANK];
 
+    int bcap = (bank_cap > 0) ? bank_cap : MES_BANK_CAP;
     int kh = blockIdx.x, p = blockIdx.y;
     int tid = threadIdx.x, w = tid >> 5, l = tid & 31;
     int m = tok_slot[(size_t)p * NKV + kh];
     int ep = tok_epoch[(size_t)p * NKV + kh];
-    if (m < 0 || m >= MES_BANK_CAP) return;
-    if (ep <= 0 || ep != slot_epoch[(size_t)kh * MES_BANK_CAP + m]) return;
+    if (m < 0 || m >= bcap) return;
+    if (ep <= 0 || ep != slot_epoch[(size_t)kh * bcap + m]) return;
 
-    float bm = bmass[(size_t)kh * MES_BANK_CAP + m];
+    float bm = bmass[(size_t)kh * bcap + m];
     if (bm <= 1e-12f) return;
 
     float beta_raw = gate_tape[(size_t)p * 20 + kh];
@@ -11615,10 +11632,10 @@ extern "C" __global__ void __launch_bounds__(256) mes_train_bwd_kv_gates(
         vad += lvb[(size_t)tid * MES_RANK + r_idx] * s_rv[r_idx];
     }
 
-    size_t sl_off = ((size_t)kh * MES_BANK_CAP + m) * HD + tid;
+    size_t sl_off = ((size_t)kh * bcap + m) * HD + tid;
     float dbk = d_bk_slot[sl_off];
     float dbv = d_bv_slot[sl_off];
-    float dlbm = d_lbm_slot[(size_t)kh * MES_BANK_CAP + m];
+    float dlbm = d_lbm_slot[(size_t)kh * bcap + m];
     float bkm = bk_f32[sl_off];
     float bvm = bv_f32[sl_off];
 
