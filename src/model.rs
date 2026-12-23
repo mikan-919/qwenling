@@ -308,9 +308,15 @@ impl PleHash {
 
 /// 先頭 ROPE (=64) 次元に位置 pos の回転位置埋め込みを適用する (Main Attn HD=256 / Indexer IX_HD=128 共通)
 pub(crate) fn rope_at(x: &mut [f32], pos: usize) {
+    let pos_f = pos as f64;
+    let theta_f = THETA as f64;
     for i in 0..ROPE / 2 {
-        let f = pos as f32 * THETA.powf(-((2 * i) as f32) / ROPE as f32);
-        let (s, c) = f.sin_cos();
+        let inv = theta_f.powf(-((2 * i) as f64) / ROPE as f64);
+        let mut ang = (pos_f * inv).rem_euclid(std::f64::consts::TAU);
+        if ang > std::f64::consts::PI {
+            ang -= std::f64::consts::TAU;
+        }
+        let (s, c) = (ang as f32).sin_cos();
         let (a, b) = (x[i], x[i + ROPE / 2]);
         x[i] = a * c - b * s;
         x[i + ROPE / 2] = b * c + a * s;
@@ -694,6 +700,27 @@ mod tests {
         assert_eq!(h.vocab[..3], [10000019, 10000079, 10000103]);
         assert_eq!(h.vocab[15], 10000339);
         assert_eq!(h.offset[15], 150002747);
+    }
+
+    #[test]
+    fn rope_at_high_pos_preserves_relative_phase() {
+        let mut q0: Vec<f32> = (0..ROPE).map(|i| ((i as f32) * 0.13).sin()).collect();
+        let mut k0: Vec<f32> = (0..ROPE).map(|i| ((i as f32) * 0.29 + 0.4).cos()).collect();
+        let mut q1 = q0.clone();
+        let mut k1 = k0.clone();
+        let mut q2 = q0.clone();
+        let mut k2 = k0.clone();
+        rope_at(&mut q0, 0);
+        rope_at(&mut k0, 1);
+        rope_at(&mut q1, 16_000_000);
+        rope_at(&mut k1, 16_000_001);
+        rope_at(&mut q2, 1_048_576);
+        rope_at(&mut k2, 1_048_577);
+        let dot0: f32 = q0.iter().zip(&k0).map(|(a, b)| a * b).sum();
+        let dot1: f32 = q1.iter().zip(&k1).map(|(a, b)| a * b).sum();
+        let dot2: f32 = q2.iter().zip(&k2).map(|(a, b)| a * b).sum();
+        assert!((dot1 - dot0).abs() < 1e-4, "16M relative dot mismatch: dot0={dot0}, dot1={dot1}");
+        assert!((dot2 - dot0).abs() < 1e-4, "1M relative dot mismatch: dot0={dot0}, dot2={dot2}");
     }
 
     #[test]

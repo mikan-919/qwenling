@@ -180,7 +180,7 @@ impl MesKvAdapter {
         meta.insert("chunk".into(), Value::String(MES_CHUNK.to_string()));
         meta.insert("bank_cap".into(), Value::String(MES_BANK_CAP.to_string()));
         meta.insert("rank".into(), Value::String(MES_RANK.to_string()));
-        meta.insert("tau".into(), Value::String("0.92".into()));
+        meta.insert("tau".into(), Value::String(mes_runtime_tau().to_string()));
         header_map.insert("__metadata__".into(), Value::Object(meta));
 
         let mut off = 0usize;
@@ -2731,6 +2731,12 @@ mod tests {
 
         let tmp = std::env::temp_dir().join(format!("qwenling_mes_test_{}.safetensors", std::process::id()));
         ad.save_safetensors(&tmp).unwrap();
+        {
+            let raw = fs::read(&tmp).unwrap();
+            let hlen = u64::from_le_bytes(raw[..8].try_into().unwrap()) as usize;
+            let hdr: Value = serde_json::from_slice(&raw[8..8 + hlen]).unwrap();
+            assert_eq!(hdr["__metadata__"]["tau"].as_str(), Some(mes_runtime_tau().to_string().as_str()));
+        }
         let loaded = MesKvAdapter::load_safetensors(&tmp).unwrap();
         let _ = fs::remove_file(&tmp);
 

@@ -236,49 +236,106 @@ impl Pack {
         // SAFETY: 重みファイルは読み取り専用で、実行中に書き換えられない前提
         let map: &'static Mmap = Box::leak(Box::new(unsafe { Mmap::map(&file)? }));
         map.advise(memmap2::Advice::Sequential).ok();
-        let bad = |m: &str| std::io::Error::other(format!("{}: {m}", path.display()));
+        let bad = |m: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, format!("{}: {m}", path.display()));
         if map.len() < 4096 || &map[..8] != b"STRATA\0\x01" {
             return Err(bad(".strata v1 ではない"));
         }
-        let u64_at = |o: usize| u64::from_le_bytes(map[o..o + 8].try_into().unwrap()) as usize;
-        let table = if u64_at(0x10) < 4096 { 0x20 } else { 0x10 };
+        let u64_at = |o: usize| -> std::io::Result<usize> {
+            let end = o.checked_add(8).ok_or_else(|| bad("ヘッダオフセットがオーバーフロー"))?;
+            let raw = map.get(o..end).ok_or_else(|| bad("ヘッダが途中で切れている"))?;
+            let v = u64::from_le_bytes(raw.try_into().map_err(|_| bad("ヘッダ長が不正"))?);
+            usize::try_from(v).map_err(|_| bad("ヘッダ値が usize 範囲外"))
+        };
+        let table: usize = if u64_at(0x10)? < 4096 { 0x20 } else { 0x10 };
         let sec = |i: usize| -> std::io::Result<&'static [u8]> {
-            let (o, n) = (u64_at(table + i * 64), u64_at(table + i * 64 + 8));
+            let off_entry = table
+                .checked_add(i.checked_mul(64).ok_or_else(|| bad("セクション番号がオーバーフロー"))?)
+                .ok_or_else(|| bad("セクション表オフセットがオーバーフロー"))?;
+            let o = u64_at(off_entry)?;
+            let n = u64_at(off_entry.checked_add(8).ok_or_else(|| bad("セクション表オフセットがオーバーフロー"))?)?;
             let end = o.checked_add(n).ok_or_else(|| bad("セクションオフセットがオーバーフロー"))?;
             map.get(o..end).ok_or_else(|| bad("セクションがファイルの外を指している"))
         };
         let mut text = vec![];
         ruzstd::decoding::StreamingDecoder::new(sec(0)?).map_err(|e| bad(&e.to_string()))?.read_to_end(&mut text)?;
         let manifest: Value = serde_json::from_slice(&text).map_err(|e| bad(&e.to_string()))?;
-        if manifest["config"]["model_type"] != "qwen4_moe" {
+        if manifest.get("config").and_then(|c| c.get("model_type")).and_then(Value::as_str) != Some("qwen4_moe") {
             return Err(bad("Qwen4 (qwen4_moe) の pack ではない"));
         }
         let s1 = sec(1)?;
-        let tensors = manifest["trunk_tensors"]
-            .as_array()
-            .ok_or_else(|| bad("trunk_tensors がない"))?
-            .iter()
-            .map(|t| {
-                let n = |k: &str| t[k].as_u64().unwrap() as usize;
-                let shape = t["shape"].as_array().map(|a| a.iter().map(|x| x.as_u64().unwrap() as usize).collect()).unwrap_or_default();
-                let data = &s1[n("offset")..][..n("bytes")];
-                (t["name"].as_str().unwrap().to_owned(), Tensor { fmt: t["format"].as_str().unwrap_or("").to_owned(), shape, data })
-            })
-            .collect::<HashMap<_, _>>();
+        let raw_tensors = manifest.get("trunk_tensors").and_then(Value::as_array).ok_or_else(|| bad("trunk_tensors がない"))?;
+        let mut tensors = HashMap::with_capacity(raw_tensors.len());
+        for t in raw_tensors {
+            let get_usize = |k: &str| -> std::io::Result<usize> {
+                let v = t.get(k).and_then(Value::as_u64).ok_or_else(|| bad(&format!("trunk_tensors.{k} が不正または欠落")))?;
+                usize::try_from(v).map_err(|_| bad(&format!("trunk_tensors.{k} が usize 範囲外")))
+            };
+            let name = t.get("name").and_then(Value::as_str).ok_or_else(|| bad("trunk_tensors.name が不正または欠落"))?.to_owned();
+            let fmt = t.get("format").and_then(Value::as_str).unwrap_or("").to_owned();
+            let shape = match t.get("shape") {
+                Some(v) => {
+                    let arr = v.as_array().ok_or_else(|| bad("trunk_tensors.shape が配列ではない"))?;
+                    let mut dims = Vec::with_capacity(arr.len());
+                    for x in arr {
+                        let d = x.as_u64().ok_or_else(|| bad("trunk_tensors.shape の要素が非負整数ではない"))?;
+                        dims.push(usize::try_from(d).map_err(|_| bad("trunk_tensors.shape の要素が usize 範囲外"))?);
+                    }
+                    dims
+                }
+                None => Vec::new(),
+            };
+            let offset = get_usize("offset")?;
+            let bytes = get_usize("bytes")?;
+            let end = offset.checked_add(bytes).ok_or_else(|| bad("テンソルオフセットがオーバーフロー"))?;
+            let data = s1.get(offset..end).ok_or_else(|| bad("テンソルデータがセクション 1 の範囲外"))?;
+            if !shape.is_empty() {
+                let elems = shape.iter().try_fold(1usize, |acc, &d| acc.checked_mul(d)).ok_or_else(|| bad("テンソル要素数がオーバーフロー"))?;
+                let expected = match code_of(&fmt) {
+                    Some(code) => {
+                        let cols = *shape.last().unwrap_or(&0);
+                        if !cols.is_multiple_of(256) {
+                            return Err(bad("S_K テンソルの列数が 256 の倍数ではない"));
+                        }
+                        let rows = elems.checked_div(cols).unwrap_or(0);
+                        let rb = (cols / 256).checked_mul(sb_bytes(code)).ok_or_else(|| bad("S_K 行バイト長がオーバーフロー"))?;
+                        rows.checked_mul(rb).ok_or_else(|| bad("S_K バイト長がオーバーフロー"))?
+                    }
+                    None => match fmt.as_str() {
+                        "F32" => elems.checked_mul(4).ok_or_else(|| bad("F32 バイト長がオーバーフロー"))?,
+                        "BF16" | "F16" => elems.checked_mul(2).ok_or_else(|| bad("BF16/F16 バイト長がオーバーフロー"))?,
+                        _ => bytes,
+                    },
+                };
+                if bytes < expected {
+                    return Err(bad("テンソルバイト長が形状・形式の必要長より短い"));
+                }
+            }
+            tensors.insert(name, Tensor { fmt, shape, data });
+        }
         let (s3, s4) = (sec(3)?, sec(4)?);
-        let experts = s3
-            .as_chunks::<32>()
-            .0
-            .iter()
-            .map(|e| {
-                let off = u64::from_le_bytes(e[8..16].try_into().unwrap()) as usize;
-                let len = u32::from_le_bytes(e[16..20].try_into().unwrap()) as usize;
-                let dn_off = u32::from_le_bytes(e[20..24].try_into().unwrap()) as usize;
-                Expert { gu: e[2], dn: e[3], body: &s4[off..off + len], dn_off }
-            })
-            .collect();
+        if !s3.len().is_multiple_of(32) {
+            return Err(bad("セクション 3 (expert table) の長さが 32 の倍数ではない"));
+        }
+        let mut experts = Vec::with_capacity(s3.len() / 32);
+        for e in s3.as_chunks::<32>().0 {
+            let off_u64 = u64::from_le_bytes(e[8..16].try_into().map_err(|_| bad("expert off が不正"))?);
+            let off = usize::try_from(off_u64).map_err(|_| bad("expert off が usize 範囲外"))?;
+            let len = u32::from_le_bytes(e[16..20].try_into().map_err(|_| bad("expert len が不正"))?) as usize;
+            let dn_off = u32::from_le_bytes(e[20..24].try_into().map_err(|_| bad("expert dn_off が不正"))?) as usize;
+            let end = off.checked_add(len).ok_or_else(|| bad("expert オフセットがオーバーフロー"))?;
+            let body = s4.get(off..end).ok_or_else(|| bad("expert データがセクション 4 の範囲外"))?;
+            if dn_off > body.len() {
+                return Err(bad("expert dn_off が body 長を超えている"));
+            }
+            experts.push(Expert { gu: e[2], dn: e[3], body, dn_off });
+        }
         let e8p = match tensors.get("sq.e8p_tables") {
-            Some(t) => t.data.as_chunks::<8>().0.to_vec(),
+            Some(t) => {
+                if !t.data.len().is_multiple_of(8) {
+                    return Err(bad("sq.e8p_tables のバイト長が 8 の倍数ではない"));
+                }
+                t.data.as_chunks::<8>().0.to_vec()
+            }
             None => e8p_codebook(),
         };
         Ok(Self { manifest, tensors, experts, e8p })
@@ -1172,5 +1229,64 @@ mod tests {
         let mut q_unaligned = vec![0u8; pr * cols];
         repack_s8_rows_into(&row_src, 0, pr, pr, cols, &mut q_unaligned, &mut sc_unaligned_backing[1..1 + (cols / 256) * pr * 6]);
         assert_eq!(&sc_unaligned_backing[1..1 + (cols / 256) * pr * 6], sc_ref.as_slice());
+    }
+
+    fn zstd_raw_frame(payload: &[u8]) -> Vec<u8> {
+        assert!(payload.len() <= 255);
+        let mut out = Vec::with_capacity(9 + payload.len());
+        out.extend_from_slice(&[0x28, 0xB5, 0x2F, 0xFD]);
+        out.push(0x20);
+        out.push(payload.len() as u8);
+        let bh = 1u32 | ((payload.len() as u32) << 3);
+        out.extend_from_slice(&bh.to_le_bytes()[..3]);
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn build_strata_file(manifest_json: &str, s1: &[u8], s3: &[u8], s4: &[u8]) -> Vec<u8> {
+        let mut buf = vec![0u8; 4096];
+        buf[..8].copy_from_slice(b"STRATA\0\x01");
+        buf[0x10..0x18].copy_from_slice(&4096u64.to_le_bytes());
+        let s0 = zstd_raw_frame(manifest_json.as_bytes());
+        let secs: [&[u8]; 5] = [&s0, s1, &[], s3, s4];
+        for (i, sec) in secs.iter().enumerate() {
+            let off = buf.len() as u64;
+            let len = sec.len() as u64;
+            buf[0x10 + i * 64..0x10 + i * 64 + 8].copy_from_slice(&off.to_le_bytes());
+            buf[0x10 + i * 64 + 8..0x10 + i * 64 + 16].copy_from_slice(&len.to_le_bytes());
+            buf.extend_from_slice(sec);
+        }
+        buf
+    }
+
+    #[test]
+    fn pack_open_rejects_missing_json_keys_and_oob_offsets() {
+        let tmp = std::env::temp_dir().join(format!("qwenling_bad_strata_{}.strata", std::process::id()));
+
+        let missing_key = r#"{"config":{"model_type":"qwen4_moe"},"trunk_tensors":[{"name":"w"}]}"#;
+        std::fs::write(&tmp, build_strata_file(missing_key, &[], &[], &[])).unwrap();
+        assert!(Pack::open(&tmp).is_err());
+
+        let oob_tensor = r#"{"config":{"model_type":"qwen4_moe"},"trunk_tensors":[{"name":"w","format":"F32","shape":[4],"offset":0,"bytes":16}]}"#;
+        std::fs::write(&tmp, build_strata_file(oob_tensor, &[0u8; 8], &[], &[])).unwrap();
+        assert!(Pack::open(&tmp).is_err());
+
+        let short_tensor = r#"{"config":{"model_type":"qwen4_moe"},"trunk_tensors":[{"name":"w","format":"F32","shape":[4],"offset":0,"bytes":8}]}"#;
+        std::fs::write(&tmp, build_strata_file(short_tensor, &[0u8; 16], &[], &[])).unwrap();
+        assert!(Pack::open(&tmp).is_err());
+
+        let valid_empty = r#"{"config":{"model_type":"qwen4_moe"},"trunk_tensors":[]}"#;
+        let mut s3 = [0u8; 32];
+        s3[8..16].copy_from_slice(&0u64.to_le_bytes());
+        s3[16..20].copy_from_slice(&64u32.to_le_bytes());
+        std::fs::write(&tmp, build_strata_file(valid_empty, &[], &s3, &[0u8; 16])).unwrap();
+        assert!(Pack::open(&tmp).is_err());
+
+        s3[16..20].copy_from_slice(&16u32.to_le_bytes());
+        s3[20..24].copy_from_slice(&32u32.to_le_bytes());
+        std::fs::write(&tmp, build_strata_file(valid_empty, &[], &s3, &[0u8; 16])).unwrap();
+        assert!(Pack::open(&tmp).is_err());
+
+        let _ = std::fs::remove_file(&tmp);
     }
 }

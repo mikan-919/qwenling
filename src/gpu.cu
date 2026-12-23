@@ -53,6 +53,23 @@ __constant__ float ROPE_INV[32] = {
     0.0000056234f, 0.0000033982f, 0.0000020535f, 0.0000012409f, 0.0000007499f, 0.0000004532f, 0.0000002738f, 0.0000001655f,
 };
 
+// 1.0e7^(-2*i/64) exact double-precision frequencies to prevent FP32 phase cancellation at pos=1M..16M
+__constant__ double ROPE_INV_F64[32] = {
+    1.0, 0.60429639023813286, 0.36517412725483772, 0.22067340690845899,
+    0.1333521432163324, 0.080584218776148187, 0.048696752516586311, 0.029427271762092817,
+    0.017782794100389229, 0.010746078283213174, 0.006493816315762113, 0.0039241897584845363,
+    0.0023713737056616554, 0.0014330125702369627, 0.00086596432336006539, 0.00052329911468149473,
+    0.00031622776601683794, 0.00019109529749704405, 0.00011547819846894582, 6.9783058485986635e-05,
+    4.2169650342858222e-05, 2.5482967479793464e-05, 1.5399265260594919e-05, 9.3057204092969904e-06,
+    5.6234132519034912e-06, 3.3982083289425593e-06, 2.0535250264571461e-06, 1.2409377607517195e-06,
+    7.4989420933245585e-07, 4.5315836376008179e-07, 2.7384196342643614e-07, 1.6548170999431814e-07,
+};
+
+__device__ __forceinline__ void rope_sincos(int pos, int rot_idx, float* sn, float* cs) {
+    double ang = remainder((double)pos * ROPE_INV_F64[rot_idx & 31], 6.283185307179586476925286766559);
+    sincosf((float)ang, sn, cs);
+}
+
 struct ExpMeta {
     u64 gu_data;
     u64 dn_data;
@@ -318,6 +335,13 @@ extern "C" __global__ void embed_h_init(const u8* W_emb, const int* toks, float*
     PDL();
     int b = blockIdx.x, c128 = blockIdx.y, l = threadIdx.x;
     int tok = toks[b];
+    if ((unsigned)tok >= (unsigned)VOCAB) {
+        float4 z = make_float4(0.f, 0.f, 0.f, 0.f);
+        int off = c128 * 128 + l * 4;
+#pragma unroll
+        for (int s = 0; s < HC; s++) *(float4*)(h + (size_t)b * HCD + s * D + off) = z;
+        return;
+    }
     int sb = c128 >> 1, half = c128 & 1;
     const u8* sb_ptr = W_emb + ((size_t)tok * (D / 256) + sb) * 262;
     float d = h2f((half_t)(sb_ptr[0] | (sb_ptr[1] << 8)));
@@ -334,6 +358,11 @@ extern "C" __global__ void embed_one(const u8* W_emb, const int* id_ptr, float* 
     PDL_WAIT();
     int c128 = blockIdx.x, l = threadIdx.x;
     int tok = *id_ptr;
+    if ((unsigned)tok >= (unsigned)VOCAB) {
+        PDL_LAUNCH();
+        *(float4*)(out + c128 * 128 + l * 4) = make_float4(0.f, 0.f, 0.f, 0.f);
+        return;
+    }
     int sb = c128 >> 1, half = c128 & 1;
     const u8* sb_ptr = W_emb + ((size_t)tok * (D / 256) + sb) * 262;
     float d = h2f((half_t)(sb_ptr[0] | (sb_ptr[1] << 8)));
@@ -353,6 +382,12 @@ extern "C" __global__ void __launch_bounds__(256) embed_one_rms(const u8* W_emb,
     float4 wa = __ldg((const float4*)(norm_w + o0)), wb = __ldg((const float4*)(norm_w + o1));
     PDL_WAIT();
     int tok = *id_ptr;
+    if ((unsigned)tok >= (unsigned)VOCAB) {
+        PDL_LAUNCH();
+        *(float4*)(out + o0) = make_float4(0.f, 0.f, 0.f, 0.f);
+        *(float4*)(out + o1) = make_float4(0.f, 0.f, 0.f, 0.f);
+        return;
+    }
     const u8* sb_ptr = W_emb + ((size_t)tok * (D / 256) + wp) * 262;
     float d = h2f((half_t)(sb_ptr[0] | (sb_ptr[1] << 8))) * (1.f / 255.f);
     float e0 = d * (float)sb_ptr[2 + (l >> 4)];
@@ -3603,7 +3638,7 @@ __device__ __forceinline__ void qk_prep_impl(const float* qkv, const float* qw, 
             float y = t[i];
             if (i < ROPE) {
                 float sn, cs;
-                sincosf((float)pos * ROPE_INV[i & 31], &sn, &cs);
+                rope_sincos(pos, i & 31, &sn, &cs);
                 y = i < 32 ? t[i] * cs - t[i + 32] * sn : t[i] * cs + t[i - 32] * sn;
             }
             ix_q[((size_t)b * IX_NH + ih) * IX_HD + i] = y;
@@ -3619,7 +3654,7 @@ __device__ __forceinline__ void qk_prep_impl(const float* qkv, const float* qw, 
     float y = t[i];
     if (i < ROPE) {
         float sn, cs;
-        sincosf((float)pos * ROPE_INV[i & 31], &sn, &cs);
+        rope_sincos(pos, i & 31, &sn, &cs);
         y = i < 32 ? t[i] * cs - t[i + 32] * sn : t[i] * cs + t[i - 32] * sn;
     }
     if (isq) {
@@ -3692,7 +3727,7 @@ __device__ __forceinline__ void ix_key_append_impl(const float* src, int src_str
             if (d < ROPE) {
                 int blk_pos = p - 3;
                 float sn, cs;
-                sincosf((float)blk_pos * ROPE_INV[d & 31], &sn, &cs);
+                rope_sincos(blk_pos, d & 31, &sn, &cs);
                 y = d < 32 ? sh[d] * cs - sh[d + 32] * sn : sh[d] * cs + sh[d - 32] * sn;
             }
             ix_pooled[(size_t)(p >> 2) * IX_HD + d] = f2bf(y);
@@ -3745,7 +3780,7 @@ extern "C" __global__ void __launch_bounds__(128) ix_key_append_pf(const float* 
         float y = sh[d];
         if (d < ROPE) {
             float sn, cs;
-            sincosf((float)p0 * ROPE_INV[d & 31], &sn, &cs);
+            rope_sincos(p0, d & 31, &sn, &cs);
             y = d < 32 ? sh[d] * cs - sh[d + 32] * sn : sh[d] * cs + sh[d - 32] * sn;
         }
         ix_pooled[(size_t)blk * IX_HD + d] = f2bf(y);
@@ -4023,10 +4058,10 @@ extern "C" __global__ void __launch_bounds__(256) qsa_topk_512(const float* scor
     }
     __syncthreads();
 
-    auto emit_one = [&](int idx, float v) {
+    // Pass 1: collect all strictly-greater blocks (k > thresh); downstream bitonic sort orders s_idx[0..IX_TOPK].
+    auto emit_gt = [&](int idx, float v) {
         unsigned k = (v > 0.f) ? __float_as_uint(v) : 0u;
         bool is_gt = (k > thresh);
-        bool is_eq = (k == thresh);
         unsigned gt_m = __ballot_sync(0xffffffffu, is_gt);
         if (gt_m) {
             int ldr = __ffs(gt_m) - 1;
@@ -4038,27 +4073,16 @@ extern "C" __global__ void __launch_bounds__(256) qsa_topk_512(const float* scor
                 if (p < gt_total) s_idx[p] = idx;
             }
         }
-        unsigned eq_m = __ballot_sync(0xffffffffu, is_eq);
-        if (eq_m) {
-            int ldr = __ffs(eq_m) - 1;
-            unsigned base = 0u;
-            if (lane == ldr) base = atomicAdd(&s_eq_cnt, (unsigned)__popc(eq_m));
-            base = __shfl_sync(0xffffffffu, base, ldr);
-            if (is_eq) {
-                unsigned p = base + (unsigned)__popc(eq_m & ((1u << lane) - 1u));
-                if (p < eq_need) s_idx[gt_total + p] = idx;
-            }
-        }
     };
 
     int n4_full = (n4 / 256) * 256;
     for (int i4 = tid; i4 < n4_full; i4 += 256) {
         float4 fv = *(((const float4*)row) + i4);
         int b4 = i4 << 2;
-        emit_one(b4 + 0, fv.x);
-        emit_one(b4 + 1, fv.y);
-        emit_one(b4 + 2, fv.z);
-        emit_one(b4 + 3, fv.w);
+        emit_gt(b4 + 0, fv.x);
+        emit_gt(b4 + 1, fv.y);
+        emit_gt(b4 + 2, fv.z);
+        emit_gt(b4 + 3, fv.w);
     }
     for (int i4 = n4_full + tid; i4 < n4; i4 += 256) {
         float4 fv = *(((const float4*)row) + i4);
@@ -4070,9 +4094,6 @@ extern "C" __global__ void __launch_bounds__(256) qsa_topk_512(const float* scor
             if (k > thresh) {
                 unsigned p = atomicAdd(&s_gt_cnt, 1u);
                 if (p < gt_total) s_idx[p] = b4 + j;
-            } else if (k == thresh) {
-                unsigned p = atomicAdd(&s_eq_cnt, 1u);
-                if (p < eq_need) s_idx[gt_total + p] = b4 + j;
             }
         }
     }
@@ -4082,12 +4103,40 @@ extern "C" __global__ void __launch_bounds__(256) qsa_topk_512(const float* scor
         if (k > thresh) {
             unsigned p = atomicAdd(&s_gt_cnt, 1u);
             if (p < gt_total) s_idx[p] = i;
-        } else if (k == thresh) {
-            unsigned p = atomicAdd(&s_eq_cnt, 1u);
-            if (p < eq_need) s_idx[gt_total + p] = i;
         }
     }
     __syncthreads();
+
+    // Pass 2: deterministic ascending block-index tie-break for k == thresh (matches CPU model.rs:344).
+    if (eq_need > 0u) {
+        __shared__ unsigned s_eq_wcnt[8];
+        int w_id = tid >> 5;
+        for (int base = 0; base < n_blk && s_eq_cnt < eq_need; base += 256) {
+            int b = base + tid;
+            bool is_eq = (b < n_blk) && (((row[b] > 0.f) ? __float_as_uint(row[b]) : 0u) == thresh);
+            unsigned eq_m = __ballot_sync(0xffffffffu, is_eq);
+            if (lane == 0) s_eq_wcnt[w_id] = (unsigned)__popc(eq_m);
+            __syncthreads();
+            unsigned w_off = 0u;
+            unsigned total_batch = 0u;
+#pragma unroll
+            for (int j = 0; j < 8; j++) {
+                unsigned c = s_eq_wcnt[j];
+                if (j < w_id) w_off += c;
+                total_batch += c;
+            }
+            unsigned written = s_eq_cnt;
+            if (is_eq) {
+                unsigned rank = w_off + (unsigned)__popc(eq_m & ((1u << lane) - 1u));
+                if (written + rank < eq_need) {
+                    s_idx[gt_total + written + rank] = b;
+                }
+            }
+            __syncthreads();
+            if (tid == 0) s_eq_cnt = written + total_batch;
+            __syncthreads();
+        }
+    }
 
     // 512 要素 昇順 Bitonic Sort (k=2..64 はレジスタ内 __shfl_xor_sync でバリア 0 回, k=128..512 も j<=16 をシャッフル化 -> 45回 -> 12回!)
     auto warp_bitonic = [&](int& v, int idx, int k, int j_start) {
@@ -7376,7 +7425,7 @@ extern "C" __global__ void __launch_bounds__(256) dr_qk(const float* c_all, floa
     float y = t[i];
     if (i < ROPE) {
         float sn, cs;
-        sincosf((float)pos * ROPE_INV[i & 31], &sn, &cs);
+        rope_sincos(pos, i & 31, &sn, &cs);
         y = i < 32 ? t[i] * cs - t[i + 32] * sn : t[i] * cs + t[i - 32] * sn;
     }
     if (isq) cq[h * HD + i] = y;
@@ -8988,7 +9037,7 @@ extern "C" __global__ void __launch_bounds__(256) mes_qk_prep(
     float y = t[i];
     if (i < ROPE) {
         float sn, cs;
-        sincosf((float)pos * ROPE_INV[i & 31], &sn, &cs);
+        rope_sincos(pos, i & 31, &sn, &cs);
         y = i < 32 ? t[i] * cs - t[i + 32] * sn : t[i] * cs + t[i - 32] * sn;
     }
     if (isq) {
@@ -11735,6 +11784,6 @@ extern "C" __global__ void __launch_bounds__(256) mes_eval_nll_rows(
         }
         float lse = gm + logf(gs);
         unsigned tgt = targets[b];
-        out_nll[b] = lse - row[tgt];
+        out_nll[b] = (tgt < (unsigned)VOCAB) ? (lse - row[tgt]) : 0.f;
     }
 }

@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, mpsc};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -26,6 +26,7 @@ const CHAT_HTML: &str = include_str!("chat.html");
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_CONCURRENT_CONNS: usize = 128;
 /// ホスト RAM 上に保持する最大プレフィックス・チェックポイント数 (最大 3 x 63.1 MiB = 189 MiB、VRAM 0 B)
 const MAX_CHECKPOINTS: usize = 3;
 /// プロンプト末尾チェックポイントを作成する最小トークン数
@@ -99,6 +100,7 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, ParseHttpErr
     let path = raw_target.split('?').next().unwrap_or(raw_target).to_string();
 
     let mut content_length: Option<usize> = None;
+    let mut saw_transfer_encoding = false;
     let mut chunked = false;
     let mut expect_continue = false;
 
@@ -130,12 +132,24 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, ParseHttpErr
                     return Err(ParseHttpErr::BadRequest("重複した Content-Length が一致しません"));
                 }
                 content_length = Some(len);
-            } else if key.eq_ignore_ascii_case("transfer-encoding") && val.to_ascii_lowercase().contains("chunked") {
-                chunked = true;
+            } else if key.eq_ignore_ascii_case("transfer-encoding") {
+                if saw_transfer_encoding {
+                    return Err(ParseHttpErr::BadRequest("複数の Transfer-Encoding ヘッダは許可されていません"));
+                }
+                saw_transfer_encoding = true;
+                if val.eq_ignore_ascii_case("chunked") {
+                    chunked = true;
+                } else {
+                    return Err(ParseHttpErr::BadRequest("未対応の Transfer-Encoding です"));
+                }
             } else if key.eq_ignore_ascii_case("expect") && val.eq_ignore_ascii_case("100-continue") {
                 expect_continue = true;
             }
         }
+    }
+
+    if saw_transfer_encoding && content_length.is_some() {
+        return Err(ParseHttpErr::BadRequest("Transfer-Encoding と Content-Length の同時指定は許可されていません"));
     }
 
     if expect_continue {
@@ -628,6 +642,242 @@ fn render_qwen4_tools_block(tools: &[NormalizedTool], choice: &ToolChoice) -> St
     s
 }
 
+/// 外部依存 (`indexmap` 等) なしでキー順序・数値リテラル表記を保持する RFC 8259 準拠 JSON 表現。
+#[derive(Clone, Debug, PartialEq)]
+enum OrderedJson {
+    Null,
+    Bool(bool),
+    Number(String),
+    String(String),
+    Array(Vec<OrderedJson>),
+    Object(Vec<(String, OrderedJson)>),
+}
+
+impl OrderedJson {
+    fn parse(input: &str) -> Result<Self, String> {
+        let mut p = OrderedJsonParser { s: input.as_bytes(), i: 0 };
+        p.skip_ws();
+        let v = p.parse_value(0)?;
+        p.skip_ws();
+        if p.i != p.s.len() {
+            return Err("末尾に余分な文字があります".into());
+        }
+        Ok(v)
+    }
+
+    fn from_serde(v: &Value) -> Self {
+        match v {
+            Value::Null => Self::Null,
+            Value::Bool(b) => Self::Bool(*b),
+            Value::Number(n) => Self::Number(n.to_string()),
+            Value::String(s) => Self::String(s.clone()),
+            Value::Array(arr) => Self::Array(arr.iter().map(Self::from_serde).collect()),
+            Value::Object(map) => Self::Object(map.iter().map(|(k, v)| (k.clone(), Self::from_serde(v))).collect()),
+        }
+    }
+
+    fn write_json(&self, out: &mut String) {
+        match self {
+            Self::Null => out.push_str("null"),
+            Self::Bool(true) => out.push_str("true"),
+            Self::Bool(false) => out.push_str("false"),
+            Self::Number(n) => out.push_str(n),
+            Self::String(s) => out.push_str(&serde_json::to_string(s).unwrap()),
+            Self::Array(arr) => {
+                out.push('[');
+                for (i, item) in arr.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    item.write_json(out);
+                }
+                out.push(']');
+            }
+            Self::Object(entries) => {
+                out.push('{');
+                for (i, (k, v)) in entries.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    out.push_str(&serde_json::to_string(k).unwrap());
+                    out.push(':');
+                    v.write_json(out);
+                }
+                out.push('}');
+            }
+        }
+    }
+
+    fn to_json_string(&self) -> String {
+        let mut out = String::new();
+        self.write_json(&mut out);
+        out
+    }
+}
+
+struct OrderedJsonParser<'a> {
+    s: &'a [u8],
+    i: usize,
+}
+
+impl<'a> OrderedJsonParser<'a> {
+    fn skip_ws(&mut self) {
+        while self.i < self.s.len() && matches!(self.s[self.i], b' ' | b'\t' | b'\r' | b'\n') {
+            self.i += 1;
+        }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.s.get(self.i).copied()
+    }
+
+    fn expect(&mut self, b: u8) -> Result<(), String> {
+        if self.peek() == Some(b) {
+            self.i += 1;
+            Ok(())
+        } else {
+            Err(format!("期待文字 '{}' がありません", b as char))
+        }
+    }
+
+    fn parse_value(&mut self, depth: usize) -> Result<OrderedJson, String> {
+        if depth > 128 {
+            return Err("JSON のネストが深すぎます".into());
+        }
+        self.skip_ws();
+        match self.peek().ok_or_else(|| "予期しない EOF".to_string())? {
+            b'{' => self.parse_object(depth + 1),
+            b'[' => self.parse_array(depth + 1),
+            b'"' => self.parse_string().map(OrderedJson::String),
+            b't' => self.consume_lit(b"true", OrderedJson::Bool(true)),
+            b'f' => self.consume_lit(b"false", OrderedJson::Bool(false)),
+            b'n' => self.consume_lit(b"null", OrderedJson::Null),
+            b'-' | b'0'..=b'9' => self.parse_number().map(OrderedJson::Number),
+            other => Err(format!("不正な JSON トークン: 0x{other:02x}")),
+        }
+    }
+
+    fn consume_lit(&mut self, lit: &[u8], val: OrderedJson) -> Result<OrderedJson, String> {
+        if self.s[self.i..].starts_with(lit) {
+            self.i += lit.len();
+            Ok(val)
+        } else {
+            Err("不正な JSON リテラルです".into())
+        }
+    }
+
+    fn parse_string(&mut self) -> Result<String, String> {
+        let start = self.i;
+        self.expect(b'"')?;
+        while self.i < self.s.len() {
+            match self.s[self.i] {
+                b'\\' => {
+                    self.i += 2;
+                    if self.i > self.s.len() {
+                        return Err("文字列エスケープが途中で切れました".into());
+                    }
+                }
+                b'"' => {
+                    self.i += 1;
+                    let raw = std::str::from_utf8(&self.s[start..self.i]).map_err(|_| "不正な UTF-8 文字列".to_string())?;
+                    return serde_json::from_str::<String>(raw).map_err(|e| format!("不正な JSON 文字列: {e}"));
+                }
+                _ => self.i += 1,
+            }
+        }
+        Err("JSON 文字列が閉じられていません".into())
+    }
+
+    fn parse_number(&mut self) -> Result<String, String> {
+        let start = self.i;
+        if self.peek() == Some(b'-') {
+            self.i += 1;
+        }
+        match self.peek() {
+            Some(b'0') => self.i += 1,
+            Some(b'1'..=b'9') => {
+                while self.peek().is_some_and(|b| b.is_ascii_digit()) {
+                    self.i += 1;
+                }
+            }
+            _ => return Err("不正な JSON 数値".into()),
+        }
+        if self.peek() == Some(b'.') {
+            self.i += 1;
+            let frac_start = self.i;
+            while self.peek().is_some_and(|b| b.is_ascii_digit()) {
+                self.i += 1;
+            }
+            if self.i == frac_start {
+                return Err("小数点以下に桁がありません".into());
+            }
+        }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            self.i += 1;
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.i += 1;
+            }
+            let exp_start = self.i;
+            while self.peek().is_some_and(|b| b.is_ascii_digit()) {
+                self.i += 1;
+            }
+            if self.i == exp_start {
+                return Err("指数部に桁がありません".into());
+            }
+        }
+        std::str::from_utf8(&self.s[start..self.i]).map(str::to_string).map_err(|_| "不正な UTF-8 数値".into())
+    }
+
+    fn parse_array(&mut self, depth: usize) -> Result<OrderedJson, String> {
+        self.expect(b'[')?;
+        self.skip_ws();
+        let mut items = Vec::new();
+        if self.peek() == Some(b']') {
+            self.i += 1;
+            return Ok(OrderedJson::Array(items));
+        }
+        loop {
+            items.push(self.parse_value(depth)?);
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => self.i += 1,
+                Some(b']') => {
+                    self.i += 1;
+                    return Ok(OrderedJson::Array(items));
+                }
+                _ => return Err("配列に ',' または ']' が必要です".into()),
+            }
+        }
+    }
+
+    fn parse_object(&mut self, depth: usize) -> Result<OrderedJson, String> {
+        self.expect(b'{')?;
+        self.skip_ws();
+        let mut entries = Vec::new();
+        if self.peek() == Some(b'}') {
+            self.i += 1;
+            return Ok(OrderedJson::Object(entries));
+        }
+        loop {
+            self.skip_ws();
+            let k = self.parse_string()?;
+            self.skip_ws();
+            self.expect(b':')?;
+            let v = self.parse_value(depth)?;
+            entries.push((k, v));
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => self.i += 1,
+                Some(b'}') => {
+                    self.i += 1;
+                    return Ok(OrderedJson::Object(entries));
+                }
+                _ => return Err("オブジェクトに ',' または '}' が必要です".into()),
+            }
+        }
+    }
+}
+
 /// Qwen4 chat_template.jinja の `render_tool_calls` マクロ準拠で履歴 assistant.tool_calls を XML 形式に変換する。
 fn render_assistant_tool_calls(raw_calls: Option<&Value>) -> Result<String, String> {
     let Some(val) = raw_calls else {
@@ -638,7 +888,7 @@ fn render_assistant_tool_calls(raw_calls: Option<&Value>) -> Result<String, Stri
     }
     let arr = val.as_array().ok_or_else(|| "assistant.tool_calls は配列で指定してください".to_string())?;
     let mut out = String::new();
-    for tc in arr {
+    for (idx, tc) in arr.iter().enumerate() {
         let obj = tc.as_object().ok_or_else(|| "tool_calls の各要素はオブジェクトで指定してください".to_string())?;
         let (name, args_val) = if let Some(f) = obj.get("function").and_then(Value::as_object) {
             (f.get("name").and_then(Value::as_str).unwrap_or(""), f.get("arguments"))
@@ -648,29 +898,34 @@ fn render_assistant_tool_calls(raw_calls: Option<&Value>) -> Result<String, Stri
         if name.is_empty() {
             return Err("assistant.tool_calls に関数名 name がありません".into());
         }
-        let parsed_str_map;
-        let args_map = match args_val {
+        let ordered_args = match args_val {
             None | Some(Value::Null) => None,
-            Some(Value::Object(m)) => Some(m),
+            Some(Value::Object(_)) => match OrderedJson::from_serde(args_val.unwrap()) {
+                OrderedJson::Object(entries) => Some(entries),
+                _ => None,
+            },
             Some(Value::String(s)) if s.trim().is_empty() => None,
-            Some(Value::String(s)) => {
-                let v: Value = serde_json::from_str(s).map_err(|e| format!("tool_calls({name}).arguments が有効な JSON ではありません: {e}"))?;
-                parsed_str_map = v.as_object().cloned().ok_or_else(|| format!("tool_calls({name}).arguments は JSON オブジェクトである必要があります"))?;
-                Some(&parsed_str_map)
-            }
+            Some(Value::String(s)) => match OrderedJson::parse(s).map_err(|e| format!("tool_calls({name}).arguments が有効な JSON ではありません: {e}"))?
+            {
+                OrderedJson::Object(entries) => Some(entries),
+                _ => return Err(format!("tool_calls({name}).arguments は JSON オブジェクトである必要があります")),
+            },
             _ => return Err(format!("tool_calls({name}).arguments は JSON オブジェクトまたは JSON 文字列で指定してください")),
         };
+        if idx > 0 {
+            out.push('\n');
+        }
         out.push_str("<tool_call>\n<function=");
         out.push_str(name);
         out.push_str(">\n");
-        if let Some(map) = args_map {
-            for (k, v) in map {
+        if let Some(entries) = ordered_args {
+            for (k, v) in entries {
                 out.push_str("<parameter=");
-                out.push_str(k);
+                out.push_str(&k);
                 out.push_str(">\n");
                 match v {
-                    Value::String(sv) => out.push_str(sv),
-                    other => out.push_str(&serde_json::to_string(other).unwrap()),
+                    OrderedJson::String(sv) => out.push_str(&sv),
+                    other => out.push_str(&other.to_json_string()),
                 }
                 out.push_str("\n</parameter>\n");
             }
@@ -736,31 +991,27 @@ fn reorder_tool_messages(messages: &[Value]) -> Vec<&Value> {
     ordered
 }
 
-fn convert_tool_param_value(raw: &str, ptype: ToolParamType) -> Value {
-    match ptype {
-        ToolParamType::StringOnly => Value::String(raw.to_string()),
-        ToolParamType::NullableString => {
-            if raw.trim() == "null" {
-                Value::Null
-            } else {
-                Value::String(raw.to_string())
-            }
-        }
-        ToolParamType::JsonOrString => serde_json::from_str::<Value>(raw.trim()).unwrap_or_else(|_| Value::String(raw.to_string())),
+fn tool_name_allowed(fn_name: &str, tools: &[NormalizedTool], tool_choice: Option<&ToolChoice>) -> bool {
+    if !tools.iter().any(|t| t.name == fn_name) {
+        return false;
     }
+    if let Some(ToolChoice::Named(expected)) = tool_choice {
+        return fn_name == expected;
+    }
+    true
 }
 
 /// `<tool_call>...</tool_call>` 内部の文字列から Qwen4 `<function=...><parameter=...>...</parameter></function>` (または JSON フォールバック) をパースする。
 pub(crate) fn parse_qwen4_tool_call(inner: &str, tools: &[NormalizedTool]) -> Option<ParsedToolCall> {
-    parse_qwen4_tool_call_inner(inner, tools, false)
+    parse_qwen4_tool_call_inner(inner, tools, None, false)
 }
 
-fn parse_qwen4_tool_call_inner(inner: &str, tools: &[NormalizedTool], require_close_fn: bool) -> Option<ParsedToolCall> {
+fn parse_qwen4_tool_call_inner(inner: &str, tools: &[NormalizedTool], tool_choice: Option<&ToolChoice>, require_close_fn: bool) -> Option<ParsedToolCall> {
     let trimmed = inner.trim();
     if let Some(after_fn) = trimmed.strip_prefix("<function=") {
         let fn_gt = after_fn.find('>')?;
         let fn_name = after_fn[..fn_gt].trim();
-        if fn_name.is_empty() {
+        if fn_name.is_empty() || !tool_name_allowed(fn_name, tools, tool_choice) {
             return None;
         }
         let rest = &after_fn[fn_gt + 1..];
@@ -775,7 +1026,7 @@ fn parse_qwen4_tool_call_inner(inner: &str, tools: &[NormalizedTool], require_cl
             None => rest,
         };
         let spec = tools.iter().find(|t| t.name == fn_name);
-        let mut args_map = serde_json::Map::new();
+        let mut args_entries: Vec<(String, OrderedJson)> = Vec::new();
         let mut p = 0usize;
         while let Some(rel_open) = body[p..].find("<parameter=") {
             if !body[p..p + rel_open].trim().is_empty() {
@@ -802,25 +1053,48 @@ fn parse_qwen4_tool_call_inner(inner: &str, tools: &[NormalizedTool], require_cl
             let s1 = raw_slice.strip_prefix("\r\n").or_else(|| raw_slice.strip_prefix('\n')).unwrap_or(raw_slice);
             let val_str = s1.strip_suffix("\r\n").or_else(|| s1.strip_suffix('\n')).unwrap_or(s1);
             let ptype = spec.and_then(|t| t.param_types.get(param_name)).copied().unwrap_or(ToolParamType::JsonOrString);
-            args_map.insert(param_name.to_string(), convert_tool_param_value(val_str, ptype));
+            let ordered_val = match ptype {
+                ToolParamType::StringOnly => OrderedJson::String(val_str.to_string()),
+                ToolParamType::NullableString => {
+                    if val_str.trim() == "null" {
+                        OrderedJson::Null
+                    } else {
+                        OrderedJson::String(val_str.to_string())
+                    }
+                }
+                ToolParamType::JsonOrString => OrderedJson::parse(val_str.trim()).unwrap_or_else(|_| OrderedJson::String(val_str.to_string())),
+            };
+            if let Some((_, existing)) = args_entries.iter_mut().find(|(k, _)| k == param_name) {
+                *existing = ordered_val;
+            } else {
+                args_entries.push((param_name.to_string(), ordered_val));
+            }
             p = val_end + "</parameter>".len();
         }
         if !body[p..].trim().is_empty() {
             return None;
         }
-        let arguments_json = serde_json::to_string(&Value::Object(args_map)).ok()?;
+        let arguments_json = OrderedJson::Object(args_entries).to_json_string();
         return Some(ParsedToolCall { name: fn_name.to_string(), arguments_json });
     }
     // JSON フォールバック: {"name": "...", "arguments": {...}}
-    let v: Value = serde_json::from_str(trimmed).ok()?;
-    let obj = v.as_object()?;
-    let fn_name = obj.get("name").and_then(Value::as_str).filter(|s| !s.is_empty())?;
-    let arguments_json = match obj.get("arguments").or_else(|| obj.get("parameters")) {
-        None | Some(Value::Null) => "{}".to_string(),
-        Some(Value::Object(m)) => serde_json::to_string(m).ok()?,
-        Some(Value::String(s)) => {
-            let parsed: Value = serde_json::from_str(s).ok()?;
-            if !parsed.is_object() {
+    let v = OrderedJson::parse(trimmed).ok()?;
+    let OrderedJson::Object(entries) = v else {
+        return None;
+    };
+    let find_key = |k: &str| entries.iter().find(|(ek, _)| ek == k).map(|(_, ev)| ev);
+    let fn_name = match find_key("name") {
+        Some(OrderedJson::String(s)) if !s.is_empty() => s.as_str(),
+        _ => return None,
+    };
+    if !tool_name_allowed(fn_name, tools, tool_choice) {
+        return None;
+    }
+    let arguments_json = match find_key("arguments").or_else(|| find_key("parameters")) {
+        None | Some(OrderedJson::Null) => "{}".to_string(),
+        Some(obj @ OrderedJson::Object(_)) => obj.to_json_string(),
+        Some(OrderedJson::String(s)) => {
+            if !matches!(OrderedJson::parse(s), Ok(OrderedJson::Object(_))) {
                 return None;
             }
             s.clone()
@@ -840,6 +1114,7 @@ enum StreamEvent<'a> {
 struct ToolStreamParser<'a> {
     tools_active: bool,
     tools: &'a [NormalizedTool],
+    tool_choice: Option<&'a ToolChoice>,
     buf: String,
     pos: usize,
     in_tool_block: bool,
@@ -849,8 +1124,23 @@ struct ToolStreamParser<'a> {
 }
 
 impl<'a> ToolStreamParser<'a> {
+    #[cfg(test)]
     fn new(tools_active: bool, tools: &'a [NormalizedTool]) -> Self {
-        Self { tools_active, tools, buf: String::new(), pos: 0, in_tool_block: false, emitted_content: false, emitted_tool: false, held_lps: Vec::new() }
+        Self::new_with_choice(tools_active, tools, None)
+    }
+
+    fn new_with_choice(tools_active: bool, tools: &'a [NormalizedTool], tool_choice: Option<&'a ToolChoice>) -> Self {
+        Self {
+            tools_active,
+            tools,
+            tool_choice,
+            buf: String::new(),
+            pos: 0,
+            in_tool_block: false,
+            emitted_content: false,
+            emitted_tool: false,
+            held_lps: Vec::new(),
+        }
     }
 
     fn push(&mut self, is_reasoning: bool, piece: &str, lps: &[TokenLogprob], mut on_event: impl FnMut(StreamEvent<'_>, &[TokenLogprob]) -> bool) -> bool {
@@ -870,14 +1160,18 @@ impl<'a> ToolStreamParser<'a> {
                 if let Some(rel) = rem.find(OPEN) {
                     let hit = self.pos + rel;
                     let before = &self.buf[self.pos..hit];
-                    if !before.trim().is_empty() {
-                        let trimmed_before = before.trim_end_matches(['\r', '\n']);
-                        if !trimmed_before.is_empty() {
-                            self.emitted_content = true;
-                            let batch = std::mem::take(&mut self.held_lps);
-                            if !on_event(StreamEvent::Content(trimmed_before), &batch) {
-                                return false;
-                            }
+                    let trimmed_before = if let Some(s) = before.strip_suffix("\r\n") {
+                        s
+                    } else if let Some(s) = before.strip_suffix('\n') {
+                        s
+                    } else {
+                        before
+                    };
+                    if !trimmed_before.is_empty() && !(trimmed_before.trim().is_empty() && (!self.emitted_content || self.emitted_tool)) {
+                        self.emitted_content = true;
+                        let batch = std::mem::take(&mut self.held_lps);
+                        if !on_event(StreamEvent::Content(trimmed_before), &batch) {
+                            return false;
                         }
                     }
                     self.pos = hit + OPEN.len();
@@ -885,13 +1179,17 @@ impl<'a> ToolStreamParser<'a> {
                     continue;
                 }
                 // まだ本文もツールも出ていない先頭の改行空白は、次トークンが `<tool_call>` か確定するまで最大 4 バイト保留
-                if !self.emitted_content && rem.trim().is_empty() && rem.len() <= 4 {
+                if (!self.emitted_content || self.emitted_tool) && rem.trim().is_empty() && rem.len() <= 4 {
                     return true;
                 }
-                if self.emitted_tool && rem.trim().is_empty() && rem.len() <= 4 {
-                    return true;
+                let mut hold = partial_suffix_match(rem, OPEN);
+                // チャンク境界に依存せず `<tool_call>` 直前の単一改行 (\n / \r\n) を剥がせるよう末尾を保留する
+                let before_tag = &rem[..rem.len().saturating_sub(hold)];
+                if before_tag.ends_with("\r\n") {
+                    hold += 2;
+                } else if before_tag.ends_with('\n') || before_tag.ends_with('\r') {
+                    hold += 1;
                 }
-                let hold = partial_suffix_match(rem, OPEN);
                 let safe_end = floor_char_boundary(&self.buf, self.buf.len().saturating_sub(hold));
                 if safe_end > self.pos {
                     let chunk = &self.buf[self.pos..safe_end];
@@ -916,7 +1214,7 @@ impl<'a> ToolStreamParser<'a> {
                 self.pos = end + CLOSE.len();
                 self.in_tool_block = false;
                 let batch = std::mem::take(&mut self.held_lps);
-                if let Some(tc) = parse_qwen4_tool_call_inner(&inner, self.tools, false) {
+                if let Some(tc) = parse_qwen4_tool_call_inner(&inner, self.tools, self.tool_choice, false) {
                     self.emitted_tool = true;
                     if !on_event(StreamEvent::ToolCall(tc), &batch) {
                         return false;
@@ -933,7 +1231,19 @@ impl<'a> ToolStreamParser<'a> {
     }
 
     fn finish(&mut self, mut on_event: impl FnMut(StreamEvent<'_>, &[TokenLogprob]) -> bool) -> bool {
-        if !self.tools_active || self.pos >= self.buf.len() {
+        if !self.tools_active {
+            return true;
+        }
+        if self.pos >= self.buf.len() {
+            let batch = std::mem::take(&mut self.held_lps);
+            if self.in_tool_block {
+                self.in_tool_block = false;
+                self.emitted_content = true;
+                return on_event(StreamEvent::Content("<tool_call>"), &batch);
+            }
+            if !batch.is_empty() {
+                return on_event(StreamEvent::Content(""), &batch);
+            }
             return true;
         }
         let rem = self.buf[self.pos..].to_string();
@@ -941,15 +1251,18 @@ impl<'a> ToolStreamParser<'a> {
         let batch = std::mem::take(&mut self.held_lps);
         if self.in_tool_block {
             self.in_tool_block = false;
-            if let Some(tc) = parse_qwen4_tool_call_inner(&rem, self.tools, true) {
+            if let Some(tc) = parse_qwen4_tool_call_inner(&rem, self.tools, self.tool_choice, true) {
                 self.emitted_tool = true;
                 on_event(StreamEvent::ToolCall(tc), &batch)
             } else {
                 let raw = format!("<tool_call>{rem}");
+                self.emitted_content = true;
                 on_event(StreamEvent::Content(&raw), &batch)
             }
         } else if !(self.emitted_tool && rem.trim().is_empty()) {
             on_event(StreamEvent::Content(&rem), &batch)
+        } else if !batch.is_empty() {
+            on_event(StreamEvent::Content(""), &batch)
         } else {
             true
         }
@@ -1019,6 +1332,71 @@ fn validate_schema_node(node: &Value, root: &Value, depth: usize) -> Result<(), 
     match node {
         Value::Bool(_) => Ok(()),
         Value::Object(map) => {
+            const SUPPORTED_KEYS: &[&str] = &[
+                "$ref",
+                "$defs",
+                "definitions",
+                "$schema",
+                "$id",
+                "$comment",
+                "title",
+                "description",
+                "default",
+                "examples",
+                "type",
+                "const",
+                "enum",
+                "properties",
+                "required",
+                "additionalProperties",
+                "minProperties",
+                "maxProperties",
+                "items",
+                "prefixItems",
+                "additionalItems",
+                "minItems",
+                "maxItems",
+                "uniqueItems",
+                "minLength",
+                "maxLength",
+                "minimum",
+                "maximum",
+                "exclusiveMinimum",
+                "exclusiveMaximum",
+                "multipleOf",
+                "allOf",
+                "anyOf",
+                "oneOf",
+                "not",
+            ];
+            for k in map.keys() {
+                if !SUPPORTED_KEYS.contains(&k.as_str()) {
+                    return Err(format!("未対応の json_schema キーワードです: {k}"));
+                }
+            }
+            for ukey in ["minLength", "maxLength", "minItems", "maxItems", "minProperties", "maxProperties"] {
+                if let Some(uv) = map.get(ukey) {
+                    let raw = uv.to_string();
+                    if uv.as_u64().is_none() || raw.contains(['.', 'e', 'E', '-']) {
+                        return Err(format!("json_schema の {ukey} は 0 以上の整数で指定してください"));
+                    }
+                }
+            }
+            for nkey in ["minimum", "maximum"] {
+                if let Some(nv) = map.get(nkey)
+                    && !nv.is_number()
+                {
+                    return Err(format!("json_schema の {nkey} は数値で指定してください"));
+                }
+            }
+            for exkey in ["exclusiveMinimum", "exclusiveMaximum"] {
+                if let Some(ev) = map.get(exkey)
+                    && !ev.is_number()
+                    && !ev.is_boolean()
+                {
+                    return Err(format!("json_schema の {exkey} は数値または真偽値で指定してください"));
+                }
+            }
             if let Some(r) = map.get("$ref") {
                 let ref_str = r.as_str().ok_or_else(|| "json_schema の $ref は文字列で指定してください".to_string())?;
                 let _ = resolve_json_pointer(root, ref_str)?;
@@ -1245,7 +1623,7 @@ fn json_schema_eq(a: &Value, b: &Value) -> bool {
     }
 }
 
-fn parse_abs_decimal(s: &str) -> Option<(u128, i64)> {
+fn parse_abs_decimal_digits(s: &str) -> Option<(Vec<u8>, i64)> {
     let s = s.strip_prefix('-').or_else(|| s.strip_prefix('+')).unwrap_or(s);
     let (coeff, exp_part) = match s.find(['e', 'E']) {
         Some(i) => (&s[..i], s[i + 1..].parse::<i64>().ok()?),
@@ -1255,62 +1633,129 @@ fn parse_abs_decimal(s: &str) -> Option<(u128, i64)> {
         Some((a, b)) => (a, b),
         None => (coeff, ""),
     };
-    let mut digits = String::with_capacity(int_part.len() + frac_part.len());
-    digits.push_str(int_part);
-    digits.push_str(frac_part);
-    let trimmed = digits.trim_start_matches('0');
-    if trimmed.is_empty() {
-        return Some((0, 0));
+    if !int_part.bytes().all(|b| b.is_ascii_digit()) || !frac_part.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
     }
-    let tz = trimmed.bytes().rev().take_while(|&b| b == b'0').count();
-    let sig = &trimmed[..trimmed.len() - tz];
-    let mant = sig.parse::<u128>().ok()?;
-    let exp10 = exp_part.checked_sub(frac_part.len() as i64)?.checked_add(tz as i64)?;
-    Some((mant, exp10))
+    let mut digits = Vec::with_capacity(int_part.len() + frac_part.len());
+    for b in int_part.bytes().chain(frac_part.bytes()) {
+        digits.push(b - b'0');
+    }
+    let start = digits.iter().position(|&d| d != 0);
+    let Some(first_nz) = start else {
+        return Some((Vec::new(), 0));
+    };
+    let mut sig = digits[first_nz..].to_vec();
+    let mut tz = 0i64;
+    while sig.last() == Some(&0) {
+        sig.pop();
+        tz += 1;
+    }
+    let exp10 = exp_part.checked_sub(frac_part.len() as i64)?.checked_add(tz)?;
+    Some((sig, exp10))
 }
 
-fn json_is_multiple_of(num: &serde_json::Number, mult: &serde_json::Number) -> bool {
+fn decimal_div_small(digits: &mut Vec<u8>, divisor: u8) -> bool {
+    let mut rem = 0u16;
+    for d in digits.iter() {
+        rem = (rem * 10 + *d as u16) % divisor as u16;
+    }
+    if rem != 0 {
+        return false;
+    }
+    let mut carry = 0u16;
+    for d in digits.iter_mut() {
+        let cur = carry * 10 + *d as u16;
+        *d = (cur / divisor as u16) as u8;
+        carry = cur % divisor as u16;
+    }
+    while digits.first() == Some(&0) {
+        digits.remove(0);
+    }
+    true
+}
+
+fn decimal_cmp(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
+    a.len().cmp(&b.len()).then_with(|| a.cmp(b))
+}
+
+fn decimal_sub_in_place(a: &mut Vec<u8>, b: &[u8]) {
+    let mut borrow = 0i16;
+    let mut ia = a.len();
+    let mut ib = b.len();
+    while ia > 0 {
+        ia -= 1;
+        let bd = if ib > 0 {
+            ib -= 1;
+            b[ib] as i16
+        } else {
+            0
+        };
+        let mut diff = a[ia] as i16 - bd - borrow;
+        if diff < 0 {
+            diff += 10;
+            borrow = 1;
+        } else {
+            borrow = 0;
+        }
+        a[ia] = diff as u8;
+    }
+    if let Some(nz) = a.iter().position(|&d| d != 0) {
+        a.drain(..nz);
+    } else {
+        a.clear();
+    }
+}
+
+fn decimal_is_multiple_of_big(num: Vec<u8>, num_exp: i64, mut div: Vec<u8>, div_exp: i64) -> bool {
+    if div.is_empty() {
+        return false;
+    }
+    if num.is_empty() {
+        return true;
+    }
+    let Some(de) = num_exp.checked_sub(div_exp) else {
+        return false;
+    };
+    if de < 0 {
+        return false;
+    }
+    let mut twos = de;
+    while twos > 0 && decimal_div_small(&mut div, 2) {
+        twos -= 1;
+    }
+    let mut fives = de;
+    while fives > 0 && decimal_div_small(&mut div, 5) {
+        fives -= 1;
+    }
+    if div.len() == 1 && div[0] == 1 {
+        return true;
+    }
+    let mut rem: Vec<u8> = Vec::with_capacity(div.len() + 1);
+    for d in num {
+        if !(rem.is_empty() && d == 0) {
+            rem.push(d);
+        }
+        while decimal_cmp(&rem, &div) != std::cmp::Ordering::Less {
+            decimal_sub_in_place(&mut rem, &div);
+        }
+    }
+    rem.is_empty()
+}
+
+fn json_is_multiple_of_str(num_str: &str, mult: &serde_json::Number) -> bool {
     let Some(mf) = mult.as_f64() else {
         return false;
     };
     if !mf.is_finite() || mf <= 0.0 {
         return false;
     }
-    if let (Some((mx, ex)), Some((mm, em))) = (parse_abs_decimal(&num.to_string()), parse_abs_decimal(&mult.to_string())) {
-        if mm == 0 {
-            return false;
-        }
-        if mx == 0 {
-            return true;
-        }
-        let Some(de) = ex.checked_sub(em) else {
-            return false;
-        };
-        if de < 0 {
-            return false;
-        }
-        let mut d = mm;
-        let mut twos = de;
-        while twos > 0 && d.is_multiple_of(2) {
-            d /= 2;
-            twos -= 1;
-        }
-        let mut fives = de;
-        while fives > 0 && d.is_multiple_of(5) {
-            d /= 5;
-            fives -= 1;
-        }
-        return mx.is_multiple_of(d);
-    }
-    if let Some(x) = num.as_f64() {
-        let q = x / mf;
-        q.is_finite() && (q - q.round()).abs() <= 1e-9
-    } else {
-        false
-    }
+    let (Some((mx, ex)), Some((mm, em))) = (parse_abs_decimal_digits(num_str), parse_abs_decimal_digits(&mult.to_string())) else {
+        return false;
+    };
+    decimal_is_multiple_of_big(mx, ex, mm, em)
 }
 
-fn matches_json_type(val: &Value, ty: &str) -> bool {
+fn matches_json_type(val: &Value, raw: Option<&OrderedJson>, ty: &str) -> bool {
     match ty {
         "null" => val.is_null(),
         "boolean" => val.is_boolean(),
@@ -1318,12 +1763,25 @@ fn matches_json_type(val: &Value, ty: &str) -> bool {
         "array" => val.is_array(),
         "object" => val.is_object(),
         "number" => val.is_number(),
-        "integer" => val.is_i64() || val.is_u64() || val.as_f64().is_some_and(|f| f.is_finite() && f.fract() == 0.0),
+        "integer" => {
+            if let Some(OrderedJson::Number(s)) = raw {
+                return parse_abs_decimal_digits(s).is_some_and(|(sig, exp10)| sig.is_empty() || exp10 >= 0);
+            }
+            val.is_i64() || val.is_u64() || val.as_f64().is_some_and(|f| f.is_finite() && f.fract() == 0.0)
+        }
         _ => false,
     }
 }
 
-fn check_value_against_schema(val: &Value, schema: &Value, root: &Value, path: &str, val_depth: usize, ref_hops: usize) -> Result<(), String> {
+fn check_value_against_schema(
+    val: &Value,
+    raw: Option<&OrderedJson>,
+    schema: &Value,
+    root: &Value,
+    path: &str,
+    val_depth: usize,
+    ref_hops: usize,
+) -> Result<(), String> {
     if val_depth > MAX_SCHEMA_VAL_DEPTH {
         return Err(format!("{path}: JSON の階層が深すぎます"));
     }
@@ -1340,13 +1798,13 @@ fn check_value_against_schema(val: &Value, schema: &Value, root: &Value, path: &
 
     if let Some(ref_str) = map.get("$ref").and_then(Value::as_str) {
         let target = resolve_json_pointer(root, ref_str)?;
-        check_value_against_schema(val, target, root, path, val_depth, ref_hops + 1)?;
+        check_value_against_schema(val, raw, target, root, path, val_depth, ref_hops + 1)?;
     }
 
     if let Some(t) = map.get("type") {
         let ok = match t {
-            Value::String(s) => matches_json_type(val, s),
-            Value::Array(arr) => arr.iter().filter_map(Value::as_str).any(|s| matches_json_type(val, s)),
+            Value::String(s) => matches_json_type(val, raw, s),
+            Value::Array(arr) => arr.iter().filter_map(Value::as_str).any(|s| matches_json_type(val, raw, s)),
             _ => false,
         };
         if !ok {
@@ -1368,22 +1826,22 @@ fn check_value_against_schema(val: &Value, schema: &Value, root: &Value, path: &
 
     if let Some(all_of) = map.get("allOf").and_then(Value::as_array) {
         for sub in all_of {
-            check_value_against_schema(val, sub, root, path, val_depth, ref_hops + 1)?;
+            check_value_against_schema(val, raw, sub, root, path, val_depth, ref_hops + 1)?;
         }
     }
     if let Some(any_of) = map.get("anyOf").and_then(Value::as_array)
-        && !any_of.iter().any(|sub| check_value_against_schema(val, sub, root, path, val_depth, ref_hops + 1).is_ok())
+        && !any_of.iter().any(|sub| check_value_against_schema(val, raw, sub, root, path, val_depth, ref_hops + 1).is_ok())
     {
         return Err(format!("{path}: anyOf のいずれの条件も満たしません"));
     }
     if let Some(one_of) = map.get("oneOf").and_then(Value::as_array) {
-        let matched = one_of.iter().filter(|sub| check_value_against_schema(val, sub, root, path, val_depth, ref_hops + 1).is_ok()).count();
+        let matched = one_of.iter().filter(|sub| check_value_against_schema(val, raw, sub, root, path, val_depth, ref_hops + 1).is_ok()).count();
         if matched != 1 {
             return Err(format!("{path}: oneOf の一致数が 1 ではありません (一致: {matched})"));
         }
     }
     if let Some(not_s) = map.get("not")
-        && check_value_against_schema(val, not_s, root, path, val_depth, ref_hops + 1).is_ok()
+        && check_value_against_schema(val, raw, not_s, root, path, val_depth, ref_hops + 1).is_ok()
     {
         return Err(format!("{path}: not 条件に違反しています"));
     }
@@ -1409,15 +1867,20 @@ fn check_value_against_schema(val: &Value, schema: &Value, root: &Value, path: &
             }
             let props = map.get("properties").and_then(Value::as_object);
             let add_props = map.get("additionalProperties");
+            let raw_entries = match raw {
+                Some(OrderedJson::Object(entries)) => Some(entries.as_slice()),
+                _ => None,
+            };
             for (k, v) in obj {
                 let child_path = format!("{path}.{k}");
+                let child_raw = raw_entries.and_then(|es| es.iter().rev().find(|(ek, _)| ek == k).map(|(_, ev)| ev));
                 if let Some(prop_schema) = props.and_then(|p| p.get(k)) {
-                    check_value_against_schema(v, prop_schema, root, &child_path, val_depth + 1, 0)?;
+                    check_value_against_schema(v, child_raw, prop_schema, root, &child_path, val_depth + 1, 0)?;
                 } else if let Some(ap) = add_props {
                     if ap == &Value::Bool(false) {
                         return Err(format!("{path}: 未定義の追加プロパティ `{k}` は許可されていません"));
                     }
-                    check_value_against_schema(v, ap, root, &child_path, val_depth + 1, 0)?;
+                    check_value_against_schema(v, child_raw, ap, root, &child_path, val_depth + 1, 0)?;
                 }
             }
         }
@@ -1439,16 +1902,21 @@ fn check_value_against_schema(val: &Value, schema: &Value, root: &Value, path: &
                     }
                 }
             }
+            let raw_items = match raw {
+                Some(OrderedJson::Array(items)) => Some(items.as_slice()),
+                _ => None,
+            };
             if let Some(prefix) = map.get("prefixItems").and_then(Value::as_array) {
                 for (i, item) in arr.iter().enumerate() {
                     let item_path = format!("{path}[{i}]");
+                    let item_raw = raw_items.and_then(|xs| xs.get(i));
                     if let Some(sub) = prefix.get(i) {
-                        check_value_against_schema(item, sub, root, &item_path, val_depth + 1, 0)?;
+                        check_value_against_schema(item, item_raw, sub, root, &item_path, val_depth + 1, 0)?;
                     } else if let Some(rest_schema) = map.get("items") {
                         if rest_schema == &Value::Bool(false) {
                             return Err(format!("{item_path}: prefixItems を超える要素は許可されていません"));
                         }
-                        check_value_against_schema(item, rest_schema, root, &item_path, val_depth + 1, 0)?;
+                        check_value_against_schema(item, item_raw, rest_schema, root, &item_path, val_depth + 1, 0)?;
                     }
                 }
             } else if let Some(items) = map.get("items") {
@@ -1457,19 +1925,21 @@ fn check_value_against_schema(val: &Value, schema: &Value, root: &Value, path: &
                         let add_items = map.get("additionalItems");
                         for (i, item) in arr.iter().enumerate() {
                             let item_path = format!("{path}[{i}]");
+                            let item_raw = raw_items.and_then(|xs| xs.get(i));
                             if let Some(sub) = tuple_schemas.get(i) {
-                                check_value_against_schema(item, sub, root, &item_path, val_depth + 1, 0)?;
+                                check_value_against_schema(item, item_raw, sub, root, &item_path, val_depth + 1, 0)?;
                             } else if let Some(ai) = add_items {
                                 if ai == &Value::Bool(false) {
                                     return Err(format!("{item_path}: タプル長を超える要素は許可されていません"));
                                 }
-                                check_value_against_schema(item, ai, root, &item_path, val_depth + 1, 0)?;
+                                check_value_against_schema(item, item_raw, ai, root, &item_path, val_depth + 1, 0)?;
                             }
                         }
                     }
                     sub => {
                         for (i, item) in arr.iter().enumerate() {
-                            check_value_against_schema(item, sub, root, &format!("{path}[{i}]"), val_depth + 1, 0)?;
+                            let item_raw = raw_items.and_then(|xs| xs.get(i));
+                            check_value_against_schema(item, item_raw, sub, root, &format!("{path}[{i}]"), val_depth + 1, 0)?;
                         }
                     }
                 }
@@ -1523,10 +1993,18 @@ fn check_value_against_schema(val: &Value, schema: &Value, root: &Value, path: &
             {
                 return Err(format!("{path}: 値 ({num}) は exclusiveMaximum ({excl_max}) 未満である必要があります"));
             }
+            let num_cow;
+            let num_str = match raw {
+                Some(OrderedJson::Number(s)) => s.as_str(),
+                _ => {
+                    num_cow = num.to_string();
+                    num_cow.as_str()
+                }
+            };
             if let Some(Value::Number(mult)) = map.get("multipleOf")
-                && !json_is_multiple_of(num, mult)
+                && !json_is_multiple_of_str(num_str, mult)
             {
-                return Err(format!("{path}: 値 ({num}) が multipleOf ({mult}) の倍数ではありません"));
+                return Err(format!("{path}: 値 ({num_str}) が multipleOf ({mult}) の倍数ではありません"));
             }
         }
         Value::Bool(_) | Value::Null => {}
@@ -1543,9 +2021,11 @@ fn validate_json_object(text: &str) -> Result<(), String> {
 }
 
 fn validate_json_schema(text: &str, spec: &JsonSchemaSpec) -> Result<(), String> {
-    let val: Value = serde_json::from_str(text.trim())
+    let trimmed = text.trim();
+    let val: Value = serde_json::from_str(trimmed)
         .map_err(|e| format!("response_format=json_schema ({}) が指定されましたが、出力が有効な JSON ではありません: {e}", spec.name))?;
-    check_value_against_schema(&val, &spec.schema, &spec.schema, "$", 0, 0)
+    let raw = OrderedJson::parse(trimmed).ok();
+    check_value_against_schema(&val, raw.as_ref(), &spec.schema, &spec.schema, "$", 0, 0)
         .map_err(|e| format!("response_format=json_schema ({}) のスキーマ検証に失敗しました: {e}", spec.name))
 }
 
@@ -1859,7 +2339,8 @@ pub(crate) fn render_chat_messages_with_sys_end(
                     body = rest[end + "</think>".len()..].to_string();
                 }
                 let rendered_calls = render_assistant_tool_calls(msg.get("tool_calls"))?;
-                s.push_str(&format!("<|im_start|>assistant\n<think>{reasoning}</think>{body}{rendered_calls}<|im_end|>\n"));
+                let sep = if rendered_calls.is_empty() || body.ends_with('\n') { "" } else { "\n" };
+                s.push_str(&format!("<|im_start|>assistant\n<think>{reasoning}</think>{body}{sep}{rendered_calls}<|im_end|>\n"));
             }
             "tool" => {
                 in_leading_sys = false;
@@ -2057,6 +2538,7 @@ struct EmitterState<'a> {
     content_sent: usize,
     stop_seqs: &'a [String],
     max_stop_len: usize,
+    tools_active: bool,
     pending_lps: Vec<TokenLogprob>,
     held_think_lps: Vec<(usize, usize, TokenLogprob)>,
     held_content_lps: Vec<(usize, TokenLogprob)>,
@@ -2073,7 +2555,12 @@ struct TokenEmitter<'a, F> {
 }
 
 impl<'a, F: FnMut(bool, &str, &[TokenLogprob]) -> bool> TokenEmitter<'a, F> {
+    #[cfg(test)]
     fn new(tok: &'a tokenizers::Tokenizer, in_think: bool, stop_seqs: &'a [String], on_delta: F) -> Self {
+        Self::new_with_tools(tok, in_think, stop_seqs, false, on_delta)
+    }
+
+    fn new_with_tools(tok: &'a tokenizers::Tokenizer, in_think: bool, stop_seqs: &'a [String], tools_active: bool, on_delta: F) -> Self {
         let max_stop_len = stop_seqs.iter().map(String::len).max().unwrap_or(0);
         Self {
             st: EmitterState {
@@ -2086,6 +2573,7 @@ impl<'a, F: FnMut(bool, &str, &[TokenLogprob]) -> bool> TokenEmitter<'a, F> {
                 content_sent: 0,
                 stop_seqs,
                 max_stop_len,
+                tools_active,
                 pending_lps: Vec::new(),
                 held_think_lps: Vec::new(),
                 held_content_lps: Vec::new(),
@@ -2120,8 +2608,18 @@ impl<'a, F: FnMut(bool, &str, &[TokenLogprob]) -> bool> TokenEmitter<'a, F> {
     }
 
     fn push_text_with_lps(&mut self, delta: &str, batch_lps: Vec<TokenLogprob>) -> bool {
-        if delta.is_empty() {
+        if delta.is_empty() && batch_lps.is_empty() {
             return true;
+        }
+        if delta.is_empty() {
+            if self.st.in_think {
+                let pos = self.st.think_buf.len();
+                for lp in batch_lps {
+                    self.st.held_think_lps.push((pos, pos, lp));
+                }
+                return true;
+            }
+            return self.push_content_with_lps("", batch_lps);
         }
         if self.st.in_think {
             let start = self.st.think_buf.len();
@@ -2177,8 +2675,16 @@ impl<'a, F: FnMut(bool, &str, &[TokenLogprob]) -> bool> TokenEmitter<'a, F> {
         }
     }
 
+    fn is_inside_tool_call(buf: &str, pos: usize) -> bool {
+        let prefix = &buf[..pos];
+        match prefix.rfind("<tool_call>") {
+            None => false,
+            Some(open_idx) => prefix[open_idx + "<tool_call>".len()..].rfind("</tool_call>").is_none(),
+        }
+    }
+
     fn push_content_with_lps(&mut self, delta: &str, batch_lps: Vec<TokenLogprob>) -> bool {
-        if delta.is_empty() {
+        if delta.is_empty() && batch_lps.is_empty() {
             return true;
         }
         let start = self.st.content_buf.len();
@@ -2199,9 +2705,15 @@ impl<'a, F: FnMut(bool, &str, &[TokenLogprob]) -> bool> TokenEmitter<'a, F> {
         let search_from = floor_char_boundary(&self.st.content_buf, self.st.content_sent.saturating_sub(self.st.max_stop_len));
         let mut earliest: Option<usize> = None;
         for seq in self.st.stop_seqs {
-            if let Some(rel) = self.st.content_buf[search_from..].find(seq.as_str()) {
-                let pos = search_from + rel;
+            let mut from = search_from;
+            while let Some(rel) = self.st.content_buf[from..].find(seq.as_str()) {
+                let pos = from + rel;
+                if self.st.tools_active && Self::is_inside_tool_call(&self.st.content_buf, pos) {
+                    from = pos + seq.len().max(1);
+                    continue;
+                }
                 earliest = Some(earliest.map_or(pos, |e| e.min(pos)));
+                break;
             }
         }
         if let Some(hit) = earliest {
@@ -2238,8 +2750,14 @@ impl<'a, F: FnMut(bool, &str, &[TokenLogprob]) -> bool> TokenEmitter<'a, F> {
     fn finish_output(mut self) -> EmitterOutput {
         if !self.st.aborted && !self.st.stopped_by_seq {
             let pending = std::mem::take(&mut self.st.pending_lps);
-            if let Some(tail) = self.st.dec.finish() {
-                let _ = self.push_text_with_lps(&tail, pending);
+            match self.st.dec.finish() {
+                Some(tail) => {
+                    let _ = self.push_text_with_lps(&tail, pending);
+                }
+                None if !pending.is_empty() => {
+                    let _ = self.push_text_with_lps("", pending);
+                }
+                None => {}
             }
         }
         if !self.st.aborted && !self.st.stopped_by_seq {
@@ -2505,7 +3023,7 @@ impl ServerState {
             let mut tool_calls_json: Vec<Value> = Vec::new();
             let mut stream_tool_idx = 0usize;
             let mut stream_text_offset = 0usize;
-            let mut tool_parser = ToolStreamParser::new(tools_active, &req.tools);
+            let mut tool_parser = ToolStreamParser::new_with_choice(tools_active, &req.tools, Some(&req.tool_choice));
 
             let mut dispatch_event = |ev: StreamEvent<'_>, lps: &[TokenLogprob], stream_out: &mut TcpStream, sw_opt: &mut Option<SseDeltaWriter>| -> bool {
                 match ev {
@@ -2636,7 +3154,7 @@ impl ServerState {
             let mut rng = Rng::new(Some(cand_seed));
 
             let (res, mut out) = {
-                let mut emitter = TokenEmitter::new(&self.tok, in_think, &req.stop_seqs, |is_reasoning, piece, lps| {
+                let mut emitter = TokenEmitter::new_with_tools(&self.tok, in_think, &req.stop_seqs, tools_active, |is_reasoning, piece, lps| {
                     tool_parser.push(is_reasoning, piece, lps, |ev, ev_lps| dispatch_event(ev, ev_lps, &mut stream, &mut sse_writer))
                 });
                 let res = self.eng.generate_with_hook(
@@ -2888,18 +3406,44 @@ pub(crate) fn run_server(
     eprintln!("  POST /v1/chat/completions");
     eprintln!("  POST /v1/completions");
 
+    struct ConnGuard(Arc<AtomicUsize>);
+    impl Drop for ConnGuard {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
+    struct AliveGuard(Arc<AtomicBool>);
+    impl Drop for AliveGuard {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::Release);
+        }
+    }
+
     let (tx, rx) = mpsc::channel::<Job>();
     let started_at = unix_timestamp();
     let tok_http = Arc::clone(&tok);
+    let active_conns = Arc::new(AtomicUsize::new(0));
+    let worker_alive = Arc::new(AtomicBool::new(true));
+    let worker_alive_http = Arc::clone(&worker_alive);
 
     // 接続受付・HTTP 解析・トークナイズ・軽量 GET は別スレッドで並列実行し、推論ジョブのみ CUDA スレッド (main) へ直列投入する
-    std::thread::spawn(move || {
+    let _ = std::thread::Builder::new().name("http-accept".into()).spawn(move || {
         for conn in listener.incoming() {
             let Ok(mut stream) = conn else { continue };
+            let prev = active_conns.fetch_add(1, Ordering::AcqRel);
+            if prev >= MAX_CONCURRENT_CONNS {
+                active_conns.fetch_sub(1, Ordering::AcqRel);
+                send_error(&mut stream, 503, "Service Unavailable", "server_error", "同時接続数が上限に達しています");
+                continue;
+            }
+            let guard = ConnGuard(Arc::clone(&active_conns));
             let tx = tx.clone();
             let effort = default_effort.clone();
             let tok = Arc::clone(&tok_http);
-            std::thread::spawn(move || {
+            let alive = Arc::clone(&worker_alive_http);
+            let spawn_res = std::thread::Builder::new().name("http-conn".into()).spawn(move || {
+                let _guard = guard;
                 let _ = stream.set_read_timeout(Some(READ_TIMEOUT));
                 let req = match read_http_request(&mut stream) {
                     Ok(r) => r,
@@ -2922,6 +3466,10 @@ pub(crate) fn run_server(
                         send_html(&mut stream, CHAT_HTML);
                     }
                     ("GET", "/health") => {
+                        if !alive.load(Ordering::Acquire) {
+                            send_error(&mut stream, 503, "Service Unavailable", "server_error", "推論ワーカーが停止しています");
+                            return;
+                        }
                         let round6 = |x: f32| ((x as f64) * 1e6).round() / 1e6;
                         send_json(
                             &mut stream,
@@ -2964,7 +3512,10 @@ pub(crate) fn run_server(
                             let _ = stream.set_read_timeout(None);
                             match tokenize_job(&tok, parsed, max_ctx, stream) {
                                 Ok(job) => {
-                                    let _ = tx.send(job);
+                                    if let Err(err) = tx.send(job) {
+                                        let mut s = err.0.stream;
+                                        send_error(&mut s, 500, "Internal Server Error", "server_error", "推論ワーカーに接続できません");
+                                    }
                                 }
                                 Err((mut s, msg)) => send_error(&mut s, 400, "Bad Request", "invalid_request_error", &msg),
                             }
@@ -2976,7 +3527,10 @@ pub(crate) fn run_server(
                             let _ = stream.set_read_timeout(None);
                             match tokenize_job(&tok, parsed, max_ctx, stream) {
                                 Ok(job) => {
-                                    let _ = tx.send(job);
+                                    if let Err(err) = tx.send(job) {
+                                        let mut s = err.0.stream;
+                                        send_error(&mut s, 500, "Internal Server Error", "server_error", "推論ワーカーに接続できません");
+                                    }
                                 }
                                 Err((mut s, msg)) => send_error(&mut s, 400, "Bad Request", "invalid_request_error", &msg),
                             }
@@ -2991,9 +3545,13 @@ pub(crate) fn run_server(
                     }
                 }
             });
+            if spawn_res.is_err() {
+                eprintln!("HTTP ワーカースレッドの作成に失敗しました");
+            }
         }
     });
 
+    let _alive_guard = AliveGuard(worker_alive);
     let mut state = ServerState { eng, tok, stops: *stops, cached_ids: Vec::new(), checkpoints: Vec::new(), ckpt_pool: Vec::new(), req_seq: AtomicU64::new(0) };
     for job in rx {
         state.handle_job(job);
@@ -3864,5 +4422,201 @@ mod tests {
         srv.join().unwrap();
         assert!(resp.starts_with("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n"));
         assert!(resp.contains("<title>qwenling</title>"));
+    }
+
+    #[test]
+    fn srv1_tool_call_roundtrip_preserves_newlines_and_key_order() {
+        let tools = extract_tools(&json!({
+            "tools": [{
+                "type": "function",
+                "function": {"name": "calc", "parameters": {"type": "object", "properties": {"z": {"type": "integer"}, "a": {"type": "object"}}}}
+            }]
+        }))
+        .unwrap();
+        let raw_assistant = "<think>r</think>\n<tool_call>\n<function=calc>\n<parameter=z>\n1\n</parameter>\n<parameter=a>\n{\"y\":2,\"x\":3}\n</parameter>\n</function>\n</tool_call>\n<tool_call>\n<function=calc>\n<parameter=z>\n4\n</parameter>\n</function>\n</tool_call>";
+        let mut p = ToolStreamParser::new(true, &tools);
+        let mut calls = Vec::new();
+        let mut content = String::new();
+        assert!(p.push(false, raw_assistant.strip_prefix("<think>r</think>").unwrap(), &[], |ev, _| {
+            match ev {
+                StreamEvent::ToolCall(tc) => calls.push(tc),
+                StreamEvent::Content(s) => content.push_str(s),
+                StreamEvent::Reasoning(_) => {}
+            }
+            true
+        }));
+        assert!(p.finish(|_, _| true));
+        assert_eq!(content, "");
+        assert_eq!(calls.len(), 2);
+        let msgs = vec![
+            json!({"role": "user", "content": "hi"}),
+            json!({
+                "role": "assistant",
+                "reasoning_content": "r",
+                "content": "",
+                "tool_calls": calls.iter().enumerate().map(|(i, tc)| json!({
+                    "id": format!("c{i}"),
+                    "type": "function",
+                    "function": {"name": tc.name, "arguments": tc.arguments_json}
+                })).collect::<Vec<_>>()
+            }),
+        ];
+        let rendered = render_chat_messages_with_sys_end(&msgs, "low", &tools, &ToolChoice::Auto, &ResponseFormat::Text).unwrap().0;
+        assert!(rendered.contains(&format!("<|im_start|>assistant\n{raw_assistant}<|im_end|>\n")), "rendered=\n{rendered}");
+    }
+
+    #[test]
+    fn srv2_chunk_boundary_independence_unregistered_tool_and_stop_inside_tool() {
+        let tools = extract_tools(&json!({
+            "tools": [{"type": "function", "function": {"name": "ok_fn", "parameters": {"type": "object", "properties": {"code": {"type": "string"}}}}}]
+        }))
+        .unwrap();
+        let sample = "説明:\n<tool_call>\n<function=ok_fn>\n</function>\n</tool_call>\n<tool_call>\n<function=bad_fn>\n</function>\n</tool_call>";
+        let run = |chunks: &[&str]| {
+            let mut p = ToolStreamParser::new(true, &tools);
+            let mut c = String::new();
+            let mut calls = Vec::new();
+            for ch in chunks {
+                assert!(p.push(false, ch, &[], |ev, _| {
+                    match ev {
+                        StreamEvent::Content(s) => c.push_str(s),
+                        StreamEvent::ToolCall(tc) => calls.push(tc),
+                        StreamEvent::Reasoning(_) => {}
+                    }
+                    true
+                }));
+            }
+            assert!(p.finish(|ev, _| {
+                match ev {
+                    StreamEvent::Content(s) => c.push_str(s),
+                    StreamEvent::ToolCall(tc) => calls.push(tc),
+                    StreamEvent::Reasoning(_) => {}
+                }
+                true
+            }));
+            (c, calls.into_iter().map(|t| t.name).collect::<Vec<_>>())
+        };
+        let whole = run(&[sample]);
+        let byte_by_byte_owned: Vec<String> = sample.chars().map(|ch| ch.to_string()).collect();
+        let byte_by_byte: Vec<&str> = byte_by_byte_owned.iter().map(String::as_str).collect();
+        let split = run(&byte_by_byte);
+        assert_eq!(whole, split);
+        assert_eq!(whole.1, vec!["ok_fn"]);
+        assert!(whole.0.starts_with("説明:"));
+        assert!(whole.0.contains("<function=bad_fn>"));
+
+        let mut pt = ToolStreamParser::new(true, &tools);
+        let mut out_t = String::new();
+        assert!(pt.push(false, "<tool_call>", &[], |ev, _| {
+            if let StreamEvent::Content(s) = ev {
+                out_t.push_str(s);
+            }
+            true
+        }));
+        assert!(pt.finish(|ev, _| {
+            if let StreamEvent::Content(s) = ev {
+                out_t.push_str(s);
+            }
+            true
+        }));
+        assert_eq!(out_t, "<tool_call>");
+
+        // Custom stop sequence inside <tool_call> must NOT truncate the tool call, while stop outside must still fire
+        use tokenizers::models::bpe::BPE;
+        let vocab: tokenizers::models::bpe::Vocab = [("hello".to_string(), 0u32)].into_iter().collect();
+        let tok = tokenizers::Tokenizer::new(BPE::builder().vocab_and_merges(vocab, vec![]).build().unwrap());
+        let stops = vec!["STOP".to_string()];
+        let mut tool_calls_seen = Vec::new();
+        let mut content_seen = String::new();
+        let mut tp = ToolStreamParser::new(true, &tools);
+        let mut em = TokenEmitter::new_with_tools(&tok, false, &stops, true, |is_r, piece, lps| {
+            tp.push(is_r, piece, lps, |ev, _| {
+                match ev {
+                    StreamEvent::ToolCall(tc) => tool_calls_seen.push(tc),
+                    StreamEvent::Content(s) => content_seen.push_str(s),
+                    StreamEvent::Reasoning(_) => {}
+                }
+                true
+            })
+        });
+        assert!(!em.push_text("<tool_call>\n<function=ok_fn>\n<parameter=code>\na=STOP\n</parameter>\n</function>\n</tool_call>\n完STOP後"));
+        let out = em.finish_output();
+        assert!(tp.finish(|ev, _| {
+            if let StreamEvent::Content(s) = ev {
+                content_seen.push_str(s);
+            }
+            true
+        }));
+        assert!(out.stopped_by_seq);
+        assert_eq!(tool_calls_seen.len(), 1);
+        assert!(tool_calls_seen[0].arguments_json.contains("STOP"));
+        assert_eq!(content_seen, "\n完");
+
+        // SRV-6: Padding vocab ID (248100) must not lose its TokenLogprob when dec.finish() returns None
+        let mut emitted_lps = 0usize;
+        let mut em_pad = TokenEmitter::new_with_tools(&tok, false, &[], false, |_is_r, _piece, lps| {
+            emitted_lps += lps.len();
+            true
+        });
+        assert!(em_pad.push_with_lp(248100, Some(RawTokenLogprob { token_id: 248100, logprob: -0.5, top_candidates: Vec::new() })));
+        let out_pad = em_pad.finish_output();
+        assert_eq!(out_pad.content_lps.len(), 1);
+        assert_eq!(emitted_lps, 1);
+    }
+
+    #[test]
+    fn srv4_rejects_te_cl_smuggling_and_unknown_transfer_encoding() {
+        let send_and_parse = |req_bytes: Vec<u8>| -> Result<HttpRequest, ParseHttpErr> {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let cli = std::thread::spawn(move || {
+                let mut c = TcpStream::connect(addr).unwrap();
+                let _ = c.write_all(&req_bytes);
+                let _ = c.flush();
+            });
+            let (mut s, _) = listener.accept().unwrap();
+            let res = read_http_request(&mut s);
+            let _ = cli.join();
+            res
+        };
+        assert!(matches!(
+            send_and_parse(b"POST /v1/chat/completions HTTP/1.1\r\nTransfer-Encoding: chunked\r\nContent-Length: 2\r\n\r\n{}".to_vec()),
+            Err(ParseHttpErr::BadRequest(_))
+        ));
+        assert!(matches!(send_and_parse(b"POST /v1/chat/completions HTTP/1.1\r\nTransfer-Encoding: gzip\r\n\r\n".to_vec()), Err(ParseHttpErr::BadRequest(_))));
+        assert!(matches!(
+            send_and_parse(b"POST /v1/chat/completions HTTP/1.1\r\nTransfer-Encoding: chunked, gzip\r\n\r\n".to_vec()),
+            Err(ParseHttpErr::BadRequest(_))
+        ));
+    }
+
+    #[test]
+    fn srv5_schema_strictness_and_big_integer_multiple_of() {
+        assert!(
+            extract_response_format(
+                &json!({"response_format": {"type": "json_schema", "json_schema": {"name": "u", "schema": {"type": "string", "pattern": "^a$"}}}})
+            )
+            .is_err()
+        );
+        assert!(
+            extract_response_format(
+                &json!({"response_format": {"type": "json_schema", "json_schema": {"name": "f", "schema": {"type": "string", "minLength": 2.5}}}})
+            )
+            .is_err()
+        );
+        assert!(
+            extract_response_format(
+                &json!({"response_format": {"type": "json_schema", "json_schema": {"name": "n", "schema": {"type": "string", "minLength": -1}}}})
+            )
+            .is_err()
+        );
+        let rf7 = extract_response_format(
+            &json!({"response_format": {"type": "json_schema", "json_schema": {"name": "m7", "schema": {"type": "integer", "multipleOf": 7}}}}),
+        )
+        .unwrap();
+        let ok40 = format!("7{}", "0".repeat(39));
+        let ng40 = format!("7{}1", "0".repeat(38));
+        assert!(rf7.validate_output(&ok40).is_ok());
+        assert!(rf7.validate_output(&ng40).is_err());
     }
 }

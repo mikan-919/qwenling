@@ -57,18 +57,50 @@ impl KvMode {
     }
 }
 
-fn is_mes_kv_spec_with(kv_override: Option<&str>, env_kv: Option<&str>, has_mes_env: bool) -> bool {
-    let spec = kv_override.or(env_kv).map(str::trim);
-    match spec {
-        Some("mes" | "mes-kv" | "meskv" | "mes_kv") => true,
-        Some("bf16" | "q8" | "int8" | "bf16-host" | "bf16_host" | "q8-host" | "q8_host" | "int8-host" | "host") => false,
-        _ => has_mes_env,
+fn parse_kv_spec_is_mes(raw: &str) -> Result<bool, String> {
+    match raw {
+        "mes" | "mes-kv" | "meskv" | "mes_kv" => Ok(true),
+        "auto" | "bf16" | "q8" | "int8" | "bf16-host" | "bf16_host" | "q8-host" | "q8_host" | "int8-host" | "host" => Ok(false),
+        other => Err(format!("不正な KV モード: {other} (auto|bf16|q8|bf16-host|q8-host|mes を指定してください)")),
     }
 }
 
-pub fn is_mes_kv_spec(kv_override: Option<&str>) -> bool {
+pub fn validate_kv_spec(kv_override: Option<&str>) -> Result<(), String> {
+    if let Some(s) = kv_override.map(str::trim).filter(|s| !s.is_empty()) {
+        parse_kv_spec_is_mes(s)?;
+    }
+    Ok(())
+}
+
+fn should_use_mes_kv_with(kv_override: Option<&str>, has_mes_flag: bool, env_kv: Option<&str>, has_mes_env: bool) -> Result<bool, String> {
+    if let Some(s) = kv_override.map(str::trim).filter(|s| !s.is_empty()) {
+        return parse_kv_spec_is_mes(s);
+    }
+    let env_is_mes = match env_kv.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(s) => Some(parse_kv_spec_is_mes(s)?),
+        None => None,
+    };
+    if has_mes_flag {
+        return Ok(true);
+    }
+    if let Some(is_mes) = env_is_mes {
+        return Ok(is_mes);
+    }
+    Ok(has_mes_env)
+}
+
+pub fn should_use_mes_kv(kv_override: Option<&str>, has_mes_flag: bool) -> Result<bool, String> {
     let env_kv = std::env::var("QWENLING_KV").ok();
-    is_mes_kv_spec_with(kv_override, env_kv.as_deref(), std::env::var_os("QWENLING_MES").is_some())
+    should_use_mes_kv_with(kv_override, has_mes_flag, env_kv.as_deref(), std::env::var_os("QWENLING_MES").is_some())
+}
+
+#[cfg(test)]
+fn is_mes_kv_spec_with(kv_override: Option<&str>, env_kv: Option<&str>, has_mes_env: bool) -> bool {
+    should_use_mes_kv_with(kv_override, false, env_kv, has_mes_env).unwrap_or_else(|e| panic!("{e}"))
+}
+
+fn is_mes_tc_short_chunk(is_mes: bool, start_pos: usize, chunk_len: usize) -> bool {
+    is_mes && (start_pos + chunk_len) < (MES_W_LOC + MES_CHUNK)
 }
 
 fn resolve_kv_mode(kv_override: Option<&str>, max_ctx: usize, free_vram: usize, reserve_vram: usize) -> KvMode {
@@ -1037,10 +1069,15 @@ impl Up {
         (s, slice)
     }
 
+    pub(super) fn stage_cap(&self) -> usize {
+        self.cap
+    }
+
     pub(super) fn submit_slot(&mut self, s: usize, dst: P, len: usize) {
         if len == 0 {
             return;
         }
+        assert!(len <= self.cap, "Up::submit_slot: len ({len}) > stage cap ({})", self.cap);
         unsafe {
             sys::cuMemcpyHtoDAsync_v2(dst, self.slots[s] as *const c_void, len, self.stream.cu_stream()).result().unwrap();
             sys::cuEventRecord(self.evs[s], self.stream.cu_stream()).result().unwrap();
@@ -1225,7 +1262,7 @@ impl Gpu {
         mes_adapter: Option<&mes_kv::MesKvAdapter>,
         train_qsa_ctx: Option<usize>,
     ) -> Self {
-        let want_mes = mes_adapter.is_some() || train_qsa_ctx.is_some() || is_mes_kv_spec(kv_override);
+        let want_mes = should_use_mes_kv(kv_override, mes_adapter.is_some()).unwrap_or_else(|e| panic!("{e}")) || train_qsa_ctx.is_some();
         let ctx_cap = if want_mes { model::MES_MAX_CTX } else { model::MODEL_MAX_CTX };
         let max_ctx = max_ctx.clamp(model::MIN_CTX, ctx_cap).next_multiple_of(IX_BLK).min(ctx_cap);
         let qsa_ctx = if want_mes { train_qsa_ctx.map_or(0, |c| c.clamp(model::MIN_CTX, model::MODEL_MAX_CTX).next_multiple_of(IX_BLK)) } else { max_ctx };
@@ -3077,7 +3114,7 @@ impl Gpu {
         for (i, &c) in chunks.iter().enumerate() {
             let n = c.len();
             let emit_lm = i == last_idx && last_lm.is_some();
-            if !emit_lm && n == PF {
+            if !emit_lm && n == PF && !is_mes_tc_short_chunk(self.kv_mode.is_mes(), sim_pos, n) {
                 if !self.kv_mode.is_mes() && (sim_pos + n) / IX_BLK > IX_TOPK {
                     full_qsa_cnt += 1;
                 } else {
@@ -3100,9 +3137,11 @@ impl Gpu {
             self.clear_flag();
 
             let do_stamp = self.stamp_pf_enabled;
+            let mes_tc_short = is_mes_tc_short_chunk(self.kv_mode.is_mes(), self.pos, n);
             let can_graph = emit_kind.is_none()
                 && n == PF
                 && !do_stamp
+                && !mes_tc_short
                 && (if use_qsa { full_qsa_cnt >= 2 || self.prefill_qsa_graph.is_some() } else { full_dense_cnt >= 2 || self.prefill_full_graph.is_some() });
             let names = if can_graph {
                 if use_qsa {
@@ -3129,7 +3168,6 @@ impl Gpu {
                     self.launch("stamp", 1usize, 32, 0, &[self.stamp_buf, 0u64]);
                 }
                 if n > NB {
-                    let mes_tc_short = self.kv_mode.is_mes() && (self.pos + n) < (MES_W_LOC + MES_CHUNK);
                     self.body_prefill(n, emit_kind, use_qsa, mes_tc_short);
                 } else {
                     self.body(
@@ -5984,11 +6022,50 @@ mod tests {
     #[test]
     fn explicit_non_mes_kv_override_wins_over_mes_env() {
         assert!(is_mes_kv_spec_with(None, None, true));
-        assert!(is_mes_kv_spec_with(Some("auto"), None, true));
+        assert!(!is_mes_kv_spec_with(Some("auto"), None, true));
         assert!(is_mes_kv_spec_with(Some("mes"), None, false));
         assert!(!is_mes_kv_spec_with(Some("bf16"), None, true));
         assert!(!is_mes_kv_spec_with(Some("q8"), Some("mes"), true));
         assert!(!is_mes_kv_spec_with(None, Some("bf16"), true));
+    }
+
+    #[test]
+    fn should_use_mes_kv_precedence_and_validation() {
+        assert!(validate_kv_spec(Some("bogus")).is_err());
+        assert!(validate_kv_spec(Some("auto")).is_ok());
+        assert!(validate_kv_spec(None).is_ok());
+        assert!(validate_kv_spec(Some("  ")).is_ok());
+        assert!(should_use_mes_kv_with(Some("bogus"), true, None, true).is_err());
+        assert!(should_use_mes_kv_with(None, true, Some("bogus"), true).is_err());
+        assert!(should_use_mes_kv_with(None, false, Some("bogus"), false).is_err());
+
+        assert_eq!(should_use_mes_kv_with(Some("auto"), true, Some("mes"), true), Ok(false));
+        assert_eq!(should_use_mes_kv_with(Some("bf16"), true, Some("mes"), true), Ok(false));
+        assert_eq!(should_use_mes_kv_with(Some("mes-kv"), false, Some("bf16"), false), Ok(true));
+
+        assert_eq!(should_use_mes_kv_with(None, true, Some("bf16"), false), Ok(true));
+        assert_eq!(should_use_mes_kv_with(None, true, Some("auto"), false), Ok(true));
+
+        assert_eq!(should_use_mes_kv_with(None, false, Some("auto"), true), Ok(false));
+        assert_eq!(should_use_mes_kv_with(None, false, Some("q8-host"), true), Ok(false));
+        assert_eq!(should_use_mes_kv_with(None, false, Some("mes"), false), Ok(true));
+
+        assert_eq!(should_use_mes_kv_with(None, false, None, true), Ok(true));
+        assert_eq!(should_use_mes_kv_with(None, false, None, false), Ok(false));
+    }
+
+    #[test]
+    fn mes_tc_short_chunk_bypasses_graph() {
+        assert!(is_mes_tc_short_chunk(true, 0, 1024));
+        assert!(is_mes_tc_short_chunk(true, 1024, 1));
+        assert!(is_mes_tc_short_chunk(true, 1024, 1024));
+        assert!(is_mes_tc_short_chunk(true, 2048, 255));
+        assert!(!is_mes_tc_short_chunk(true, 2048, 256));
+        assert!(!is_mes_tc_short_chunk(true, 2048, 1024));
+        assert!(!is_mes_tc_short_chunk(false, 0, 1024));
+        let has_prefill_full_graph = true;
+        let can_graph_short = !is_mes_tc_short_chunk(true, 0, 1024) && has_prefill_full_graph;
+        assert!(!can_graph_short);
     }
 
     #[test]

@@ -23,7 +23,7 @@ impl Gguf {
         let b: &[u8] = &map;
         // n-gram の行は飛び飛びに読むので、先読みでページキャッシュを埋めない
         map.advise(Advice::Random)?;
-        let err = |msg: &str| std::io::Error::other(format!("{}: {msg}", path.display()));
+        let err = |msg: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, format!("{}: {msg}", path.display()));
         if b.len() < 24 || &b[..4] != b"GGUF" {
             return Err(err("GGUF ではない、またはヘッダが途中で切れている"));
         }
@@ -40,8 +40,12 @@ impl Gguf {
             let n = usize::try_from(u64_(o)?).map_err(|_| err("文字列長が不正"))?;
             Ok(String::from_utf8_lossy(read_slice(o, n)?).into_owned())
         };
-        fn skip(ty: u32, o: &mut usize, b: &[u8], path: &Path) -> std::io::Result<String> {
-            let err = |msg: &str| std::io::Error::other(format!("{}: {msg}", path.display()));
+        const MAX_ARRAY_DEPTH: usize = 16;
+        fn skip(ty: u32, o: &mut usize, b: &[u8], path: &Path, depth: usize) -> std::io::Result<String> {
+            let err = |msg: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, format!("{}: {msg}", path.display()));
+            if depth > MAX_ARRAY_DEPTH {
+                return Err(err("GGUF 配列メタデータのネストが深すぎる"));
+            }
             let take = |o: &mut usize, n: usize| -> std::io::Result<&[u8]> {
                 let end = o.checked_add(n).ok_or_else(|| err("GGUF オフセットがオーバーフロー"))?;
                 let s = b.get(*o..end).ok_or_else(|| err("GGUF が途中で切れている"))?;
@@ -65,8 +69,17 @@ impl Gguf {
                     let et = u32::from_le_bytes(take(o, 4)?.try_into().unwrap());
                     let n_u64 = u64::from_le_bytes(take(o, 8)?.try_into().unwrap());
                     let n = usize::try_from(n_u64).map_err(|_| err("配列長が不正"))?;
+                    let min_elem = match et {
+                        8 => 8usize,
+                        9 => 12usize,
+                        t => sz(t).ok_or_else(|| err(&format!("未対応の GGUF メタデータ型 {t}")))?,
+                    };
+                    let rem = b.len().saturating_sub(*o);
+                    if n.checked_mul(min_elem).is_none_or(|need| need > rem) {
+                        return Err(err("配列長がファイル残長を超えている"));
+                    }
                     for _ in 0..n {
-                        skip(et, o, b, path)?;
+                        skip(et, o, b, path, depth + 1)?;
                     }
                     Ok(format!("[{n} 個]"))
                 }
@@ -89,7 +102,7 @@ impl Gguf {
         for _ in 0..nkv {
             let k = str_(&mut o)?;
             let ty = u32_(&mut o)?;
-            kv.insert(k, skip(ty, &mut o, b, path)?);
+            kv.insert(k, skip(ty, &mut o, b, path, 0)?);
         }
         let mut infos = Vec::with_capacity(nt.min(1024));
         for _ in 0..nt {
@@ -111,8 +124,8 @@ impl Gguf {
         let mut ranges = Vec::with_capacity(infos.len());
         for (name, dims, ty, off) in infos {
             let n = dims.iter().try_fold(1usize, |acc, &d| acc.checked_mul(d)).ok_or_else(|| err("テンソル要素数がオーバーフロー"))?;
-            let (be, bb) = block(ty);
-            if !n.is_multiple_of(be) {
+            let (be, bb) = block(ty).ok_or_else(|| err(&format!("未対応の GGUF 型 {ty}")))?;
+            if be == 0 || !n.is_multiple_of(be) {
                 return Err(err("テンソル要素数がブロックサイズで割り切れない"));
             }
             let bytes = (n / be).checked_mul(bb).ok_or_else(|| err("テンソルバイト長がオーバーフロー"))?;
@@ -131,16 +144,16 @@ impl Gguf {
 }
 
 /// (1ブロックの要素数, バイト数)
-fn block(ty: u32) -> (usize, usize) {
+fn block(ty: u32) -> Option<(usize, usize)> {
     match ty {
-        0 => (1, 4),      // F32
-        1 => (1, 2),      // F16
-        30 => (1, 2),     // BF16
-        2 => (32, 18),    // Q4_0
-        8 => (32, 34),    // Q8_0
-        12 => (256, 144), // Q4_K
-        20 => (32, 18),   // IQ4_NL
-        _ => panic!("未対応の GGUF 型 {ty}"),
+        0 => Some((1, 4)),      // F32
+        1 => Some((1, 2)),      // F16
+        30 => Some((1, 2)),     // BF16
+        2 => Some((32, 18)),    // Q4_0
+        8 => Some((32, 34)),    // Q8_0
+        12 => Some((256, 144)), // Q4_K
+        20 => Some((32, 18)),   // IQ4_NL
+        _ => None,
     }
 }
 
@@ -261,22 +274,56 @@ pub struct PleTable {
     pidfd: i32,
 }
 
+/// 分割 PLE テンソル名から量子化サフィックスや `.weight` を除いてパート番号を抽出する。
+fn ple_part_index(name: &str) -> usize {
+    let mut s = name.strip_suffix(".weight").unwrap_or(name);
+    let lower = s.to_ascii_lowercase();
+    for suf in [
+        "_iq4_nl", "_iq4_xs", "_q8_0", "_q6_k", "_q5_k_m", "_q5_k_s", "_q5_k", "_q5_1", "_q5_0", "_q4_k_m", "_q4_k_s", "_q4_k", "_q4_1", "_q4_0", "_q3_k",
+        "_q2_k", "_bf16", "_f16", "_f32",
+    ] {
+        if lower.ends_with(suf) {
+            s = &s[..s.len() - suf.len()];
+            break;
+        }
+    }
+    s.rsplit(|c: char| !c.is_ascii_digit()).find(|tok| !tok.is_empty()).and_then(|tok| tok.parse::<usize>().ok()).unwrap_or(0)
+}
+
 impl PleTable {
     pub fn open(path: &Path) -> std::io::Result<Self> {
+        let invalid = |msg: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, format!("{}: {msg}", path.display()));
         let g = Gguf::open(path)?;
         let mut raw_parts: Vec<(String, GTensor)> = g.tensors.into_iter().filter(|(_, t)| t.dims.len() == 2).collect();
         if raw_parts.is_empty() {
-            return Err(std::io::Error::other(format!("{}: n-gram の表が見つからない", path.display())));
+            return Err(invalid("n-gram の表が見つからない"));
         }
-        // 分割名の末尾の数字順に並べる
-        raw_parts.sort_by_key(|(n, _)| n.rsplit(|c: char| !c.is_ascii_digit()).find(|s| !s.is_empty()).and_then(|s| s.parse::<usize>().ok()).unwrap_or(0));
+        // 分割名のパート番号順に並べる (_q8_0 等に含まれる数値は除外)
+        raw_parts.sort_by(|(a, _), (b, _)| ple_part_index(a).cmp(&ple_part_index(b)).then_with(|| a.cmp(b)));
         let dim = raw_parts[0].1.dims[0];
+        if dim == 0 {
+            return Err(invalid("PLE の列次元 dim が 0"));
+        }
         let mut parts = Vec::with_capacity(raw_parts.len());
         let mut start_row = 0usize;
-        for (_, t) in raw_parts {
-            let (be, bb) = block(t.ty);
-            let rb = dim / be * bb;
-            let end_row = start_row + t.dims[1];
+        for (name, t) in raw_parts {
+            if t.dims[0] != dim {
+                return Err(invalid(&format!("PLE パート {name} の列次元 {} が先頭パートの {dim} と一致しない", t.dims[0])));
+            }
+            let (be, bb) = block(t.ty).ok_or_else(|| invalid(&format!("未対応の GGUF 型 {}", t.ty)))?;
+            if be == 0 || !dim.is_multiple_of(be) {
+                return Err(invalid(&format!("PLE パート {name} の列次元 {dim} が量子化ブロック要素数 {be} で割り切れない")));
+            }
+            let rb = (dim / be).checked_mul(bb).ok_or_else(|| invalid("PLE 行バイト長がオーバーフロー"))?;
+            if rb == 0 {
+                return Err(invalid(&format!("PLE パート {name} の行バイト長が 0")));
+            }
+            let rows = t.dims[1];
+            let expected_bytes = rows.checked_mul(rb).ok_or_else(|| invalid("PLE パートバイト長がオーバーフロー"))?;
+            if expected_bytes > t.data.len() {
+                return Err(invalid(&format!("PLE パート {name} のデータが不足している ({} < {expected_bytes})", t.data.len())));
+            }
+            let end_row = start_row.checked_add(rows).ok_or_else(|| invalid("PLE 行数がオーバーフロー"))?;
             parts.push(PlePart { data: t.data, start_row, end_row, ty: t.ty, rb });
             start_row = end_row;
         }
@@ -434,5 +481,89 @@ mod tests {
         std::fs::write(&tmp, b"GGUF\x03\x00\x00\x00").unwrap();
         assert!(Gguf::open(&tmp).is_err());
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    fn write_gguf_str(buf: &mut Vec<u8>, s: &str) {
+        buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+        buf.extend_from_slice(s.as_bytes());
+    }
+
+    fn build_gguf(kv_bytes: &[u8], nkv: u64, tensors: &[(&str, &[u64], u32, &[u8])]) -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"GGUF");
+        buf.extend_from_slice(&3u32.to_le_bytes());
+        buf.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+        buf.extend_from_slice(&nkv.to_le_bytes());
+        buf.extend_from_slice(kv_bytes);
+        let mut off = 0u64;
+        for &(name, dims, ty, data) in tensors {
+            write_gguf_str(&mut buf, name);
+            buf.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+            for &d in dims {
+                buf.extend_from_slice(&d.to_le_bytes());
+            }
+            buf.extend_from_slice(&ty.to_le_bytes());
+            buf.extend_from_slice(&off.to_le_bytes());
+            off += data.len() as u64;
+        }
+        let aligned = buf.len().next_multiple_of(32);
+        buf.resize(aligned, 0);
+        for &(_, _, _, data) in tensors {
+            buf.extend_from_slice(data);
+        }
+        buf
+    }
+
+    #[test]
+    fn gguf_open_rejects_unknown_tensor_type() {
+        let tmp = std::env::temp_dir().join(format!("qwenling_unknown_ty_{}.gguf", std::process::id()));
+        let bytes = build_gguf(&[], 0, &[("bad", &[4], 999, &[0u8; 16])]);
+        std::fs::write(&tmp, &bytes).unwrap();
+        let err = Gguf::open(&tmp).err().expect("unknown type must return Err");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn gguf_open_rejects_deeply_nested_array_metadata() {
+        let tmp = std::env::temp_dir().join(format!("qwenling_deep_arr_{}.gguf", std::process::id()));
+        let mut kv = Vec::new();
+        write_gguf_str(&mut kv, "deep");
+        for _ in 0..18 {
+            kv.extend_from_slice(&9u32.to_le_bytes());
+            kv.extend_from_slice(&9u32.to_le_bytes());
+            kv.extend_from_slice(&1u64.to_le_bytes());
+        }
+        kv.extend_from_slice(&9u32.to_le_bytes());
+        kv.extend_from_slice(&0u32.to_le_bytes());
+        kv.extend_from_slice(&0u64.to_le_bytes());
+        let bytes = build_gguf(&kv, 1, &[]);
+        std::fs::write(&tmp, &bytes).unwrap();
+        let err = Gguf::open(&tmp).err().expect("deeply nested array must return Err");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn ple_open_rejects_q4k_dim_128_and_mismatched_dims() {
+        let tmp = std::env::temp_dir().join(format!("qwenling_ple_q4k_{}.gguf", std::process::id()));
+        let bytes = build_gguf(&[], 0, &[("ple.0", &[128, 2], 12, &[0u8; 144])]);
+        std::fs::write(&tmp, &bytes).unwrap();
+        let err = PleTable::open(&tmp).err().expect("Q4_K dim=128 must return Err");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+
+        let bytes_mismatch = build_gguf(&[], 0, &[("ple.0", &[32, 2], 0, &[0u8; 256]), ("ple.1", &[64, 2], 0, &[0u8; 512])]);
+        std::fs::write(&tmp, &bytes_mismatch).unwrap();
+        let err = PleTable::open(&tmp).err().expect("mismatched 2D dims must return Err");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn ple_part_index_handles_quant_suffixes_and_sorts_correctly() {
+        let mut names = vec!["ple_part_10_q8_0", "ple_part_2_q8_0", "ple_part_1_q4_0.weight", "ple_part_0_q8_0"];
+        names.sort_by(|a, b| ple_part_index(a).cmp(&ple_part_index(b)).then_with(|| a.cmp(b)));
+        assert_eq!(names, vec!["ple_part_0_q8_0", "ple_part_1_q4_0.weight", "ple_part_2_q8_0", "ple_part_10_q8_0"]);
+        assert_eq!(ple_part_index("per_layer_token_embd.3.weight"), 3);
     }
 }

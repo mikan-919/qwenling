@@ -366,11 +366,19 @@ $("log").addEventListener("click", (e) => {
 });
 
 // ---- 送受信 ----
+function numOrFallback(raw, fallback) {
+  const t = String(raw ?? "").trim();
+  if (!t) return fallback;
+  const v = Number(t);
+  return Number.isFinite(v) ? v : fallback;
+}
+
 function requestBody() {
   const s = state.settings;
   const messages = [];
   if (s.system.trim()) messages.push({ role: "system", content: s.system });
   for (const m of state.messages) {
+    if (m.role === "assistant" && !m.content && !m.reasoning) continue;
     const x = { role: m.role, content: m.content || "" };
     if (m.reasoning) x.reasoning_content = m.reasoning;
     messages.push(x);
@@ -380,12 +388,16 @@ function requestBody() {
     stream: true,
     stream_options: { include_usage: true },
     reasoning_effort: s.effort,
-    temperature: Number(s.temperature),
-    top_p: Number(s.top_p),
-    top_k: Number(s.top_k),
-    min_p: Number(s.min_p),
+    temperature: numOrFallback(s.temperature, DEFAULTS.temperature),
+    top_p: numOrFallback(s.top_p, DEFAULTS.top_p),
+    top_k: numOrFallback(s.top_k, DEFAULTS.top_k),
+    min_p: numOrFallback(s.min_p, DEFAULTS.min_p),
   };
-  if (String(s.max_tokens).trim()) body.max_tokens = Number(s.max_tokens);
+  const maxTokStr = String(s.max_tokens ?? "").trim();
+  if (maxTokStr) {
+    const maxTok = Number(maxTokStr);
+    if (Number.isFinite(maxTok) && maxTok >= 1) body.max_tokens = Math.floor(maxTok);
+  }
   return body;
 }
 
@@ -454,11 +466,22 @@ async function generate() {
   }
   msg.stats = stats;
   if (!msg.reasoning) delete msg.reasoning;
+  const emptyFailed = !msg.content && !msg.reasoning && (msg.error || stats.finish === "中断");
+  if (emptyFailed) {
+    const idx = state.messages.indexOf(msg);
+    if (idx >= 0) state.messages.splice(idx, 1);
+  }
   busy = null;
   setBusy(false);
   save();
   const stick = nearBottom();
   render();
+  if (emptyFailed && msg.error) {
+    const el = renderMsg(msg, state.messages.length, false);
+    const tools = el.querySelector(".tools");
+    if (tools) tools.remove();
+    $("log").appendChild(el);
+  }
   if (stick) toBottom();
 }
 

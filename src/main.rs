@@ -74,6 +74,7 @@ fn print_usage() {
     eprintln!("    --top-p <F>                   top-p (既定 {:.2}, 1.0 で無効)", sampling::DEFAULT_TOP_P);
     eprintln!("    --min-p <F>                   min-p (既定 {:.1}, 0 で無効)", sampling::DEFAULT_MIN_P);
     eprintln!("    --seed <N|random>             乱数シード (既定 random)");
+    eprintln!("    -h, --help                    このヘルプを表示");
     eprintln!(
         "  環境変数: QWENLING_CTX, QWENLING_KV=<auto|bf16|q8|bf16-host|q8-host|mes>, QWENLING_MES, QWENLING_MES_CAP, QWENLING_MES_TAU, QWENLING_TEMP, QWENLING_TOP_K, QWENLING_TOP_P, QWENLING_MIN_P, QWENLING_SEED"
     );
@@ -113,6 +114,7 @@ struct MesCliOpts {
 }
 
 struct CliFlags {
+    help: bool,
     ctx: Option<usize>,
     sample: sampling::SampleConfig,
     mes: MesCliOpts,
@@ -120,7 +122,7 @@ struct CliFlags {
 
 fn extract_flags_with_base(args: &[String], base_sample: sampling::SampleConfig) -> Result<(Vec<String>, CliFlags), String> {
     let mut rest = Vec::with_capacity(args.len());
-    let mut flags = CliFlags { ctx: None, sample: base_sample, mes: MesCliOpts::default() };
+    let mut flags = CliFlags { help: false, ctx: None, sample: base_sample, mes: MesCliOpts::default() };
     let mut i = 0;
     let mut end_opts = false;
     while i < args.len() {
@@ -128,6 +130,11 @@ fn extract_flags_with_base(args: &[String], base_sample: sampling::SampleConfig)
         if i > 0 && !end_opts {
             if a == "--" {
                 end_opts = true;
+                i += 1;
+                continue;
+            }
+            if matches!(a, "-h" | "--help") {
+                flags.help = true;
                 i += 1;
                 continue;
             }
@@ -168,6 +175,7 @@ fn extract_flags_with_base(args: &[String], base_sample: sampling::SampleConfig)
                 }
                 "--kv" => {
                     let (v, step) = take_val("--kv", i)?;
+                    gpu::validate_kv_spec(Some(v)).map_err(|e| format!("--kv: {e}"))?;
                     flags.mes.kv = Some(v.to_string());
                     i += step;
                     continue;
@@ -187,7 +195,7 @@ fn extract_flags_with_base(args: &[String], base_sample: sampling::SampleConfig)
                 "--mes-tau" => {
                     let (v, step) = take_val("--mes-tau", i)?;
                     let tv: f32 = v.parse().map_err(|_| format!("--mes-tau: 不正な数値 {v}"))?;
-                    if !(0.01..=2.0).contains(&tv) {
+                    if !tv.is_finite() || !(0.01..=2.0).contains(&tv) {
                         return Err(format!("--mes-tau: 0.01..=2.0 の範囲で指定してください (指定値: {tv})"));
                     }
                     flags.mes.mes_tau = Some(tv);
@@ -202,7 +210,11 @@ fn extract_flags_with_base(args: &[String], base_sample: sampling::SampleConfig)
                 }
                 "--lr" => {
                     let (v, step) = take_val("--lr", i)?;
-                    flags.mes.lr = Some(v.parse().map_err(|_| format!("--lr: 不正な数値 {v}"))?);
+                    let lv: f32 = v.parse().map_err(|_| format!("--lr: 不正な数値 {v}"))?;
+                    if !lv.is_finite() || lv <= 0.0 {
+                        return Err(format!("--lr: 正の有限数を指定してください (指定値: {v})"));
+                    }
+                    flags.mes.lr = Some(lv);
                     i += step;
                     continue;
                 }
@@ -260,7 +272,11 @@ fn extract_flags_with_base(args: &[String], base_sample: sampling::SampleConfig)
                     i += step;
                     continue;
                 }
-                _ => {}
+                _ => {
+                    if a.starts_with('-') && a != "-" && !matches!(a, "-i" | "--interactive" | "--chat" | "-s" | "--serve" | "--server") {
+                        return Err(format!("不明なオプション: {a}"));
+                    }
+                }
             }
         }
         rest.push(args[i].clone());
@@ -283,43 +299,80 @@ enum Mode {
     Serve { bind: String, effort: String, max_new: usize },
 }
 
-fn parse_args(args: &[String]) -> Mode {
-    if args.len() < 2 || matches!(args[1].as_str(), "-h" | "--help") {
-        print_usage();
-        std::process::exit(if args.len() < 2 { 2 } else { 0 });
+fn try_parse_args(args: &[String]) -> Result<Mode, String> {
+    if args.len() < 2 {
+        return Err("重みのディレクトリを指定してください".into());
     }
     if args.len() == 2 {
-        return Mode::Chat { effort: "low".into(), max_new: 512 };
+        return Ok(Mode::Chat { effort: "low".into(), max_new: 512 });
     }
     if matches!(args[2].as_str(), "-i" | "--interactive" | "--chat") {
+        if args.len() > 5 {
+            return Err(format!("余分な引数: {}", args[5]));
+        }
         let effort = args.get(3).map(String::as_str).unwrap_or("low");
         if !valid_effort(effort) {
-            eprintln!("不正な reasoning_effort: {effort} (xhigh|high|low|off を指定してください)");
-            std::process::exit(2);
+            return Err(format!("不正な reasoning_effort: {effort} (xhigh|high|low|off を指定してください)"));
         }
-        let max_new = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(512usize).max(1);
-        return Mode::Chat { effort: effort.into(), max_new };
+        let max_new = match args.get(4) {
+            Some(s) => {
+                let v = s.parse::<usize>().map_err(|_| format!("不正な最大トークン数: {s} (1 以上の整数を指定してください)"))?;
+                if v == 0 {
+                    return Err("最大トークン数は 1 以上を指定してください".into());
+                }
+                v
+            }
+            None => 512usize,
+        };
+        return Ok(Mode::Chat { effort: effort.into(), max_new });
     }
     if matches!(args[2].as_str(), "-s" | "--serve" | "--server") {
         let (bind, eff_idx) = match args.get(3).map(String::as_str) {
             Some(s) if !valid_effort(s) => (normalize_bind(s), 4),
             _ => ("127.0.0.1:8080".into(), 3),
         };
+        if args.len() > eff_idx + 2 {
+            return Err(format!("余分な引数: {}", args[eff_idx + 2]));
+        }
         let effort = args.get(eff_idx).map(String::as_str).unwrap_or("low");
         if !valid_effort(effort) {
-            eprintln!("不正な reasoning_effort: {effort} (xhigh|high|low|off を指定してください)");
-            std::process::exit(2);
+            return Err(format!("不正な reasoning_effort: {effort} (xhigh|high|low|off を指定してください)"));
         }
-        let max_new = args.get(eff_idx + 1).and_then(|s| s.parse().ok()).unwrap_or(512usize).max(1);
-        return Mode::Serve { bind, effort: effort.into(), max_new };
+        let max_new = match args.get(eff_idx + 1) {
+            Some(s) => {
+                let v = s.parse::<usize>().map_err(|_| format!("不正な最大トークン数: {s} (1 以上の整数を指定してください)"))?;
+                if v == 0 {
+                    return Err("最大トークン数は 1 以上を指定してください".into());
+                }
+                v
+            }
+            None => 512usize,
+        };
+        return Ok(Mode::Serve { bind, effort: effort.into(), max_new });
+    }
+    if args.len() > 5 {
+        return Err(format!("余分な引数: {}", args[5]));
     }
     let effort = args.get(3).map(String::as_str).unwrap_or("low");
     if !valid_effort(effort) {
-        eprintln!("不正な reasoning_effort: {effort} (xhigh|high|low|off を指定してください)");
+        return Err(format!("不正な reasoning_effort: {effort} (xhigh|high|low|off を指定してください)"));
+    }
+    let max_new = match args.get(4) {
+        Some(s) => s.parse::<usize>().map_err(|_| format!("不正な最大トークン数: {s} (0 以上の整数を指定してください)"))?,
+        None => 256usize,
+    };
+    Ok(Mode::OneShot { prompt: args[2].clone(), effort: effort.into(), max_new })
+}
+
+fn parse_args(args: &[String]) -> Mode {
+    if args.len() < 2 {
+        print_usage();
         std::process::exit(2);
     }
-    let max_new = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(256usize);
-    Mode::OneShot { prompt: args[2].clone(), effort: effort.into(), max_new }
+    try_parse_args(args).unwrap_or_else(|e| {
+        eprintln!("{e}");
+        std::process::exit(2);
+    })
 }
 
 /// ByteLevel トークナイザ向け O(1) 増分デコーダ (未確定 UTF-8 末尾の数バイトのみ保持し、毎トークンの O(N²) 全再デコードと
@@ -400,8 +453,16 @@ impl<'a> IncrementalDecoder<'a> {
             }
             return if out.is_empty() { None } else { Some(out) };
         }
+        if self.tok.id_to_token(id).is_none() {
+            if self.pending_ids.is_empty() {
+                return None;
+            }
+            let text = self.tok.decode(&self.pending_ids, false).unwrap_or_default();
+            self.pending_ids.clear();
+            return if text.is_empty() { None } else { Some(text) };
+        }
         self.pending_ids.push(id);
-        let text = self.tok.decode(&self.pending_ids, false).unwrap();
+        let text = self.tok.decode(&self.pending_ids, false).unwrap_or_default();
         if !text.ends_with('\u{FFFD}') {
             self.pending_ids.clear();
             if text.is_empty() { None } else { Some(text) }
@@ -422,7 +483,7 @@ impl<'a> IncrementalDecoder<'a> {
         if self.pending_ids.is_empty() {
             return None;
         }
-        let text = self.tok.decode(&self.pending_ids, false).unwrap();
+        let text = self.tok.decode(&self.pending_ids, false).unwrap_or_default();
         self.pending_ids.clear();
         if text.is_empty() { None } else { Some(text) }
     }
@@ -507,6 +568,12 @@ impl<'a> StreamPrinter<'a> {
         io::stdout().flush().ok();
         (self.count, self.closed_think)
     }
+}
+
+#[inline]
+fn toks_per_sec(toks: usize, dur: Duration) -> f64 {
+    let s = dur.as_secs_f64();
+    if toks == 0 || s <= 0.0 { 0.0 } else { toks as f64 / s }
 }
 
 struct TurnStats {
@@ -1197,8 +1264,8 @@ fn run_chat(mut eng: Engine, tok: &tokenizers::Tokenizer, stops: &[u32; 2], mut 
         unfed = stats.unfed;
         prev_unclosed_think = effort != "off" && !stats.closed_think;
 
-        let pf_tps = stats.prefill_toks as f64 / stats.prefill_dur.as_secs_f64().max(1e-9);
-        let gen_tps = stats.gen_toks as f64 / stats.gen_dur.as_secs_f64().max(1e-9);
+        let pf_tps = toks_per_sec(stats.prefill_toks, stats.prefill_dur);
+        let gen_tps = toks_per_sec(stats.gen_toks, stats.gen_dur);
         let dfly_info = if stats.turn_rounds > 0 { format!(", τ={:.2}", stats.gen_toks as f64 / stats.turn_rounds as f64) } else { String::new() };
         eprintln!(
             "[prefill {} tok ({:.0} tok/s) | gen {} tok ({:.1} tok/s{dfly_info}) | ctx {}/{max_ctx}]",
@@ -1217,6 +1284,10 @@ fn run_chat(mut eng: Engine, tok: &tokenizers::Tokenizer, stops: &[u32; 2], mut 
 fn main() {
     let raw_args: Vec<String> = std::env::args().collect();
     let (args, flags) = extract_flags(&raw_args);
+    if flags.help {
+        print_usage();
+        std::process::exit(0);
+    }
     gpu::set_mes_runtime_overrides(flags.mes.mes_cap, flags.mes.mes_tau);
     let special_mes_mode = flags.mes.train_mes || flags.mes.bench_mes;
     if special_mes_mode && args.len() < 2 {
@@ -1226,7 +1297,13 @@ fn main() {
     let mode = if special_mes_mode { Mode::Chat { effort: "low".into(), max_new: 512 } } else { parse_args(&args) };
     let dir = Path::new(&args[1]);
 
-    let want_mes = flags.mes.mes_path.is_some() || gpu::is_mes_kv_spec(flags.mes.kv.as_deref());
+    let want_mes = match gpu::should_use_mes_kv(flags.mes.kv.as_deref(), flags.mes.mes_path.is_some()) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(2);
+        }
+    };
     let max_ctx = model::resolve_max_ctx_for(flags.ctx, want_mes);
     let sample = flags.sample;
 
@@ -1277,7 +1354,7 @@ fn main() {
         let tok = tok_handle.join().unwrap();
         let ids = build_turn_ids(&tok, true, &[], false, &effort, None, &prompt);
         let csv: Vec<String> = ids.iter().map(|i| i.to_string()).collect();
-        let line = format!("{{\"id\":\"{v}\",\"full_ids\":[{}],\"cont_offset\":0,\"rows\":{}}}\n", csv.join(","), ids.len() - 1);
+        let line = format!("{{\"id\":\"{v}\",\"full_ids\":[{}],\"cont_offset\":0,\"rows\":{}}}\n", csv.join(","), ids.len().saturating_sub(1));
         std::fs::write(format!("{v}.jsonl"), line).unwrap();
         return;
     }
@@ -1337,9 +1414,9 @@ fn main() {
             eprintln!(
                 "prompt {} トークン ({:.2} tok/s)、生成 {} トークン ({:.2} tok/s) [{}]",
                 stats.prefill_toks,
-                stats.prefill_toks as f32 / stats.prefill_dur.as_secs_f32(),
+                toks_per_sec(stats.prefill_toks, stats.prefill_dur),
                 stats.gen_toks,
-                stats.gen_toks as f32 / stats.gen_dur.as_secs_f32(),
+                toks_per_sec(stats.gen_toks, stats.gen_dur),
                 sample.summary()
             );
             if let Engine::Gpu(g) = &eng {
@@ -1376,9 +1453,10 @@ fn compare_tf(fwd: &mut dyn FnMut(&[u32]) -> Vec<f32>, ids: &[u32], path: &str) 
     let f32_at = |o: usize| f32::from_le_bytes(b[o..o + 4].try_into().unwrap());
     let (rows, k) = (i32_at(0) as usize, i32_at(4) as usize);
     let (oi, ol, os) = (8, 8 + rows * k * 4, 8 + 2 * rows * k * 4);
+    let eval_rows = rows.min(ids.len());
     let (mut same, mut kl_sum, mut nll_s, mut nll_m, mut n_nll) = (0, 0f64, 0f64, 0f64, 0usize);
-    let all: Vec<f32> = ids[..rows].chunks(gpu::NB).flat_map(fwd).collect();
-    for r in 0..rows {
+    let all: Vec<f32> = ids[..eval_rows].chunks(gpu::NB).flat_map(fwd).collect();
+    for r in 0..eval_rows {
         let lg = &all[r * model::VOCAB..][..model::VOCAB];
         let mx = lg.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
         let lse = mx + lg.iter().map(|v| (v - mx).exp()).sum::<f32>().ln();
@@ -1394,20 +1472,20 @@ fn compare_tf(fwd: &mut dyn FnMut(&[u32]) -> Vec<f32>, ids: &[u32], path: &str) 
             kl += ls.exp() * (ls - lm);
         }
         kl_sum += kl;
-        let next = ids[r + 1] as usize;
-        if let Some(j) = (0..k).find(|&j| i32_at(oi + (r * k + j) * 4) as usize == next) {
-            nll_s -= (f32_at(ol + (r * k + j) * 4) - lse_s) as f64;
-            nll_m -= (lg[next] - lse) as f64;
-            n_nll += 1;
+        if r + 1 < ids.len() {
+            let next = ids[r + 1] as usize;
+            if let Some(j) = (0..k).find(|&j| i32_at(oi + (r * k + j) * 4) as usize == next) {
+                nll_s -= (f32_at(ol + (r * k + j) * 4) - lse_s) as f64;
+                nll_m -= (lg[next] - lse) as f64;
+                n_nll += 1;
+            }
         }
         println!("{r:4} top1 strata {top_s:6} qwenling {top_m:6} KL {kl:.4}");
     }
-    println!(
-        "rows {rows}: top1 一致 {same}/{rows}, 平均 KL {:.4}, NLL ({n_nll} 位置) strata {:.4} qwenling {:.4}",
-        kl_sum / rows as f64,
-        nll_s / n_nll as f64,
-        nll_m / n_nll as f64
-    );
+    let avg_kl = if eval_rows > 0 { kl_sum / eval_rows as f64 } else { 0.0 };
+    let avg_nll_s = if n_nll > 0 { nll_s / n_nll as f64 } else { 0.0 };
+    let avg_nll_m = if n_nll > 0 { nll_m / n_nll as f64 } else { 0.0 };
+    println!("rows {eval_rows}: top1 一致 {same}/{eval_rows}, 平均 KL {avg_kl:.4}, NLL ({n_nll} 位置) strata {avg_nll_s:.4} qwenling {avg_nll_m:.4}");
 }
 
 #[cfg(test)]
@@ -1610,5 +1688,93 @@ mod tests {
         assert_eq!(flags.mes.kv.as_deref(), Some("mes"));
         assert_eq!(flags.mes.mes_cap, Some(16384));
         assert_eq!(flags.mes.mes_tau, Some(0.95));
+    }
+
+    #[test]
+    fn extract_flags_help_unknown_and_double_dash() {
+        let vec_s = |xs: &[&str]| xs.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+
+        for argv in [&["qwenling", "models/compact", "--help"][..], &["qwenling", "--train-mes", "--help"][..], &["qwenling", "--bench-mes", "-h"][..]] {
+            let (_, flags) = extract_flags_with_base(&vec_s(argv), sampling::SampleConfig::default()).unwrap();
+            assert!(flags.help, "expected help=true for {argv:?}");
+        }
+
+        let (rest, flags) = extract_flags_with_base(&vec_s(&["qwenling", "models/compact", "--", "--help"]), sampling::SampleConfig::default()).unwrap();
+        assert!(!flags.help);
+        assert_eq!(rest, vec!["qwenling", "models/compact", "--help"]);
+
+        let (rest, _) = extract_flags_with_base(&vec_s(&["qwenling", "models/compact", "--", "--unknown"]), sampling::SampleConfig::default()).unwrap();
+        assert_eq!(rest, vec!["qwenling", "models/compact", "--unknown"]);
+
+        for bad in [
+            &["qwenling", "models/compact", "--foo"][..],
+            &["qwenling", "models/compact", "--max-tokens", "10"][..],
+            &["qwenling", "models/compact", "--foo=bar"][..],
+        ] {
+            let err = extract_flags_with_base(&vec_s(bad), sampling::SampleConfig::default()).err().expect("unknown flag must fail");
+            assert!(err.contains("不明なオプション"), "unexpected err: {err}");
+        }
+
+        assert!(extract_flags_with_base(&vec_s(&["qwenling", "models/compact", "--kv", "bogus"]), sampling::SampleConfig::default()).is_err());
+        assert!(extract_flags_with_base(&vec_s(&["qwenling", "models/compact", "--kv", "auto"]), sampling::SampleConfig::default()).is_ok());
+    }
+
+    #[test]
+    fn extract_flags_rejects_invalid_lr_and_mes_tau() {
+        let vec_s = |xs: &[&str]| xs.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        for bad_lr in ["0", "-1e-4", "NaN", "inf", "-inf"] {
+            assert!(
+                extract_flags_with_base(&vec_s(&["qwenling", "models/compact", "--lr", bad_lr]), sampling::SampleConfig::default()).is_err(),
+                "lr={bad_lr} must be rejected"
+            );
+        }
+        let (_, flags) = extract_flags_with_base(&vec_s(&["qwenling", "models/compact", "--lr", "3e-4"]), sampling::SampleConfig::default()).unwrap();
+        assert_eq!(flags.mes.lr, Some(3e-4));
+
+        for bad_tau in ["NaN", "inf", "-inf", "0.0", "2.5"] {
+            assert!(
+                extract_flags_with_base(&vec_s(&["qwenling", "models/compact", "--mes-tau", bad_tau]), sampling::SampleConfig::default()).is_err(),
+                "mes-tau={bad_tau} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn try_parse_args_validates_max_new_and_extra_args() {
+        let vec_s = |xs: &[&str]| xs.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+
+        assert!(try_parse_args(&vec_s(&["qwenling", "m", "hi", "low", "abc"])).is_err());
+        assert!(try_parse_args(&vec_s(&["qwenling", "m", "hi", "low", "16", "extra"])).is_err());
+        assert!(matches!(try_parse_args(&vec_s(&["qwenling", "m", "hi", "low", "0"])), Ok(Mode::OneShot { max_new: 0, .. })));
+
+        assert!(try_parse_args(&vec_s(&["qwenling", "m", "--chat", "low", "0"])).is_err());
+        assert!(try_parse_args(&vec_s(&["qwenling", "m", "--chat", "low", "abc"])).is_err());
+        assert!(try_parse_args(&vec_s(&["qwenling", "m", "--chat", "low", "16", "extra"])).is_err());
+
+        assert!(try_parse_args(&vec_s(&["qwenling", "m", "--serve", "8080", "low", "0"])).is_err());
+        assert!(try_parse_args(&vec_s(&["qwenling", "m", "--serve", "8080", "low", "abc"])).is_err());
+        assert!(try_parse_args(&vec_s(&["qwenling", "m", "--serve", "8080", "low", "16", "extra"])).is_err());
+    }
+
+    #[test]
+    fn toks_per_sec_handles_zero_safely() {
+        assert_eq!(toks_per_sec(0, Duration::ZERO), 0.0);
+        assert_eq!(toks_per_sec(10, Duration::ZERO), 0.0);
+        assert_eq!(toks_per_sec(0, Duration::from_secs(1)), 0.0);
+        assert!((toks_per_sec(10, Duration::from_secs(2)) - 5.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn incremental_decoder_non_byte_level_handles_padding_id_without_panic() {
+        use tokenizers::models::bpe::BPE;
+        let vocab: tokenizers::models::bpe::Vocab = [("hello".to_string(), 0u32), ("world".to_string(), 1u32)].into_iter().collect();
+        let bpe = BPE::builder().vocab_and_merges(vocab, vec![]).build().unwrap();
+        let tok = tokenizers::Tokenizer::new(bpe);
+        let mut dec = IncrementalDecoder::new(&tok);
+        assert!(!dec.byte_level);
+        assert_eq!(dec.push(0), Some("hello".into()));
+        assert_eq!(dec.push(248100), None);
+        assert_eq!(dec.push(1), Some("world".into()));
+        assert_eq!(dec.finish(), None);
     }
 }

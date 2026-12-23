@@ -133,7 +133,7 @@ fn safetensors(path: &Path) -> HashMap<String, (Vec<usize>, &'static [u8])> {
 }
 
 impl Gpu {
-    fn upload_dmat_async(&self, up: &mut super::Up, tmp_gpu: P, parts: &[(&[usize], &[u8])], interleave_pair: bool, use_q4: bool) -> DMat {
+    fn upload_dmat_async(&self, up: &mut super::Up, tmp_gpu: P, tmp_cap: usize, parts: &[(&[usize], &[u8])], interleave_pair: bool, use_q4: bool) -> DMat {
         let cols = parts[0].0[1];
         let rows: usize = parts
             .iter()
@@ -142,14 +142,18 @@ impl Gpu {
                 s[0]
             })
             .sum();
-        let bytes = rows * cols * 2;
+        let bytes = rows.checked_mul(cols).and_then(|n| n.checked_mul(2)).expect("DFly2 upload_dmat_async バイト数オーバーフロー");
         let (slot, buf) = up.acquire_slot();
+        assert!(bytes <= buf.len() && bytes <= tmp_cap, "DFly2 upload_dmat_async バッファ超過: bytes={bytes}, stage={}, tmp={tmp_cap}", buf.len());
         if interleave_pair {
             assert_eq!(parts.len(), 2);
+            assert!(rows.is_multiple_of(2), "DFly2 interleave_pair 行数が奇数: {rows}");
             let half = rows / 2;
-            let rb = cols * 2;
-            let dst_addr = buf.as_mut_ptr() as usize;
+            let rb = cols.checked_mul(2).expect("DFly2 row bytes オーバーフロー");
+            let half_bytes = half.checked_mul(rb).expect("DFly2 half_bytes オーバーフロー");
             let (p0, p1) = (parts[0].1, parts[1].1);
+            assert!(p0.len() >= half_bytes && p1.len() >= half_bytes, "DFly2 interleave_pair 入力不足: p0={}, p1={}, need={half_bytes}", p0.len(), p1.len());
+            let dst_addr = buf.as_mut_ptr() as usize;
             (0..half).into_par_iter().for_each(|i| unsafe {
                 std::ptr::copy_nonoverlapping(p0.as_ptr().add(i * rb), (dst_addr + (2 * i) * rb) as *mut u8, rb);
                 std::ptr::copy_nonoverlapping(p1.as_ptr().add(i * rb), (dst_addr + (2 * i + 1) * rb) as *mut u8, rb);
@@ -157,17 +161,20 @@ impl Gpu {
         } else {
             let mut off = 0usize;
             for &(_, d) in parts {
+                let end = off.checked_add(d.len()).expect("DFly2 off オーバーフロー");
+                assert!(end <= bytes && end <= buf.len(), "DFly2 コピー範囲超過: end={end}, bytes={bytes}, stage={}", buf.len());
                 if d.len() >= (2 << 20) {
                     let dst_addr = buf.as_mut_ptr() as usize + off;
                     d.par_chunks(1 << 20).enumerate().for_each(|(ci, ch)| unsafe {
                         std::ptr::copy_nonoverlapping(ch.as_ptr(), (dst_addr + ci * (1 << 20)) as *mut u8, ch.len());
                     });
                 } else {
-                    buf[off..off + d.len()].copy_from_slice(d);
+                    buf[off..end].copy_from_slice(d);
                 }
-                off += d.len();
+                off = end;
             }
         }
+        assert!(bytes <= buf.len() && bytes <= tmp_cap, "DFly2 submit_slot バッファ超過: bytes={bytes}, stage={}, tmp={tmp_cap}", buf.len());
         up.submit_slot(slot, tmp_gpu, bytes);
         if use_q4 {
             let w = up.alloc(rows * (cols / 2));
@@ -183,21 +190,28 @@ impl Gpu {
     }
 
     /// [rows, 4096] の BF16 行列群を、前半 2048 列 (h 側) と後半 2048 列 (e 側) の 2 枚の行列に並列分割して非同期で載せる
-    fn upload_dmat_split_cols_async(&self, up: &mut super::Up, tmp_gpu: P, parts: &[(&[usize], &[u8])], use_q4: bool) -> (DMat, DMat) {
+    fn upload_dmat_split_cols_async(&self, up: &mut super::Up, tmp_gpu: P, tmp_cap: usize, parts: &[(&[usize], &[u8])], use_q4: bool) -> (DMat, DMat) {
         let mut row_ptrs: Vec<usize> = Vec::with_capacity(CALL_ROWS);
-        let half_b = D * 2;
-        let full_b = 2 * half_b;
+        let half_b = D.checked_mul(2).expect("DFly2 half_b オーバーフロー");
+        let full_b = half_b.checked_mul(2).expect("DFly2 full_b オーバーフロー");
         for &(s, d) in parts {
             assert_eq!(s[1], 2 * D);
+            let part_bytes = s[0].checked_mul(full_b).expect("DFly2 split part_bytes オーバーフロー");
+            assert!(d.len() >= part_bytes, "DFly2 split 入力不足: len={}, need={part_bytes}", d.len());
             let base = d.as_ptr() as usize;
             for r in 0..s[0] {
                 row_ptrs.push(base + r * full_b);
             }
         }
         let rows = row_ptrs.len();
-        let half_total = rows * half_b;
+        let half_total = rows.checked_mul(half_b).expect("DFly2 half_total オーバーフロー");
 
         let (slot_h, buf_h) = up.acquire_slot();
+        assert!(
+            half_total <= buf_h.len() && half_total <= tmp_cap,
+            "DFly2 split_cols(h) バッファ超過: bytes={half_total}, stage={}, tmp={tmp_cap}",
+            buf_h.len()
+        );
         let dst_h = buf_h.as_mut_ptr() as usize;
         row_ptrs.par_iter().enumerate().for_each(|(r_idx, &src_addr)| unsafe {
             std::ptr::copy_nonoverlapping(src_addr as *const u8, (dst_h + r_idx * half_b) as *mut u8, half_b);
@@ -216,6 +230,11 @@ impl Gpu {
         };
 
         let (slot_e, buf_e) = up.acquire_slot();
+        assert!(
+            half_total <= buf_e.len() && half_total <= tmp_cap,
+            "DFly2 split_cols(e) バッファ超過: bytes={half_total}, stage={}, tmp={tmp_cap}",
+            buf_e.len()
+        );
         let dst_e = buf_e.as_mut_ptr() as usize;
         row_ptrs.par_iter().enumerate().for_each(|(r_idx, &src_addr)| unsafe {
             std::ptr::copy_nonoverlapping((src_addr + half_b) as *const u8, (dst_e + r_idx * half_b) as *mut u8, half_b);
@@ -260,16 +279,51 @@ impl Gpu {
         let t = safetensors(path);
         // 既定は FP8 (草稿採択長 τ=3.28 維持・最高スループット。QWENLING_DFLY_Q4=1 で Q4_32 -140 MB モードへ切替可)
         let use_q4 = std::env::var_os("QWENLING_DFLY_Q4").is_some();
-        const MAX_TMP: usize = 12288 * D * 2; // 50.3 MB (gu が最大)
-        // Gpu::new で確保済みの 56 MiB x 2 ピン留めステージングをそのまま再利用し、2 回目の cuMemHostAlloc を回避!
-        let mut up = self.up_stage.take().unwrap_or_else(|| super::Up::new(self.stream.clone(), super::UP_STAGE_CAP));
-        up.total = 0;
-        let tmp_gpu = unsafe { result::malloc_sync(MAX_TMP) }.expect("DFly2 変換用一時 VRAM を確保できない");
         let get = |name: &str| -> (&[usize], &[u8]) {
             let (s, d) = &t[name];
             (s.as_slice(), *d)
         };
         let a = "hidden_correction.attention.";
+        let mat_bytes = |rows: usize, cols: usize| -> usize {
+            rows.checked_mul(cols).and_then(|n| n.checked_mul(2)).expect("DFly2 tmp_gpu サイズオーバーフロー")
+        };
+        let mut max_tmp = 0usize;
+        for i in 0..4 {
+            let p = format!("layers.{i}.");
+            let qkv_r = t[&format!("{p}self_attn.q_proj.weight")].0[0]
+                + t[&format!("{p}self_attn.k_proj.weight")].0[0]
+                + t[&format!("{p}self_attn.v_proj.weight")].0[0];
+            max_tmp = max_tmp.max(mat_bytes(qkv_r, D));
+            let o_s = &t[&format!("{p}self_attn.o_proj.weight")].0;
+            max_tmp = max_tmp.max(mat_bytes(o_s[0], o_s[1]));
+            let gu_r = t[&format!("{p}mlp.gate_proj.weight")].0[0] + t[&format!("{p}mlp.up_proj.weight")].0[0];
+            max_tmp = max_tmp.max(mat_bytes(gu_r, D));
+            let dn_s = &t[&format!("{p}mlp.down_proj.weight")].0;
+            max_tmp = max_tmp.max(mat_bytes(dn_s[0], dn_s[1]));
+        }
+        let eh_s = &t["mtp_fusion.eh_proj.weight"].0;
+        max_tmp = max_tmp.max(mat_bytes(eh_s[0], eh_s[1]));
+        let c_all_rows: usize = [
+            format!("{a}k_blk_proj.weight"),
+            format!("{a}v_blk_proj.weight"),
+            format!("{a}q_in.weight"),
+            "hidden_correction.gate_proj.weight".to_string(),
+            "hidden_correction.up_proj.weight".to_string(),
+            format!("{a}block_gate.weight"),
+        ]
+        .iter()
+        .map(|k| t[k].0[0])
+        .sum();
+        max_tmp = max_tmp.max(mat_bytes(c_all_rows, D));
+        let cd_s = &t["hidden_correction.down_proj.weight"].0;
+        max_tmp = max_tmp.max(mat_bytes(cd_s[0], cd_s[1]));
+        let co_s = &t[&format!("{a}o_proj.weight")].0;
+        max_tmp = max_tmp.max(mat_bytes(co_s[0], co_s[1]));
+        // Gpu::new で確保済みの 56 MiB x 2 ピン留めステージングをそのまま再利用し、必要時のみ拡張
+        let mut up =
+            self.up_stage.take().filter(|u| u.stage_cap() >= max_tmp).unwrap_or_else(|| super::Up::new(self.stream.clone(), super::UP_STAGE_CAP.max(max_tmp)));
+        up.total = 0;
+        let tmp_gpu = unsafe { result::malloc_sync(max_tmp) }.expect("DFly2 変換用一時 VRAM を確保できない");
         let lm_mode = match std::env::var("QWENLING_DFLY_LM").ok().as_deref() {
             Some("dyn") => LmMode::Q1Dyn,
             Some("1") => LmMode::Q1,
@@ -408,6 +462,7 @@ impl Gpu {
                     qkv: self.upload_dmat_async(
                         &mut up,
                         tmp_gpu,
+                        max_tmp,
                         &[
                             get(&format!("{p}self_attn.q_proj.weight")),
                             get(&format!("{p}self_attn.k_proj.weight")),
@@ -416,18 +471,19 @@ impl Gpu {
                         false,
                         use_q4,
                     ),
-                    o: self.upload_dmat_async(&mut up, tmp_gpu, &[get(&format!("{p}self_attn.o_proj.weight"))], false, use_q4),
+                    o: self.upload_dmat_async(&mut up, tmp_gpu, max_tmp, &[get(&format!("{p}self_attn.o_proj.weight"))], false, use_q4),
                     q_norm: vecs(&mut up, &format!("{p}self_attn.q_norm.weight")),
                     k_norm: vecs(&mut up, &format!("{p}self_attn.k_norm.weight")),
                     post_norm: vecs(&mut up, &format!("{p}post_attention_layernorm.weight")),
                     gu: self.upload_dmat_async(
                         &mut up,
                         tmp_gpu,
+                        max_tmp,
                         &[get(&format!("{p}mlp.gate_proj.weight")), get(&format!("{p}mlp.up_proj.weight"))],
                         true,
                         use_q4,
                     ),
-                    down: self.upload_dmat_async(&mut up, tmp_gpu, &[get(&format!("{p}mlp.down_proj.weight"))], false, use_q4),
+                    down: self.upload_dmat_async(&mut up, tmp_gpu, max_tmp, &[get(&format!("{p}mlp.down_proj.weight"))], false, use_q4),
                 }
             })
             .collect();
@@ -454,11 +510,12 @@ impl Gpu {
             }
             LmMode::Exact => (0, 0),
         };
-        let eh = self.upload_dmat_async(&mut up, tmp_gpu, &[get("mtp_fusion.eh_proj.weight")], false, use_q4);
+        let eh = self.upload_dmat_async(&mut up, tmp_gpu, max_tmp, &[get("mtp_fusion.eh_proj.weight")], false, use_q4);
         // L2 常駐補正ループの 3 行列 (c_all_e + c_down + c_o) を連続 VRAM に隣接配置する!
         let (c_all_h, c_all_e) = self.upload_dmat_split_cols_async(
             &mut up,
             tmp_gpu,
+            max_tmp,
             &[
                 get(&format!("{a}k_blk_proj.weight")),
                 get(&format!("{a}v_blk_proj.weight")),
@@ -469,8 +526,8 @@ impl Gpu {
             ],
             use_q4,
         );
-        let c_down = self.upload_dmat_async(&mut up, tmp_gpu, &[get("hidden_correction.down_proj.weight")], false, use_q4);
-        let c_o = self.upload_dmat_async(&mut up, tmp_gpu, &[get(&format!("{a}o_proj.weight"))], false, use_q4);
+        let c_down = self.upload_dmat_async(&mut up, tmp_gpu, max_tmp, &[get("hidden_correction.down_proj.weight")], false, use_q4);
+        let c_o = self.upload_dmat_async(&mut up, tmp_gpu, max_tmp, &[get(&format!("{a}o_proj.weight"))], false, use_q4);
         // 小ベクトル群はすべて隣接するため 1 回のピン留めバッチ DMA へ自動結合される
         let d = Dfly {
             mask: vecs(&mut up, "mask_embedding"),
